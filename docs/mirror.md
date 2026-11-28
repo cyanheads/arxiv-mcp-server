@@ -60,7 +60,7 @@ Rolling back to 1.7.1 or earlier and refreshing stores those character reference
   - `sort_by=submitted` descending, while `ARXIV_MIRROR_RECENT_DAYS_LIVE` is positive
   - free-text terms that match 50,000 or more papers
   - a `cat:` or `submittedDate:` operand the mirror cannot apply as a filter (joined to the rest by `OR` or by a space, or on the right of an `ANDNOT`), or a query left with only `ANDNOT` terms once those operands are taken out
-  - unbalanced parentheses, a field prefix with no value (`ti: x`, `ti:`, `ti:-`), an empty quoted phrase, or nothing left to match (`()`)
+  - unbalanced parentheses, a field prefix with no value (`ti: x`, `ti:`, `ti:-`), an empty quoted phrase, a bare `-`, or nothing left to match (`()`)
   - an `rn:`, `id:`, or `lastUpdatedDate:` operand, or a malformed `submittedDate:`
   - a word arXiv's index drops (`of`, `the`, `and`, …) outside a longer quoted phrase, or a hyphenated value made only of them (`ti:of-the`)
   - an `au:` value of more than one word (`au:"geoffrey hinton"`, `au:J.A.Hinton`) or one holding an underscore (`au:del_maestro`): arXiv matches it inside one author's name, in any order, and reads `_` as a space
