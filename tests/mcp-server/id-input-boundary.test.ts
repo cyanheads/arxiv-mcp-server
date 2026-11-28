@@ -529,6 +529,119 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
   });
 });
 
+describe('arxiv_read_paper reads the paper sent as arxiv_id or id as if sent as paper_id (#110)', () => {
+  /** The paper_ids of every read's structuredContent and the arXiv API id_lists behind them. */
+  async function readAll(calls: readonly Record<string, unknown>[]) {
+    const read: { paper_id: string; start: number; content: string }[] = [];
+    for (const args of calls) {
+      const result = await runToolContract(arxivReadPaper, args as never);
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      const output = arxivReadPaper.output.parse(result.structuredContent);
+      expect(textOf(result)).toContain(`arXiv:${output.paper_id} |`);
+      read.push({ paper_id: output.paper_id, start: output.start, content: output.content });
+    }
+    return read;
+  }
+
+  it('reads the same paper, slice included, under each key', async () => {
+    serveArxiv();
+    const slice = { max_characters: 5, start: 2 };
+    const read = await readAll([
+      { paper_id: 'arXiv:1706.03762', ...slice },
+      { arxiv_id: 'arXiv:1706.03762', ...slice },
+      { id: 'arXiv:1706.03762', ...slice },
+      { arxiv_id: 'https://arxiv.org/abs/hep-th/9901001v2' },
+      { id: '1706.03762v7' },
+    ]);
+    expect(read.slice(0, 3)).toEqual([
+      { paper_id: '1706.03762v1', start: 2, content: read[0]!.content },
+      { paper_id: '1706.03762v1', start: 2, content: read[0]!.content },
+      { paper_id: '1706.03762v1', start: 2, content: read[0]!.content },
+    ]);
+    expect(read[0]!.content).toHaveLength(5);
+    expect(read.slice(3).map((entry) => entry.paper_id)).toEqual([
+      'hep-th/9901001v2',
+      '1706.03762v7',
+    ]);
+    expect(idLists()).toEqual([
+      '1706.03762',
+      '1706.03762',
+      '1706.03762',
+      'hep-th/9901001v2',
+      '1706.03762v7',
+    ]);
+  });
+
+  it('refuses an alias sent beside paper_id, naming both keys, before any fetch', async () => {
+    serveArxiv();
+    for (const alias of ['arxiv_id', 'id']) {
+      const both = await runToolContract(arxivReadPaper, {
+        paper_id: '1706.03762',
+        [alias]: '2401.12345',
+      } as never);
+      expect(both.isError).toBe(true);
+      expect(errorOf(both)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+      expect(textOf(both)).toContain(
+        `${alias} is an alias of paper_id; send one of them, not both.`,
+      );
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('still refuses ids and paper_ids as unknown keys', async () => {
+    serveArxiv();
+    for (const key of ['ids', 'paper_ids']) {
+      const result = await runToolContract(arxivReadPaper, { [key]: ['1706.03762'] } as never);
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+      expect(textOf(result)).toContain(`Unrecognized key: "${key}"`);
+      expect(textOf(result)).not.toContain('is an alias of');
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a blank ID and fails a malformed one under each key as under paper_id', async () => {
+    serveArxiv();
+    for (const key of ['paper_id', 'arxiv_id', 'id']) {
+      const blank = await runToolContract(arxivReadPaper, { [key]: ' \t ' } as never);
+      expect(blank.isError).toBe(true);
+      expect(errorOf(blank)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+      expect(textOf(blank)).toContain('Paper ID cannot be empty');
+
+      const malformed = await runToolContract(arxivReadPaper, { [key]: '1706.0376' } as never);
+      expect(malformed.isError).toBe(true);
+      expect(errorOf(malformed)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `'1706.0376' is not an arXiv ID. Use ${PAPER_ID_FORMS}.`,
+        data: { reason: 'invalid_id', paperId: '1706.0376' },
+      });
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('advertises paper_id, max_characters, and start, with paper_id required and no other key', () => {
+    // The inputSchema tools/list carries; a key alias must not change it.
+    const schema = arxivReadPaper.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: Record<string, Record<string, unknown>> };
+    expect(schema).toStrictEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        paper_id: {
+          description: expect.stringContaining('arXiv paper ID:'),
+          type: 'string',
+          minLength: 1,
+        },
+        max_characters: expect.objectContaining({ default: 100_000 }),
+        start: expect.objectContaining({ type: 'integer', default: 0 }),
+      },
+      required: ['paper_id'],
+      additionalProperties: false,
+    });
+  });
+});
+
 describe('arxiv_get_metadata looks up the first 10 well-formed IDs and names the rest (#51)', () => {
   it('12 IDs: the first 10 are looked up, the last 2 come back in remaining_ids', async () => {
     serveArxiv();

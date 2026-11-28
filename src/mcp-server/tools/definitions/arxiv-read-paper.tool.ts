@@ -163,6 +163,10 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       ),
   }),
 
+  // The other inputs are numbers, so either key can only name the paper; arxiv_get_metadata
+  // reads the same two as paper_ids. A list key (ids, paper_ids) has no one-paper reading.
+  inputAliases: { arxiv_id: 'paper_id', id: 'paper_id' },
+
   output: z.object({
     paper_id: z.string().describe('arXiv paper ID.'),
     title: z.string().describe('Paper title (from metadata, not parsed from HTML).'),
