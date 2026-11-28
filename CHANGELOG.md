@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [1.8.3](changelog/1.8.x/1.8.3.md) — 2026-11-27
+
+Mirror searches split hyphenated words and fold author spellings as arXiv does (mirror schema v8, a one-time full-text index rebuild); mirror:verify checks the index against its rows; arxiv_read_paper accepts arxiv_id and id as aliases of paper_id.
+
 ## [1.8.2](changelog/1.8.x/1.8.2.md) — 2026-11-08
 
 Mirror and live answers agree on alias category codes and on author names with ł, ø, ß, and similar (mirror schema v7, a one-time full-text index rebuild). A pinned read of the mirror's version skips the live lookup, arxiv_get_metadata accepts paper_id and its siblings, and sort_by accepts arXiv's own names.
