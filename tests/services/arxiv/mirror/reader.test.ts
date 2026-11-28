@@ -17,17 +17,19 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Worker } from 'node:worker_threads';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { categorySubtree } from '@/services/arxiv/categories.js';
 import {
   closeReaderWorker,
   fromWireError,
+  type MirrorNotReady,
   type MirrorSearchOptions,
   type ReadyMirror,
   searchInThread,
   searchInWorker,
   toWireError,
 } from '@/services/arxiv/mirror/reader.js';
+import { MIRROR_SCHEMA_VERSION } from '@/services/arxiv/mirror/schema.js';
 import { MIRROR_SEARCH_MATCH_CAP, MirrorStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
 
@@ -393,6 +395,132 @@ describe('searchInWorker (#58)', () => {
     expect(await queued).toMatchObject(closed);
     await searchInWorker(bulk, page(), live());
     expect(tracked.workers.at(-1)).not.toBe(worker);
+  });
+
+  // A store opened at the current schema keeps its connection, and a writer
+  // can rewind the file's version under it (`mirror:verify`'s full-text
+  // restore) before rebuilding `papers_fts`. Each store here is open, in the
+  // worker and on this thread, before its file is rewound.
+  describe('a store whose file records an older schema than it opened at', () => {
+    let files = 0;
+    let rewound: ReadyMirror;
+
+    /** Record `version` in the file at `path`, or no version at all, on a connection of its own. */
+    const record = (path: string, version: number | undefined) => {
+      const raw = new Database(path);
+      raw.run('DELETE FROM schema_version');
+      if (version !== undefined) {
+        raw.run(
+          `INSERT INTO schema_version(version, applied_at) VALUES (?, '2026-01-01T00:00:00.000Z')`,
+          [version],
+        );
+      }
+      raw.close();
+    };
+
+    /** Record another writer's migration lease on the file at `path`, last renewed at `renewedAt`. */
+    const lease = (path: string, renewedAt: string) => {
+      const raw = new Database(path);
+      raw.run(
+        `INSERT OR REPLACE INTO migration_lease(id, holder, pid, started_at, renewed_at)
+         VALUES (1, 'another-writer', 4242, '2026-01-01T00:00:00.000Z', ?)`,
+        [renewedAt],
+      );
+      raw.close();
+    };
+
+    beforeEach(async () => {
+      const path = join(dir, `rewound-${++files}.db`);
+      const writer = await MirrorStore.open(path);
+      writer.applyBatch(LATTICE_RECORDS, []);
+      writer.close();
+      const opened = await MirrorStore.openReader(path);
+      if (opened.status !== 'open') throw new Error('rewound mirror did not open');
+      rewound = { path, store: opened.store };
+    });
+
+    afterEach(() => {
+      rewound.store.close();
+    });
+
+    it('declines a term search on both searchers as an unopened store would report the file, and serves it again once the file records the current version, from the same worker', async () => {
+      const term = page({ matchExpr: 'lattice' });
+      const served = { status: 'searched', total: 12 };
+      const before = tracked.workers.length;
+      // The worker opens its own store at the current version.
+      await expect(searchInWorker(rewound, term, live())).resolves.toMatchObject(served);
+
+      const cases: [string, () => void, MirrorNotReady][] = [
+        ['rewound', () => record(rewound.path, 7), { status: 'older_schema', version: 7 }],
+        [
+          'rewound, a writer migrating',
+          () => lease(rewound.path, new Date().toISOString()),
+          { status: 'migrating', version: 7 },
+        ],
+        [
+          'rewound, the writer gone',
+          () => lease(rewound.path, '2000-01-01T00:00:00.000Z'),
+          { status: 'older_schema', version: 7 },
+        ],
+        ['no version', () => record(rewound.path, undefined), { status: 'missing_schema' }],
+      ];
+      for (const [label, rewind, reader] of cases) {
+        rewind();
+        expect(await MirrorStore.openReader(rewound.path), label).toEqual(reader);
+        const declined = { status: 'not_ready', reader };
+        expect(await searchInThread(rewound, term, live()), label).toEqual(declined);
+        expect(await searchInWorker(rewound, term, live()), label).toEqual(declined);
+      }
+
+      record(rewound.path, MIRROR_SCHEMA_VERSION);
+      await expect(searchInThread(rewound, term, live())).resolves.toMatchObject(served);
+      await expect(searchInWorker(rewound, term, live())).resolves.toMatchObject(served);
+      // One worker kept its connection throughout and answered every search.
+      expect(tracked.workers.length).toBe(before + 1);
+      expect(tracked.posts).toEqual(Array.from({ length: cases.length + 2 }, () => term));
+    });
+
+    it('declines a term at the match cap on a rewound file without probing it', async () => {
+      const term = page({ matchExpr: 'ubiquitous' });
+      await expect(searchInWorker(bulk, term, live())).resolves.toEqual({ status: 'over_cap' });
+      const probe = vi.spyOn(MirrorStore.prototype, 'matchReachesCap');
+      record(bulk.path, 7);
+      try {
+        const declined = { status: 'not_ready', reader: { status: 'older_schema', version: 7 } };
+        expect(await searchInThread(bulk, term, live())).toEqual(declined);
+        expect(await searchInWorker(bulk, term, live())).toEqual(declined);
+        expect(probe).not.toHaveBeenCalled();
+      } finally {
+        probe.mockRestore();
+        record(bulk.path, MIRROR_SCHEMA_VERSION);
+      }
+      await expect(searchInWorker(bulk, term, live())).resolves.toEqual({ status: 'over_cap' });
+    });
+
+    it('keeps answering category- and date-only searches from a rewound file', async () => {
+      const termLess = [
+        page({ categoryGroups: [['cs.LG', 'cs.AI']], sortBy: 'published' }),
+        page({ categoryGroups: [categorySubtree('cs'), ['cs.AI']] }),
+        page({ publishedFrom: '2024-02-03T00:00:00.000Z', sortBy: 'updated' }),
+        page({ categoryGroups: [['cs.LG']], offset: 100 }),
+      ];
+      const answer = async () => {
+        const answers = [];
+        for (const options of termLess) {
+          const viaWorker = await searchInWorker(rewound, options, live());
+          expect(viaWorker).toEqual(await searchInThread(rewound, options, live()));
+          answers.push(viaWorker);
+        }
+        return answers;
+      };
+      const current = await answer();
+      expect(current.map((a) => a.status === 'searched' && a.total)).toEqual([6, 3, 10, 3]);
+      expect(current[3]).toMatchObject({ status: 'searched', papers: [] });
+
+      record(rewound.path, 7);
+      lease(rewound.path, new Date().toISOString());
+      expect(await answer()).toEqual(current);
+    });
   });
 
   describe('cancellation', () => {

@@ -29,19 +29,22 @@ export type MirrorNotReady = Exclude<MirrorReaderOpen, { status: 'open' }>;
 
 /**
  * The probe-then-search answer: a page with its total and whether that total
- * stopped at the match cap (issue #78), or a term at the match cap.
+ * stopped at the match cap (issue #78), a term at the match cap, or a term
+ * search the store declined because its file no longer records the schema
+ * version this build serves.
  */
-export type WithinCapOutcome = ({ status: 'searched' } & MirrorSearchPage) | { status: 'over_cap' };
+export type WithinCapOutcome =
+  | ({ status: 'searched' } & MirrorSearchPage)
+  | { status: 'over_cap' }
+  | { reader: MirrorNotReady; status: 'not_ready' };
 
 /**
- * A mirror search's answer. `not_ready` means the worker's own open found the
- * file unservable, and `open_failed` that it threw, though the calling
- * thread's store had opened the file.
+ * A mirror search's answer. `not_ready` means the file cannot be served: the
+ * worker's own open found it so, or a term search found it rewound below the
+ * schema version its store opened at. `open_failed` means the worker's open
+ * threw, though the calling thread's store had opened the file.
  */
-export type MirrorSearchOutcome =
-  | WithinCapOutcome
-  | { reader: MirrorNotReady; status: 'not_ready' }
-  | { error: Error; status: 'open_failed' };
+export type MirrorSearchOutcome = WithinCapOutcome | { error: Error; status: 'open_failed' };
 
 /** Runs one mirror search: the match-cap probe, then the search. */
 export type MirrorSearcher = (
@@ -54,13 +57,24 @@ export type MirrorSearcher = (
  * Probe, then search — the one place that order lives. A free-text term that
  * reaches the match cap is not searched: the caller answers it from the live
  * API (issue #49). Category- and date-only searches skip the probe.
+ *
+ * A term search reads `papers_fts`, which the next writer open on a file
+ * rewound below the current schema version drops and refills in 5,000-row
+ * transactions (`mirror:verify`'s full-text restore rewinds it), so it first
+ * re-reads the version on the store's own connection: an older file answers
+ * `not_ready` with the status an unopened store's open would report, and the
+ * caller goes live, until the writer records the current version once the
+ * index is whole. Category- and date-only searches never read the index and
+ * keep serving.
  */
 export function searchWithinCap(
   store: MirrorStore,
   options: MirrorSearchOptions,
 ): WithinCapOutcome {
-  if (options.matchExpr !== undefined && store.matchReachesCap(options.matchExpr)) {
-    return { status: 'over_cap' };
+  if (options.matchExpr !== undefined) {
+    const reader = store.schemaNotReady();
+    if (reader) return { status: 'not_ready', reader };
+    if (store.matchReachesCap(options.matchExpr)) return { status: 'over_cap' };
   }
   return { status: 'searched', ...store.search(options) };
 }

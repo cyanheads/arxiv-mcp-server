@@ -5,7 +5,9 @@
  * grammar: only uppercase `AND`, `OR`, and `ANDNOT` are operators (`AND NOT`
  * reads as `ANDNOT`), operands with no operator between them are joined with
  * `OR`, and every operator shares one precedence and groups to the right
- * (`a op b op c` = `a op (b op c)`). Lifts `cat:` operands into category groups
+ * (`a op b op c` = `a op (b op c)`), and an unquoted hyphenated value is the
+ * AND of its parts outside `au:` (`ti:x-ray` = `ti:x AND ti:ray`, issue #106).
+ * Lifts `cat:` operands into category groups
  * that apply against the indexed category columns instead of FTS, and
  * `submittedDate:[… TO …]` into ISO bounds on the indexed `published` column —
  * but only an operand that is a conjunct of the whole query, the one place a
@@ -56,8 +58,12 @@ export interface MirrorQuery {
  *   bounds, so it never needs this.
  * - `empty_field_value` — a field prefix with nothing, or only whitespace, after
  *   it (`ti:`, `ti: x`, `ti:""`): arXiv binds the next word or refuses the
- *   query, and the mirror would drop the column or the filter.
- * - `empty_phrase` — a quoted phrase with no words in it (`""`, `"  "`).
+ *   query, and the mirror would drop the column or the filter. Also an
+ *   unquoted value outside `au:` whose every hyphen part is empty or holds no
+ *   word character (`ti:-`, `ti:--`): arXiv matches nothing for it, and FTS5
+ *   would be handed a phrase with no token.
+ * - `empty_phrase` — a quoted phrase with no words in it (`""`, `"  "`), or an
+ *   unprefixed term of that hyphen-only kind (`-`).
  * - `empty_query` — no term, no category, and no date window is left to match,
  *   which on the mirror would return every paper it holds.
  * - `field_not_in_mirror` — an `rn:` (report number), `id:`, or
@@ -68,21 +74,24 @@ export interface MirrorQuery {
  *   `OR` or on the right of an `ANDNOT`, where no filter beside the FTS match
  *   expresses it.
  * - `multiword_author` — an `au:` value of more than one word as the mirror's
- *   FTS tokenizer splits it (`au:"hinton g"`, `au:J.A.Hinton`, `au:o'brien`), or
+ *   FTS tokenizer splits it once the author fold has run (`au:"hinton g"`,
+ *   `au:J.A.Hinton`, `au:o'brien`, `au:jarillo–herrero` with an en dash), or
  *   one holding an underscore (`au:del_maestro`), wherever it sits. arXiv
  *   matches such a value inside one author's name, its words in any order with
  *   others between them, and reads `_` as a space; the mirror's `authors`
  *   column is the whole author list as one string, so it matches an ordered
  *   phrase that can span two authors, and keeps `_` inside a token. A
- *   hyphenated surname is one word on both paths and stays. See issue #96.
+ *   hyphenated surname is one word on both paths and stays: the fold writes its
+ *   `-` as a private-use character the tokenizer keeps. See issues #96, #106.
  * - `no_positive_term` — with its filters lifted, the query or a parenthesized
  *   group in it keeps terms only on the right of an `ANDNOT`, which FTS5 cannot
  *   match on their own (`(cat:cs.LG ANDNOT survey) AND transformer` included).
  * - `stopword_term` — an operand that is one word arXiv's index drops
- *   ({@link STOPWORDS}): arXiv matches almost no paper for it and the mirror
- *   almost every paper, so beside `OR` (adjacency included) it would widen the
- *   answer to every paper the rest of the query allows. It goes live wherever it
- *   sits, beside `AND` too.
+ *   ({@link STOPWORDS}), or an unquoted hyphenated value outside `au:` whose
+ *   every part is one (`ti:of-the`): arXiv matches almost no paper for it and
+ *   the mirror almost every paper, so beside `OR` (adjacency included) it would
+ *   widen the answer to every paper the rest of the query allows. It goes live
+ *   wherever it sits, beside `AND` too.
  * - `unbalanced_parens` — the grouping has no single reading.
  */
 export type LiveRouteReason =
@@ -125,7 +134,7 @@ type Token = Span &
   (
     | { kind: Operator | 'lparen' | 'rparen' }
     | { kind: 'daterange'; from: string; to: string }
-    | { kind: 'field'; field: Field; value: string }
+    | { kind: 'field'; field: Field; value: string; phrase: boolean }
     | { kind: 'unserved' }
     | { kind: 'term'; value: string; phrase: boolean }
   );
@@ -186,18 +195,20 @@ const STOPWORDS: ReadonlySet<string> = new Set([
 
 /**
  * A character the mirror's FTS tokenizer keeps inside a token: its
- * `unicode61 … tokenchars '-_'` (schema.ts) splits on everything but letters,
- * numbers, private-use characters, `-`, and `_`. A combining mark counts as a
- * separator here, though the tokenizer folds the Latin diacritics into the
- * letter before them: a value written decomposed goes live, never the reverse.
+ * `unicode61 … tokenchars '_'` (schema.ts) splits on everything but letters,
+ * numbers, private-use characters, and `_`, a hyphen included. A combining mark
+ * counts as a separator here, though the tokenizer folds the Latin diacritics
+ * into the letter before them: a value written decomposed goes live, never the
+ * reverse.
  */
-const FTS_TOKEN_CHAR = /^[\p{L}\p{N}\p{Co}-]$/u;
+const FTS_TOKEN_CHAR = /^[\p{L}\p{N}\p{Co}_]$/u;
 
 /**
- * Whether an `au:` value is more than one word to arXiv: two or more tokens as
- * the mirror's FTS tokenizer splits them, or an underscore, which arXiv reads as
- * a space and the tokenizer keeps inside a token. Scans each character once and
- * stops at the second word.
+ * Whether a folded `au:` value is more than one word to arXiv: two or more
+ * tokens as the mirror's FTS tokenizer splits them, or an underscore, which
+ * arXiv reads as a space and the tokenizer keeps inside a token. The fold has
+ * written each `-` as a private-use character, so a hyphenated name is one
+ * word. Scans each character once and stops at the second word.
  */
 function holdsSeveralWords(value: string): boolean {
   let words = 0;
@@ -212,6 +223,24 @@ function holdsSeveralWords(value: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * What the non-author columns match for a value outside `au:`: the value as one
+ * phrase when it is quoted or holds no `-`, which the tokenizer splits into an
+ * ordered phrase; otherwise its parts at each `-`, AND-ed as arXiv parses an
+ * unquoted hyphenated value (issue #106), less the parts that hold no word
+ * character and those arXiv's index drops ({@link STOPWORDS}). FTS5 matches
+ * nothing for a phrase with no token, so such a part would empty the AND. Or
+ * why nothing is left: `no_word` when no part holds a word character,
+ * `stopword` when every one that does is dropped.
+ */
+function textTerms(value: string, phrase: boolean): readonly string[] | 'no_word' | 'stopword' {
+  if (phrase || !value.includes('-')) return [value];
+  const parts = value.split('-').filter((part) => [...part].some((ch) => FTS_TOKEN_CHAR.test(ch)));
+  if (parts.length === 0) return 'no_word';
+  const terms = parts.filter((part) => !STOPWORDS.has(part.toLowerCase()));
+  return terms.length > 0 ? terms : 'stopword';
 }
 
 /**
@@ -273,11 +302,11 @@ function tokenize(input: string): Token[] {
       const field = FIELD_MAP.get(fieldName);
       if (field || UNSERVED_FIELDS.has(fieldName)) {
         i += fieldMatch[0].length;
-        const { value, consumed } = consumeValue(input, i);
+        const { value, phrase, consumed } = consumeValue(input, i);
         i += consumed;
         tokens.push(
           field
-            ? { kind: 'field', field, value, start, end: i }
+            ? { kind: 'field', field, value, phrase, start, end: i }
             : { kind: 'unserved', start, end: i },
         );
         continue;
@@ -344,9 +373,10 @@ function consumeValue(
 
 /**
  * A node of the parsed query: an operand, a parenthesized group, or an operator
- * with its two operands. A `text` operand is one FTS5 phrase, in the column its
- * prefix names (any column when it has none), or the `all:` disjunction across
- * the columns. `filters` and `catOnly` are settled when the node is built.
+ * with its two operands. A `text` operand matches in the column its prefix
+ * names (any column when it has none), or across the columns for `all:`: its
+ * `terms` in the non-author columns ({@link textTerms}), its folded value in
+ * `authors`. `filters` and `catOnly` are settled when the node is built.
  */
 type Node = {
   /** Only `cat:` operands, alone or in groups of their own, joined by `OR`: one category group. */
@@ -356,7 +386,7 @@ type Node = {
 } & (
   | { kind: 'cat'; value: string }
   | { kind: 'window'; from: string; to: string }
-  | { kind: 'text'; field?: TextField; value: string }
+  | { kind: 'text'; field?: TextField; value: string; terms: readonly string[] }
   | { kind: 'group'; child: Node }
   | { kind: Operator; left: Node; right: Node }
 );
@@ -432,26 +462,40 @@ function parse(tokens: readonly Token[]): { root: Node | undefined } | LiveQuery
       case 'daterange':
         attach(frame, { kind: 'window', from: t.from, to: t.to, filters: true, catOnly: false });
         break;
-      case 'field':
+      case 'field': {
         if (t.value.trim().length === 0) return live('empty_field_value');
-        if (t.field !== 'cat' && STOPWORDS.has(t.value.trim().toLowerCase())) {
-          return live('stopword_term');
+        if (t.field === 'cat') {
+          attach(frame, { kind: 'cat', value: t.value, filters: true, catOnly: true });
+          break;
         }
-        if (t.field === 'au' && holdsSeveralWords(t.value)) return live('multiword_author');
-        attach(
-          frame,
-          t.field === 'cat'
-            ? { kind: 'cat', value: t.value, filters: true, catOnly: true }
-            : { kind: 'text', field: t.field, value: t.value, filters: false, catOnly: false },
-        );
+        if (STOPWORDS.has(t.value.trim().toLowerCase())) return live('stopword_term');
+        if (t.field === 'au' && holdsSeveralWords(foldAuthorText(t.value))) {
+          return live('multiword_author');
+        }
+        const terms = t.field === 'au' ? [t.value] : textTerms(t.value, t.phrase);
+        if (terms === 'no_word') return live('empty_field_value');
+        if (terms === 'stopword') return live('stopword_term');
+        attach(frame, {
+          kind: 'text',
+          field: t.field,
+          value: t.value,
+          terms,
+          filters: false,
+          catOnly: false,
+        });
         break;
+      }
       case 'unserved':
         return live('field_not_in_mirror');
-      case 'term':
+      case 'term': {
         if (t.value.trim().length === 0) return live('empty_phrase');
         if (STOPWORDS.has(t.value.trim().toLowerCase())) return live('stopword_term');
-        attach(frame, { kind: 'text', value: t.value, filters: false, catOnly: false });
+        const terms = textTerms(t.value, t.phrase);
+        if (terms === 'no_word') return live('empty_phrase');
+        if (terms === 'stopword') return live('stopword_term');
+        attach(frame, { kind: 'text', value: t.value, terms, filters: false, catOnly: false });
         break;
+      }
     }
   }
   if (stack.length > 1) return live('unbalanced_parens');
@@ -628,7 +672,7 @@ function emitMatch(root: Node): string {
     }
     switch (next.kind) {
       case 'text':
-        out.push(ftsOperand(next.field, next.value));
+        out.push(ftsOperand(next.field, next.value, next.terms));
         break;
       case 'group':
         work.push(')', next.child, '(');
@@ -649,23 +693,35 @@ function emitMatch(root: Node): string {
 const UNFOLDED_COLUMNS = `{${ALL_COLUMNS.filter((col) => col !== FTS_COLUMN.au).join(' ')}}`;
 
 /**
- * The FTS5 operand for one text value. Wherever it reaches `authors` — an
- * `au:` value, and the authors arm of `all:` and of an unprefixed term — the
- * value is folded to arXiv's ASCII spellings as the index folds that column
- * (issue #100); every other column matches it as written. An unprefixed term
- * splits into a column filter and the authors arm only when the fold changes
- * the value, so one with no letter to fold emits what it always has.
+ * The FTS5 operand for one text value. Every column but `authors` matches its
+ * `terms` as written: the value as one phrase, or the AND of an unquoted
+ * value's hyphen parts in parentheses, so the column filter covers every part
+ * (`ti:x-ray` → `title:("x" AND "ray")`, issue #106). Wherever the value
+ * reaches `authors` — an `au:` value, and the authors arm of `all:` and of an
+ * unprefixed term — it is folded whole as arXiv's author search reads it and
+ * as the index folds that column, its hyphens kept inside one word (issues
+ * #100, #106, #107). An `all:` value split at a hyphen ANDs its parts across
+ * the four other columns, as arXiv's `all:x AND all:ray` does. An unprefixed
+ * term splits into a column filter and the authors arm only when its terms
+ * differ from the value or its fold changes more than its case, so one with
+ * nothing to split or fold emits what it always has.
  */
-function ftsOperand(field: TextField | undefined, raw: string): string {
+function ftsOperand(field: TextField | undefined, raw: string, terms: readonly string[]): string {
   const value = quoteFtsValue(raw);
-  if (field !== undefined && field !== 'au' && field !== 'all')
-    return `${FTS_COLUMN[field]}:${value}`;
+  const quoted = terms.map(quoteFtsValue);
+  const matched = quoted.length === 1 ? quoted.join('') : `(${quoted.join(' AND ')})`;
+  if (field !== undefined && field !== 'au' && field !== 'all') {
+    return `${FTS_COLUMN[field]}:${matched}`;
+  }
   const author = quoteFtsValue(foldAuthorText(raw));
   if (field === 'au') return `${FTS_COLUMN.au}:${author}`;
+  const split = `(${UNFOLDED_COLUMNS}:${matched} OR ${FTS_COLUMN.au}:${author})`;
   if (field === 'all') {
-    return `(${ALL_COLUMNS.map((col) => `${col}:${col === FTS_COLUMN.au ? author : value}`).join(' OR ')})`;
+    return matched === value
+      ? `(${ALL_COLUMNS.map((col) => `${col}:${col === FTS_COLUMN.au ? author : value}`).join(' OR ')})`
+      : split;
   }
-  return author === value ? value : `(${UNFOLDED_COLUMNS}:${value} OR ${FTS_COLUMN.au}:${author})`;
+  return matched === value && author.toLowerCase() === value.toLowerCase() ? value : split;
 }
 
 // ---------------------------------------------------------------------------

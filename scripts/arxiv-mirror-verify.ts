@@ -3,23 +3,37 @@
  * runs any migration it still needs, so this upgrades an older file first),
  * each object a migration redefines — the date and paper_id indexes, the fill
  * trigger, and the FTS index with its content view and sync triggers — against
- * the schema module's definition, then PRAGMA integrity_check and quick_check.
+ * the schema module's definition, then PRAGMA integrity_check, then the FTS
+ * index against the `papers` rows it indexes (FTS5's rank-1 integrity-check).
  * Exits non-zero on any failure so cron / health-check jobs can surface it
  * immediately. A missing or redefined object is reported with the statements
  * that restore it, each printed once; no open restores one, this script's
  * included. For an index or the fill trigger they are its drop and its create.
- * For a part of the FTS index they rewind the recorded schema version to 6, so
- * the next writer open, this script's included, rebuilds the index under the
- * migration lease: the index may have drifted from `papers` meanwhile, and only
- * a rebuild repairs that.
+ * For a part of the FTS index, and for an index that disagrees with `papers`,
+ * the statement rewinds the recorded schema version to the one before the
+ * last migration that rebuilds the index, so the next writer open, this
+ * script's included, rebuilds it under the migration lease: only a rebuild
+ * repairs an index that has drifted from `papers`. A file integrity_check finds
+ * damaged fails there, before the content check runs, with no rewind: a
+ * rebuild repairs drift, not damaged pages.
+ *
+ * The content check runs as an `INSERT`, so it holds the database write lock
+ * until it finishes, for a time linear in the rows indexed (about a minute on
+ * a full-size mirror). A refresh, harvest, or second verify that opens the
+ * file or commits a page meanwhile fails on SQLITE_BUSY after the writer's 5 s
+ * busy timeout (a harvest's next run resumes from its last committed
+ * checkpoint); the server's query-only reads never wait. Run verify outside a
+ * refresh.
  *
  * Usage:
  *   bun run mirror:verify
  *
  * Exit status:
  *   0   the file is on the current schema, holds every object a migration
- *       redefines as the schema defines it, and passes both checks
- *   1   a check or the schema migration failed
+ *       redefines as the schema defines it, passes integrity_check, and its
+ *       FTS index matches `papers`
+ *   1   a check or the schema migration failed, or a check could not run
+ *       (another writer held the lock past the busy timeout)
  *   75  another writer is migrating the mirror file's schema; nothing changed,
  *       verify again once it finishes (the message names its pid)
  *
@@ -67,6 +81,15 @@ async function main(): Promise<void> {
     for (const line of result.results) console.log(`  ${line}`);
     if (!result.ok) {
       console.error('Integrity check FAILED');
+      process.exit(1);
+    }
+    const content = store.checkFtsContent();
+    console.log(`  papers_fts against papers: ${content.status}`);
+    if (content.status === 'differs') {
+      console.error(
+        'Full-text index FAILED: papers_fts disagrees with the papers rows it indexes. Opening the file does not rebuild it; run this statement against it, then verify again:',
+      );
+      for (const sql of content.restore) console.error(`${sql};`);
       process.exit(1);
     }
     console.log('Mirror OK');

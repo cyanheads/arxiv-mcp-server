@@ -29,13 +29,18 @@ import {
 import { MirrorStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
 
+/** What the author fold writes for `-` (U+E000, invisible), so a hyphenated name is one word (#106). */
+const PUA_HYPHEN = String.fromCharCode(0xe000);
+
 /**
- * The expansion `all:` emits — one disjunct per indexed FTS column. Spelled out
- * literally once, in the `expands all:` case below; every other assertion uses
- * this so it keeps testing operator/paren structure rather than the column list.
+ * The expansion `all:` emits — one disjunct per indexed FTS column, `authors`
+ * holding the value as the author fold spells it (`author`, when that differs).
+ * Spelled out literally once, in the `expands all:` case below; every other
+ * assertion uses this so it keeps testing operator/paren structure rather than
+ * the column list.
  */
-const allCols = (v: string): string =>
-  `(title:"${v}" OR authors:"${v}" OR abstract:"${v}" OR comment:"${v}" OR journal_ref:"${v}")`;
+const allCols = (v: string, author = v): string =>
+  `(title:"${v}" OR authors:"${author}" OR abstract:"${v}" OR comment:"${v}" OR journal_ref:"${v}")`;
 
 /** The mirror's translation of `query`, failing the test when the query goes live instead. */
 function mirrored(query: string): MirrorQuery {
@@ -164,20 +169,21 @@ describe('translateQuery — adjacency joins with OR, never an implicit FTS5 joi
   });
 
   it('joins two user-parenthesized groups with OR', () => {
-    expect(mirrored('(foo) (bar)').matchExpr).toBe('("foo") OR ("bar")');
+    // `fig`, not `foo`: arXiv's author search reads `foo` as `fo` (#107), which splits the term.
+    expect(mirrored('(fig) (bar)').matchExpr).toBe('("fig") OR ("bar")');
   });
 
   it('joins a bare term and a user-parenthesized all: group with OR', () => {
-    expect(mirrored('bar (all:foo)').matchExpr).toBe(`"bar" OR (${allCols('foo')})`);
+    expect(mirrored('bar (all:fig)').matchExpr).toBe(`"bar" OR (${allCols('fig')})`);
   });
 
   it('joins bare phrases with OR', () => {
-    expect(mirrored('foo bar').matchExpr).toBe('"foo" OR "bar"');
+    expect(mirrored('fig bar').matchExpr).toBe('"fig" OR "bar"');
   });
 
   it('joins column qualifiers and phrases with OR', () => {
-    expect(mirrored('ti:foo bar').matchExpr).toBe('title:"foo" OR "bar"');
-    expect(mirrored('foo ti:bar').matchExpr).toBe('"foo" OR title:"bar"');
+    expect(mirrored('ti:fig bar').matchExpr).toBe('title:"fig" OR "bar"');
+    expect(mirrored('fig ti:bar').matchExpr).toBe('"fig" OR title:"bar"');
   });
 
   it('preserves explicit operators without doubling them up', () => {
@@ -187,7 +193,7 @@ describe('translateQuery — adjacency joins with OR, never an implicit FTS5 joi
   });
 
   it('joins consecutive all: expansions with OR', () => {
-    expect(mirrored('all:foo all:bar').matchExpr).toBe(`${allCols('foo')} OR ${allCols('bar')}`);
+    expect(mirrored('all:fig all:bar').matchExpr).toBe(`${allCols('fig')} OR ${allCols('bar')}`);
   });
 
   it('joins across literal-paren ↔ all: boundaries in both directions with OR', () => {
@@ -757,10 +763,10 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     ['au:hinton', 'authors:"hinton"'],
     ['au:"hinton"', 'authors:"hinton"'],
     ['au:" hinton "', 'authors:"hinton"'],
-    // One token on both paths: 152 papers live and on the mirror.
-    ['au:jarillo-herrero', 'authors:"jarillo-herrero"'],
+    // One token on both paths: 152 papers live and on the mirror (the fold keeps the hyphen in the word, #106).
+    ['au:jarillo-herrero', `authors:"jarillo${PUA_HYPHEN}herrero"`],
     ['au:hinton AND cat:cs.LG', 'authors:"hinton"'],
-    ['au:müller', 'authors:"müller"'],
+    ['au:müller', 'authors:"muller"'],
     ['au:张三', 'authors:"张三"'],
     // A separator at either end leaves one word.
     ['au:hinton.', 'authors:"hinton."'],
@@ -768,7 +774,7 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     // Only `au:` is read per author; other fields keep the mirror's phrase match.
     ['ti:"hinton g"', 'title:"hinton g"'],
     ['"hinton geoffrey"', '"hinton geoffrey"'],
-    ['all:del_maestro', allCols('del_maestro')],
+    ['all:del_maestro', allCols('del_maestro', 'del_mastro')],
   ])('keeps %j on the mirror: an author value of one word', (query, matchExpr) => {
     expect(mirrored(query).matchExpr).toBe(matchExpr);
   });
@@ -782,15 +788,16 @@ describe('translateQuery — author values folded to ASCII (issue #100)', () => 
     `({title abstract comment journal_ref}:"${value}" OR authors:"${folded}")`;
 
   it.each([
-    ['au:Tworzydlo', 'authors:"Tworzydlo"'],
-    ['au:Atilgan AND cat:astro-ph.GA', 'authors:"Atilgan"'],
-    // A letter that decomposes is folded by the index's tokenizer, in the query too.
-    ['au:müller', 'authors:"müller"'],
-    ['au:Sánchez', 'authors:"Sánchez"'],
-    ['all:Lojasiewicz', allCols('Lojasiewicz')],
-    ['all:Poincaré', allCols('Poincaré')],
+    // The author fold lowers ASCII (#107); the tokenizer lowers every letter, so the match is the same.
+    ['au:Tworzydlo', 'authors:"tworzydlo"'],
+    ['au:Atilgan AND cat:astro-ph.GA', 'authors:"atilgan"'],
+    // A decomposable a, e, o, or u the fold spells as its base before the pair steps (#107).
+    ['au:müller', 'authors:"muller"'],
+    ['au:Sánchez', 'authors:"sanchez"'],
+    ['all:Lojasiewicz', allCols('Lojasiewicz', 'lojasiewicz')],
+    ['all:Poincaré', allCols('Poincaré', 'poincare')],
     ['Tworzydlo', '"Tworzydlo"'],
-    ['"Sánchez Fernán"', '"Sánchez Fernán"'],
+    ['"Sánchez Fernán"', splitArms('Sánchez Fernán', 'sanchez fernan')],
     ['a ANDNOT Tworzydlo', '"a" NOT "Tworzydlo"'],
     [
       '(Tworzydlo OR Beenakker) AND ti:transport',
@@ -801,42 +808,42 @@ describe('translateQuery — author values folded to ASCII (issue #100)', () => 
     ['abs:Łojasiewicz', 'abstract:"Łojasiewicz"'],
     ['co:Kjærgaard', 'comment:"Kjærgaard"'],
     ['jr:Øresund', 'journal_ref:"Øresund"'],
-  ])('emits %j as it always has', (query, matchExpr) => {
+  ])('emits %j with no letter of #100’s table to fold', (query, matchExpr) => {
     expect(mirrored(query).matchExpr).toBe(matchExpr);
   });
 
   // The fold's letter table is pinned in author-fold.test.ts; these cases wire it to each prefix.
   it.each([
-    ['au:Tworzydło', 'authors:"Tworzydlo"'],
-    ['au:Atılgan', 'authors:"Atilgan"'],
-    ['au:Mikołaj AND au:Krupski', 'authors:"Mikolaj" AND authors:"Krupski"'],
-    ['au:"Tworzydło"', 'authors:"Tworzydlo"'],
-    ['au:Łącki-Kowalski', 'authors:"Lącki-Kowalski"'],
-    ['AU:ØSTERGÅRD', 'authors:"OSTERGÅRD"'],
-    ['au:Þorsteinsson', 'authors:"Thorsteinsson"'],
-    ['au:Meißner AND cat:nucl-th', 'authors:"Meissner"'],
-    ['au:Tworzydło AND cat:cond-mat', 'authors:"Tworzydlo"'],
+    ['au:Tworzydło', 'authors:"tworzydlo"'],
+    ['au:Atılgan', 'authors:"atilgan"'],
+    ['au:Mikołaj AND au:Krupski', 'authors:"mikolaj" AND authors:"krupski"'],
+    ['au:"Tworzydło"', 'authors:"tworzydlo"'],
+    ['au:Łącki-Kowalski', `authors:"lacki${PUA_HYPHEN}kowalski"`],
+    ['AU:ØSTERGÅRD', 'authors:"ostergard"'],
+    ['au:Þorsteinsson', 'authors:"thorsteinsson"'],
+    ['au:Meißner AND cat:nucl-th', 'authors:"meissner"'],
+    ['au:Tworzydło AND cat:cond-mat', 'authors:"tworzydlo"'],
     [
       'all:Tworzydło',
-      '(title:"Tworzydło" OR authors:"Tworzydlo" OR abstract:"Tworzydło" OR comment:"Tworzydło" OR journal_ref:"Tworzydło")',
+      '(title:"Tworzydło" OR authors:"tworzydlo" OR abstract:"Tworzydło" OR comment:"Tworzydło" OR journal_ref:"Tworzydło")',
     ],
     [
       'all:Kjærgaard',
-      '(title:"Kjærgaard" OR authors:"Kjaergaard" OR abstract:"Kjærgaard" OR comment:"Kjærgaard" OR journal_ref:"Kjærgaard")',
+      '(title:"Kjærgaard" OR authors:"kjargard" OR abstract:"Kjærgaard" OR comment:"Kjærgaard" OR journal_ref:"Kjærgaard")',
     ],
-    ['Tworzydło', splitArms('Tworzydło', 'Tworzydlo')],
-    ['Məmmədov', splitArms('Məmmədov', 'Mammadov')],
-    ['"Jakub Łącki"', splitArms('Jakub Łącki', 'Jakub Lącki')],
-    ['Tworzydło"J', splitArms('Tworzydło""J', 'Tworzydlo""J')],
+    ['Tworzydło', splitArms('Tworzydło', 'tworzydlo')],
+    ['Məmmədov', splitArms('Məmmədov', 'mammadov')],
+    ['"Jakub Łącki"', splitArms('Jakub Łącki', 'jakub lacki')],
+    ['Tworzydło"J', splitArms('Tworzydło""J', 'tworzydlo""j')],
     // The split arms are one operand: every operator around them keeps its grouping.
-    ['a ANDNOT Tworzydło', `"a" NOT ${splitArms('Tworzydło', 'Tworzydlo')}`],
-    ['Tworzydło ANDNOT a', `${splitArms('Tworzydło', 'Tworzydlo')} NOT "a"`],
-    ['Beenakker Tworzydło', `"Beenakker" OR ${splitArms('Tworzydło', 'Tworzydlo')}`],
+    ['a ANDNOT Tworzydło', `"a" NOT ${splitArms('Tworzydło', 'tworzydlo')}`],
+    ['Tworzydło ANDNOT a', `${splitArms('Tworzydło', 'tworzydlo')} NOT "a"`],
+    ['Beenakker Tworzydło', `"Beenakker" OR ${splitArms('Tworzydło', 'tworzydlo')}`],
     [
       'ti:transport AND (Tworzydło OR all:Nørskov)',
-      `title:"transport" AND (${splitArms('Tworzydło', 'Tworzydlo')} OR (title:"Nørskov" OR authors:"Norskov" OR abstract:"Nørskov" OR comment:"Nørskov" OR journal_ref:"Nørskov"))`,
+      `title:"transport" AND (${splitArms('Tworzydło', 'tworzydlo')} OR (title:"Nørskov" OR authors:"norskov" OR abstract:"Nørskov" OR comment:"Nørskov" OR journal_ref:"Nørskov"))`,
     ],
-    ['ti:Tworzydło OR au:Tworzydło', 'title:"Tworzydło" OR authors:"Tworzydlo"'],
+    ['ti:Tworzydło OR au:Tworzydło', 'title:"Tworzydło" OR authors:"tworzydlo"'],
   ])('emits %j with its author values folded', (query, matchExpr) => {
     expect(mirrored(query).matchExpr).toBe(matchExpr);
   });
@@ -884,6 +891,15 @@ describe('translateQuery — linear on caller-sized author folds (issue #100)', 
     ['a long au: digit run', (n: number) => `au:${'7'.repeat(n)}`],
     ['a long line ending in a break', (n: number) => `${'§1 ł'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n: number) => 'ł \r\n'.repeat(n / 4)],
+    // Issue #107 — the digraph steps, on one value and on many.
+    ['one long au: word of folded pairs', (n: number) => `au:${'Mueller'.repeat(n / 7)}`],
+    ['adjacent unprefixed terms the fold changes', (n: number) => 'Michael '.repeat(n / 8)],
+    // Issue #106 — the hyphen split.
+    ['one long ti: value of hyphen parts', (n: number) => `ti:${'x-'.repeat(n / 2)}`],
+    ['one long ti: value of dropped parts', (n: number) => `ti:${'of-.-'.repeat(n / 5)}x`],
+    ['a ti: value of hyphens only', (n: number) => `ti:${'-'.repeat(n)}`],
+    ['adjacent unprefixed hyphenated terms', (n: number) => 'x-ray '.repeat(n / 6)],
+    ['one long all: value of hyphen parts', (n: number) => `all:${'Ø-'.repeat(n / 2)}`],
   ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
     const times: number[] = [];
     for (let size = 5_000; size <= 320_000; size *= 2) {
@@ -894,6 +910,189 @@ describe('translateQuery — linear on caller-sized author folds (issue #100)', 
       times.push(ms);
     }
     expect((times.at(-1) ?? 0) / (times[0] ?? 1), JSON.stringify(times)).toBeLessThan(256);
+  });
+});
+
+// Issue #106 — arXiv splits a word at a hyphen in titles, abstracts, comments, and
+// journal refs, and reads an unquoted hyphenated value as the AND of its parts
+// (`ti:x-ray` = `ti:x AND ti:ray`; quoted, it is a phrase). Its author search
+// keeps a hyphenated name one word.
+describe('translateQuery — hyphenated values (issue #106)', () => {
+  /** An `all:` or unprefixed value split at its hyphens: the four other columns AND the parts, `authors` keeps one word. */
+  const splitParts = (parts: readonly string[], author: string): string => {
+    const terms =
+      parts.length === 1 ? `"${parts[0]}"` : `(${parts.map((p) => `"${p}"`).join(' AND ')})`;
+    return `({title abstract comment journal_ref}:${terms} OR authors:"${author}")`;
+  };
+
+  it.each([
+    ['ti:Sobolev-Poincaré', 'title:("Sobolev" AND "Poincaré")'],
+    [
+      'ti:polytopic AND ti:Sobolev-Poincaré',
+      'title:"polytopic" AND title:("Sobolev" AND "Poincaré")',
+    ],
+    ['ti:x-ray', 'title:("x" AND "ray")'],
+    ['TI:x-ray', 'title:("x" AND "ray")'],
+    // TeX's en dash, as the arXiv API serves it.
+    ['ti:Reed--Muller', 'title:("Reed" AND "Muller")'],
+    ['ti:non-Hermitian-like', 'title:("non" AND "Hermitian" AND "like")'],
+    ['abs:x-ray', 'abstract:("x" AND "ray")'],
+    ['co:camera-ready', 'comment:("camera" AND "ready")'],
+    ['jr:1-10', 'journal_ref:("1" AND "10")'],
+    // A dropped word in any case, an empty part, or a part with no word character goes; one part left is a plain term.
+    ['ti:state-of-the-art', 'title:("state" AND "art")'],
+    ['ti:State-Of-The-Art', 'title:("State" AND "Art")'],
+    ['ti:x-of', 'title:"x"'],
+    ['ti:x-', 'title:"x"'],
+    ['ti:-x', 'title:"x"'],
+    ['ti:x-.', 'title:"x"'],
+    ['ti:x--.-ray', 'title:("x" AND "ray")'],
+    ['ti:Sobolev-Poincaré,', 'title:("Sobolev" AND "Poincaré,")'],
+    ['ti:x-"ray', 'title:("x" AND """ray")'],
+    // `_` is a word character, as the tokenizer keeps it inside a token.
+    ['ti:x-__', 'title:("x" AND "__")'],
+    // `all:` and an unprefixed term AND the parts across the four columns; the authors arm stays one word.
+    ['all:x-ray', splitParts(['x', 'ray'], `x${PUA_HYPHEN}ray`)],
+    ['x-ray', splitParts(['x', 'ray'], `x${PUA_HYPHEN}ray`)],
+    ['Sobolev-Poincaré', splitParts(['Sobolev', 'Poincaré'], `sobolev${PUA_HYPHEN}poincare`)],
+    [
+      'state-of-the-art',
+      splitParts(['state', 'art'], `state${PUA_HYPHEN}of${PUA_HYPHEN}the${PUA_HYPHEN}art`),
+    ],
+    ['x-of', splitParts(['x'], `x${PUA_HYPHEN}of`)],
+    // An author value keeps its hyphens inside one word.
+    ['au:jarillo-herrero', `authors:"jarillo${PUA_HYPHEN}herrero"`],
+    ['au:Halpern-Leistner', `authors:"halpern${PUA_HYPHEN}leistner"`],
+    // …and skips the part rules: a name of stopword parts is still one word.
+    ['au:of-the', `authors:"of${PUA_HYPHEN}the"`],
+    // Every operator around a split value keeps its grouping.
+    ['ti:x-ray AND ti:Sobolev', 'title:("x" AND "ray") AND title:"Sobolev"'],
+    ['ti:x-ray OR abs:y', 'title:("x" AND "ray") OR abstract:"y"'],
+    ['a ANDNOT ti:x-ray', '"a" NOT title:("x" AND "ray")'],
+    ['ti:x-ray ANDNOT a', 'title:("x" AND "ray") NOT "a"'],
+    ['(ti:x-ray)', '(title:("x" AND "ray"))'],
+    ['a x-ray', `"a" OR ${splitParts(['x', 'ray'], `x${PUA_HYPHEN}ray`)}`],
+  ])('emits %j with its hyphen parts AND-ed', (query, matchExpr) => {
+    expect(mirrored(query).matchExpr).toBe(matchExpr);
+  });
+
+  it('lifts a filter beside a split value as it does beside any term', () => {
+    expect(mirrored('ti:x-ray AND cat:cs.LG')).toMatchObject({
+      matchExpr: 'title:("x" AND "ray")',
+      categoryGroups: [['cs.LG']],
+    });
+  });
+
+  it.each([
+    // A quoted value stays one phrase, which the tokenizer splits at the hyphen.
+    ['ti:"Sobolev-Poincaré"', 'title:"Sobolev-Poincaré"'],
+    ['jr:"1-10"', 'journal_ref:"1-10"'],
+    ['abs:"x-ray"', 'abstract:"x-ray"'],
+    // An underscore stays inside a token: arXiv's `ti:k_t` matches `$K_t$`, not `k t`.
+    ['ti:k_t', 'title:"k_t"'],
+    ['ti:transformer', 'title:"transformer"'],
+    ['abs:dynamics', 'abstract:"dynamics"'],
+    ['co:ICML', 'comment:"ICML"'],
+    ['jr:Nature', 'journal_ref:"Nature"'],
+    ['ti:"deep learning"', 'title:"deep learning"'],
+    ['transformer', '"transformer"'],
+    ['"deep learning"', '"deep learning"'],
+    ['all:dark', allCols('dark')],
+  ])('emits %j as it always has: no hyphen to split', (query, matchExpr) => {
+    expect(mirrored(query).matchExpr).toBe(matchExpr);
+  });
+
+  it('keeps a quoted unprefixed phrase one phrase in the four columns and one word in authors', () => {
+    expect(mirrored('"x-ray"').matchExpr).toBe(
+      `({title abstract comment journal_ref}:"x-ray" OR authors:"x${PUA_HYPHEN}ray")`,
+    );
+  });
+
+  it.each([
+    ['ti:-', 'empty_field_value'],
+    ['ti:--', 'empty_field_value'],
+    ['ti:-.-', 'empty_field_value'],
+    ['abs:-', 'empty_field_value'],
+    ['all:-', 'empty_field_value'],
+    ['x AND ti:-', 'empty_field_value'],
+    ['-', 'empty_phrase'],
+    ['--', 'empty_phrase'],
+    ['x OR -', 'empty_phrase'],
+    ['ti:of-the', 'stopword_term'],
+    ['ti:Of-The', 'stopword_term'],
+    ['ti:the-of-and', 'stopword_term'],
+    ['jr:of-.', 'stopword_term'],
+    ['of-the', 'stopword_term'],
+    ['x AND all:of-the', 'stopword_term'],
+    // An en dash is a separator, so this author value is two words (#96).
+    ['au:jarillo–herrero', 'multiword_author'],
+  ])('routes %j live: no part of its value is left to match (%s)', (query, reason) => {
+    expect(translateQuery(query)).toEqual({ route: 'live', reason });
+  });
+});
+
+// Issue #107 — arXiv's author search folds accents, then German `ae`/`oe`/`ue`
+// (`ue` kept after a vowel, `y`, or `q`), then Scandinavian `aa`/`ao`/`oo`; its
+// title and abstract search folds none of them.
+describe('translateQuery — author spellings arXiv folds (issue #107)', () => {
+  /** An unprefixed term whose authors arm folds: the other four columns keep it as written. */
+  const splitArms = (value: string, folded: string): string =>
+    `({title abstract comment journal_ref}:"${value}" OR authors:"${folded}")`;
+
+  it.each([
+    ['au:Mueller', 'authors:"muller"'],
+    ['au:Müller', 'authors:"muller"'],
+    ['au:Muller', 'authors:"muller"'],
+    ['au:MUELLER AND cat:hep-lat', 'authors:"muller"'],
+    ['au:Kjargaard', 'authors:"kjargard"'],
+    ['au:Kjærgaard', 'authors:"kjargard"'],
+    ['au:Noerskov', 'authors:"norskov"'],
+    ['au:João', 'authors:"joa"'],
+    ['au:Joa', 'authors:"joa"'],
+    ['au:Michaël', 'authors:"michal"'],
+    ['au:Moore', 'authors:"more"'],
+    ['au:Hänsch', 'authors:"hansch"'],
+    ['au:Argüelles', 'authors:"argulles"'],
+    // Kept apart, as arXiv keeps them.
+    ['au:Yue', 'authors:"yue"'],
+    ['au:Bauer', 'authors:"bauer"'],
+    ['au:Jacques', 'authors:"jacques"'],
+    ['au:Lee', 'authors:"lee"'],
+    ['all:Mueller', allCols('Mueller', 'muller')],
+    ['all:Gao', allCols('Gao', 'ga')],
+    ['Mueller', splitArms('Mueller', 'muller')],
+    ['Michael', splitArms('Michael', 'michal')],
+    ['good', splitArms('good', 'god')],
+    ['"Jens Nørskov"', splitArms('Jens Nørskov', 'jens norskov')],
+  ])('emits %j with its author value folded as arXiv folds it', (query, matchExpr) => {
+    expect(mirrored(query).matchExpr).toBe(matchExpr);
+  });
+
+  it.each([
+    // Titles, abstracts, comments, and journal refs keep every spelling as written.
+    ['ti:Mueller', 'title:"Mueller"'],
+    ['abs:Mueller', 'abstract:"Mueller"'],
+    ['ti:Moore', 'title:"Moore"'],
+    ['co:Kjærgaard', 'comment:"Kjærgaard"'],
+    ['jr:Nørskov', 'journal_ref:"Nørskov"'],
+    // An unprefixed term the fold only lowers splits into no arms.
+    ['transformer', '"transformer"'],
+    ['Transformer', '"Transformer"'],
+    ['QUANTUM', '"QUANTUM"'],
+    ['"Deep Learning"', '"Deep Learning"'],
+    ['İnan', '"İnan"'],
+  ])('emits %j as it always has', (query, matchExpr) => {
+    expect(mirrored(query).matchExpr).toBe(matchExpr);
+  });
+
+  // The fold maps letters to letters, so a value keeps its word count and stays a word or not.
+  it.each([
+    ['au:"Müller J"', 'multiword_author'],
+    ['au:Mueller_J', 'multiword_author'],
+    ['au:of', 'stopword_term'],
+    ['au:OF', 'stopword_term'],
+  ])('routes %j live as before (%s)', (query, reason) => {
+    expect(translateQuery(query)).toEqual({ route: 'live', reason });
   });
 });
 

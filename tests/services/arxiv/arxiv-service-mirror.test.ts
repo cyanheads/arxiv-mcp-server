@@ -8,10 +8,12 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -3801,6 +3803,196 @@ describe('ArxivService — mirror integration', () => {
       await watched.search('ti:transformers', { maxResults: 10 }, createMockContext());
       expect(onMirrorSchemaOutdated).toHaveBeenCalledTimes(1);
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // A store the server opened at the current schema stays open on its file. A
+  // writer can rewind that file's version under it (`mirror:verify`'s
+  // full-text restore, a rollback repair), and its next open rebuilds
+  // `papers_fts` in 5,000-row transactions. Until it records the current
+  // version again, a term search goes live as it would on an unopened file;
+  // ID lookups and term-less searches, which never read the index, keep the
+  // mirror.
+  // -------------------------------------------------------------------------
+
+  describe('an open store whose file a writer rewinds and rebuilds', () => {
+    const writers: ChildProcess[] = [];
+
+    afterEach(() => {
+      for (const writer of writers.splice(0)) {
+        if (writer.exitCode === null && writer.signalCode === null) writer.kill('SIGKILL');
+      }
+    });
+
+    /** Record `version` in the mirror file, as `mirror:verify`'s full-text restore has an operator do. */
+    const rewindTo = (version: number) => {
+      const raw = new Database(configOverrides.mirrorPath);
+      raw.run('UPDATE schema_version SET version = ?', [version]);
+      raw.close();
+    };
+
+    /**
+     * Start a real writer on the mirror file in a process of its own and hold
+     * it once the first 5,000-row batch of its full-text rebuild has
+     * committed: the migration's progress line passes through
+     * `process.stdout.write`, which the writer replaces with one that blocks on
+     * a read of its stdin. `resume` releases it and settles with its exit code.
+     */
+    async function pauseRebuild(): Promise<{ resume: () => Promise<number | null> }> {
+      const script = join(dir, 'paused-writer.ts');
+      const store = fileURLToPath(
+        new URL('../../../src/services/arxiv/mirror/store.ts', import.meta.url),
+      );
+      await writeFile(
+        script,
+        `import { readSync, writeSync } from 'node:fs';
+         import { MirrorStore } from ${JSON.stringify(store)};
+         const write = process.stdout.write.bind(process.stdout);
+         let held = false;
+         process.stdout.write = (chunk, ...rest) => {
+           if (!held && String(chunk).includes('(fts rebuild)')) {
+             held = true;
+             writeSync(1, 'paused\\n');
+             readSync(0, Buffer.alloc(1));
+           }
+           return write(chunk, ...rest);
+         };
+         (await MirrorStore.open(process.env.MIRROR_PATH)).close();`,
+      );
+      const writer = spawn(process.execPath, [script], {
+        env: { ...process.env, MIRROR_PATH: configOverrides.mirrorPath },
+        stdio: ['pipe', 'pipe', 'inherit'],
+      });
+      writers.push(writer);
+      const exited = new Promise<number | null>((resolve) => writer.once('exit', resolve));
+      await new Promise<void>((resolve, reject) => {
+        let output = '';
+        writer.stdout.on('data', (chunk: Buffer) => {
+          output += chunk.toString();
+          if (output.includes('paused\n')) resolve();
+        });
+        void exited.then((code) => reject(new Error(`writer exited ${code} unpaused: ${output}`)));
+      });
+      return {
+        resume: () => {
+          writer.stdin.end('x');
+          return exited;
+        },
+      };
+    }
+
+    /** The data of each `Mirror not ready` debug record `ctx` logged. */
+    const notReadyLogs = (ctx: ReturnType<typeof createMockContext>) =>
+      (ctx.log as unknown as { calls: { data?: unknown; level: string; msg: string }[] }).calls
+        .filter((c) => c.level === 'debug' && c.msg === 'Mirror not ready; using live API')
+        .map((c) => c.data);
+
+    it('keeps ID lookups and category- and date-only searches on the mirror through the rewind and the rebuild', async () => {
+      seedBulk(6000, 'ubiquitous');
+      const services = [new ArxivService(), service];
+      const termLess = async () => {
+        for (const svc of services) {
+          const looked = await svc.getPapers(['2401.10001', '2401.10002'], createMockContext());
+          expect(looked.papers.map((p) => p.id)).toEqual(['2401.10001v1', '2401.10002v3']);
+          const byCode = await svc.search('cat:cs.LG', { maxResults: 1 }, createMockContext());
+          // The bulk papers and 2401.10001, read from the junction.
+          expect(byCode.total_results).toBe(6001);
+          const byDate = await svc.search(
+            'submittedDate:[202306010000 TO 202306020000]',
+            { maxResults: 1 },
+            createMockContext(),
+          );
+          expect(byDate.total_results).toBe(6000);
+        }
+      };
+      // Both stores open at the current version: the worker's and the request thread's.
+      await termLess();
+
+      rewindTo(7);
+      await termLess();
+      const writer = await pauseRebuild();
+      await termLess();
+      expect(await writer.resume()).toBe(0);
+      await termLess();
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(schemaShape(configOverrides.mirrorPath).version).toBe(8);
+    }, 30_000);
+
+    it('answers a term search live from the rewind until the writer records the current version, on the worker and the request-thread store, then from the mirror again', async () => {
+      seedBulk(6000, 'ubiquitous');
+      serveLivePaper();
+      const onMirrorSchemaOutdated = vi.fn();
+      const paths = [
+        ['worker', new ArxivService({ onMirrorSchemaOutdated })],
+        ['in-thread', new ArxivService({ mirrorSearcher: searchInThread, onMirrorSchemaOutdated })],
+      ] as const;
+      /** Each path's answer to one term search, and the not-ready records its call logged. */
+      const searchEach = async () => {
+        const answers: Record<string, { ids: string[]; notReady: unknown[]; total: number }> = {};
+        for (const [label, svc] of paths) {
+          const ctx = createMockContext();
+          const result = await svc.search('ubiquitous', { maxResults: 1 }, ctx);
+          answers[label] = {
+            total: result.total_results,
+            ids: result.papers.map((p) => p.id),
+            notReady: notReadyLogs(ctx),
+          };
+        }
+        return answers;
+      };
+      const fromMirror = { total: 6000, ids: [expect.stringMatching(/^bulk\./)], notReady: [] };
+      const live = (reader: Record<string, unknown>) => ({
+        total: 1,
+        ids: ['2402.99999v1'],
+        notReady: [reader],
+      });
+
+      // Both stores open at the current version, and the full index answers.
+      expect(await searchEach()).toEqual({ worker: fromMirror, 'in-thread': fromMirror });
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      // Each phase is checked on its own (`expect.soft`), so one that fails
+      // still shows what the phases after it answered.
+
+      // Rewound, with no writer yet: an older schema no writer is migrating,
+      // reported to the hook that starts one.
+      rewindTo(7);
+      const older = live({ reason: 'older_schema', schemaVersion: 7 });
+      expect.soft(await searchEach(), 'rewound').toEqual({ worker: older, 'in-thread': older });
+      expect.soft(onMirrorSchemaOutdated, 'rewound').toHaveBeenCalledTimes(2);
+
+      // Mid-rebuild, the index holds the first batch alone. The writer holds
+      // the migration lease, so no upgrade is started.
+      const writer = await pauseRebuild();
+      const migrating = live({ reason: 'migrating', schemaVersion: 7 });
+      expect
+        .soft(await searchEach(), 'mid-rebuild')
+        .toEqual({ worker: migrating, 'in-thread': migrating });
+      expect.soft(onMirrorSchemaOutdated, 'mid-rebuild').toHaveBeenCalledTimes(2);
+
+      // At the tool boundary the live answer reaches both surfaces.
+      initArxivService();
+      const tool = await runToolContract(arxivSearchPapers, {
+        query: 'ubiquitous',
+        max_results: 1,
+      });
+      expect.soft(tool.isError, JSON.stringify(tool)).toBeFalsy();
+      expect.soft(tool.structuredContent, 'tool').toMatchObject({
+        totalFound: 1,
+        papers: [{ id: '2402.99999v1', title: 'From Live API' }],
+      });
+      const text = tool.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect.soft(text, 'tool').toContain('2402.99999v1');
+      expect.soft(text, 'tool').toContain('From Live API');
+      expect.soft(mockFetch, 'mid-rebuild').toHaveBeenCalledTimes(5);
+
+      // The writer records the current version once the index is whole again.
+      expect(await writer.resume()).toBe(0);
+      expect(await searchEach()).toEqual({ worker: fromMirror, 'in-thread': fromMirror });
+      expect(mockFetch).toHaveBeenCalledTimes(5);
+      expect(onMirrorSchemaOutdated).toHaveBeenCalledTimes(2);
+    }, 30_000);
   });
 
   // -------------------------------------------------------------------------

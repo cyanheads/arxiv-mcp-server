@@ -3,7 +3,10 @@
  * query-only connection to the mirror file named in `workerData.path` through
  * `MirrorStore.openReader`, reports the open, then answers each search
  * `searchInWorker` posts with {@link searchWithinCap}, one at a time. A worker
- * whose open did not succeed reports why and exits.
+ * whose open did not succeed reports why and exits. One that opened keeps its
+ * connection when the file is later rewound below the current schema version:
+ * `searchWithinCap` declines each term search as `not_ready` meanwhile, and
+ * serves again once a writer has migrated the file.
  * @module services/arxiv/mirror/reader-worker
  */
 

@@ -93,6 +93,22 @@ const records: ArxivRawRecord[] = [
     categories,
     versions: [{ version: 'v1', date: `${date}T00:00:00.000Z` }],
   })),
+  // Issue #106: a hyphenated pair of title words, and the same two words apart.
+  ...(
+    [
+      ['2401.10011', 'Sobolev-Poincaré Inequalities', '2024-01-21'],
+      ['2401.10012', 'Sobolev and Poincaré Constants', '2024-01-22'],
+    ] as const
+  ).map(([paper_id, title, date]) => ({
+    paper_id,
+    identifier: `oai:arXiv.org:${paper_id}`,
+    datestamp: date,
+    title,
+    authors: 'Ida Example',
+    abstract: 'Constants for elliptic operators.',
+    categories: 'math.AP',
+    versions: [{ version: 'v1', date: `${date}T00:00:00.000Z` }],
+  })),
 ];
 
 /**
@@ -289,6 +305,10 @@ describe('mirror and live search contract parity', () => {
       expectedQuery: '(ti:polytopic) AND (cat:q-fin* OR cat:econ.GN)',
       ids: [9],
     },
+    // Issue #106: an unquoted hyphenated title word is the AND of its parts, and
+    // each part matches the hyphenated title, as arXiv's title search reads them.
+    { query: 'ti:Sobolev-Poincaré', expectedQuery: 'ti:Sobolev-Poincaré', ids: [10, 11] },
+    { query: 'ti:Poincaré', expectedQuery: 'ti:Poincaré', ids: [10, 11] },
   ];
 
   // Issue #65: a filter the mirror cannot apply as arXiv does sends the query

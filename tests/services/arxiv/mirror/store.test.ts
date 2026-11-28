@@ -8,7 +8,16 @@
 
 import { Database } from 'bun:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, fstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -38,6 +47,10 @@ import {
 } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
 import { PRE_V7_FTS_STATEMENTS } from '../../../helpers/pre-v7-fts-statements.js';
+import { V7_FTS_STATEMENTS } from '../../../helpers/v7-fts-statements.js';
+
+/** What the author fold writes for `-` (U+E000, invisible), so a hyphenated name is one word (#106). */
+const PUA_HYPHEN = String.fromCharCode(0xe000);
 
 const mkRecord = (overrides: Partial<ArxivRawRecord> = {}): ArxivRawRecord => ({
   paper_id: '2401.00001',
@@ -157,6 +170,13 @@ function planOf(path: string, sql: string): string[] {
 
 /** The page fetch: `papers` columns for rows already chosen, read by key. */
 const isPageFetch = (sql: string) => /FROM papers\s+WHERE (papers\.rowid|id) IN \(/.test(sql);
+
+/** The `CREATE TRIGGER` statement the schema defines for the FTS sync trigger `name`. */
+function ftsTrigger(name: string): string {
+  const create = MIRROR_FTS_STATEMENTS.find((sql) => sql.startsWith(`CREATE TRIGGER ${name} `));
+  if (create === undefined) throw new Error(`MIRROR_FTS_STATEMENTS defines no trigger ${name}`);
+  return create;
+}
 
 describe('MirrorStore', () => {
   let dir: string;
@@ -535,6 +555,154 @@ describe('MirrorStore', () => {
     const result = store.integrityCheck();
     expect(result.ok).toBe(true);
     expect(result.results.length).toBeGreaterThan(0);
+  });
+
+  it('runs PRAGMA integrity_check alone: quick_check is a subset of it that reads the FTS index again', () => {
+    expect(preparedBy(() => store.integrityCheck())).toEqual(['PRAGMA integrity_check']);
+    expect(store.integrityCheck()).toEqual({ ok: true, results: ['integrity_check: ok'] });
+  });
+
+  // Issue #108 — FTS5's rank-1 'integrity-check' is the one check that compares
+  // the external-content index with the rows it indexes; PRAGMA integrity_check
+  // reaches the index only through FTS5's index-only check.
+  describe('the FTS index against the rows it indexes (#108)', () => {
+    const runOnFile = (...statements: string[]) => {
+      const db = new Database(dbPath);
+      for (const sql of statements) db.run(sql);
+      db.close();
+    };
+    /** `write` made while the sync trigger `name` is dropped, which is then recreated as the schema defines it. */
+    const withoutTrigger = (name: string, write: () => void) => {
+      runOnFile(`DROP TRIGGER ${name}`);
+      write();
+      runOnFile(ftsTrigger(name));
+    };
+    const seed = () =>
+      store.applyBatch(
+        [
+          mkRecord({ paper_id: '2401.00001', title: 'Protein folding' }),
+          mkRecord({ paper_id: '2401.00002', title: 'Cosmic background' }),
+          mkRecord({ paper_id: '2401.00003', title: 'Graph coloring' }),
+        ],
+        [],
+      );
+    const DRIFT = [
+      {
+        label: 'an index entry whose rowid papers lacks',
+        damage: () =>
+          runOnFile(
+            `INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref) VALUES (999, 'stray', 'stray', 'stray', 'stray', 'stray')`,
+          ),
+      },
+      {
+        label: 'a papers row with no index entry',
+        damage: () =>
+          withoutTrigger('papers_ai', () =>
+            store.applyBatch([mkRecord({ paper_id: '2401.00004', title: 'Unindexed' })], []),
+          ),
+      },
+      {
+        label: 'an index entry whose tokens differ from its row',
+        damage: () =>
+          withoutTrigger('papers_au', () =>
+            store.applyBatch([mkRecord({ paper_id: '2401.00002', title: 'Rewritten title' })], []),
+          ),
+      },
+    ];
+    /** The rewind the schema-object check gives for a broken part of the FTS index. */
+    const ftsRewind = () =>
+      store.checkSchemaObjects().find((o) => o.name === 'papers_fts')?.restore;
+
+    it.each(DRIFT)(
+      'leaves $label unseen by every schema object and by PRAGMA integrity_check',
+      ({ damage }) => {
+        seed();
+        damage();
+        expect(store.checkSchemaObjects().filter((o) => o.status !== 'ok')).toEqual([]);
+        expect(store.integrityCheck().ok).toBe(true);
+      },
+    );
+
+    it('reports a new file, and one written through inserts, a rewrite, and a tombstone, as matching', () => {
+      expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+      seed();
+      expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+      store.applyBatch(
+        [mkRecord({ paper_id: '2401.00002', title: 'Rewritten title', authors: 'J. Tworzydło' })],
+        [],
+      );
+      expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+      store.applyBatch([], [{ paper_id: '2401.00003' }]);
+      expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+    });
+
+    it.each(DRIFT)(
+      'reports $label as differing, with the FTS rewind, which makes the next writer open rebuild the index',
+      async ({ damage }) => {
+        seed();
+        damage();
+        // The version before v8's rebuild, the last migration that rebuilds the index.
+        const rewind = ['UPDATE schema_version SET version = 7'];
+        expect(ftsRewind()).toEqual(rewind);
+        expect(store.checkFtsContent()).toEqual({ status: 'differs', restore: rewind });
+
+        runOnFile(...rewind);
+        store.close();
+        const writes = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+        try {
+          store = await MirrorStore.open(dbPath);
+        } finally {
+          writes.mockRestore();
+        }
+        expect(store.schemaVersion().current).toBe(MIRROR_SCHEMA_VERSION);
+        expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+      },
+    );
+
+    it('throws a driver error that is not drift: the INSERT a query-only connection refuses with SQLITE_READONLY', async () => {
+      const opened = await MirrorStore.openReader(dbPath);
+      if (opened.status !== 'open') throw new Error(`expected an open store, got ${opened.status}`);
+      try {
+        expect(sqliteCode(() => opened.store.checkFtsContent())).toBe('SQLITE_READONLY');
+      } finally {
+        opened.store.close();
+      }
+      expect(store.checkFtsContent()).toEqual({ status: 'ok' });
+    });
+
+    it('throws the driver’s SQLITE_CORRUPT for a damaged papers page, which a rebuild cannot repair, and never reports it as drift', async () => {
+      seed();
+      store.applyBatch(
+        [mkRecord({ paper_id: '2401.00005', doi: '10.108/damaged-page-marker' })],
+        [],
+      );
+      store.close();
+      // The 8-byte b-tree header of the papers page holding the marker row, overwritten.
+      const raw = new Database(dbPath);
+      raw.run('PRAGMA wal_checkpoint(TRUNCATE)');
+      const { page_size: pageSize } = raw.query('PRAGMA page_size').get() as { page_size: number };
+      const page =
+        Math.floor(readFileSync(dbPath).indexOf('10.108/damaged-page-marker') / pageSize) + 1;
+      const owner = raw.query('SELECT name FROM dbstat WHERE pageno = ?').get(page) as {
+        name: string;
+      } | null;
+      raw.close();
+      expect(owner?.name).toBe('papers');
+      const fd = openSync(dbPath, 'r+');
+      writeSync(fd, Buffer.alloc(8, 0xff), 0, 8, (page - 1) * pageSize);
+      closeSync(fd);
+      store = await MirrorStore.open(dbPath);
+
+      const thrown = (() => {
+        try {
+          return { returned: store.checkFtsContent() };
+        } catch (err) {
+          return err;
+        }
+      })();
+      expect(thrown).toMatchObject({ code: 'SQLITE_CORRUPT' });
+      expect(isDriverError(thrown)).toBe(true);
+    });
   });
 
   // `mirror:verify` checks each index, the fill trigger, and each part of the
@@ -1824,6 +1992,28 @@ describe('MirrorStore.openReader (#55)', () => {
     store.close();
   });
 
+  it('re-reads the recorded version on every schemaNotReady call through one statement, compiled on the first', async () => {
+    await seedCurrent();
+    const opened = await MirrorStore.openReader(dbPath);
+    if (opened.status !== 'open') throw new Error(`expected an open store, got ${opened.status}`);
+    const { store } = opened;
+    const versionRead = 'SELECT version FROM schema_version ORDER BY version DESC LIMIT 1';
+    const answers: ReturnType<MirrorStore['schemaNotReady']>[] = [];
+    const ask = () => answers.push(store.schemaNotReady());
+    try {
+      expect(preparedBy(ask)).toEqual([versionRead]);
+      expect(preparedBy(ask)).toEqual([]);
+      // A writer rewinds the version under the open store: the kept statement reads it anew.
+      const raw = new Database(dbPath);
+      raw.run('UPDATE schema_version SET version = 7');
+      raw.close();
+      expect(preparedBy(ask)).not.toContain(versionRead);
+      expect(answers).toEqual([undefined, undefined, { status: 'older_schema', version: 7 }]);
+    } finally {
+      store.close();
+    }
+  });
+
   it('leaves a missing harvest_state row missing rather than seeding it', async () => {
     await seedCurrent();
     const raw = new Database(dbPath);
@@ -2025,6 +2215,7 @@ describe('MirrorStore — author names folded to ASCII (#100)', () => {
     expect([indexed('authors:"Other"'), indexed('title:"Łojasiewicz"')]).toEqual([0, 0]);
     expect(contentCheck()).toBe('ok');
     expect(store.integrityCheck().ok).toBe(true);
+    expect(store.checkFtsContent()).toEqual({ status: 'ok' });
   });
 
   it('keeps the fold when FTS5 rebuilds the index from its content', () => {
@@ -2091,7 +2282,8 @@ END`);
     const restore = [
       ...new Set(store.checkSchemaObjects().flatMap((o) => (o.status === 'ok' ? [] : o.restore))),
     ];
-    expect(restore).toEqual(['UPDATE schema_version SET version = 6']);
+    // The version before v8's rebuild, the last migration that rebuilds the index.
+    expect(restore).toEqual(['UPDATE schema_version SET version = 7']);
     const rewind = new Database(dbPath);
     for (const sql of restore) rewind.run(sql);
     rewind.close();
@@ -2107,11 +2299,285 @@ END`);
       writes.mockRestore();
     }
 
-    expect(printed).toEqual(['mirror migration v6→v7 (fts rebuild): 1/1 rows\n']);
+    expect(printed).toEqual(['mirror migration v7→v8 (fts rebuild): 1/1 rows\n']);
     expect(ftsStatuses()).toEqual(damaged.map((s) => s.replace(/: \w+$/, ': ok')));
     expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([0, 1]);
     expect(contentCheck()).toBe('ok');
-    expect(store.schemaVersion()).toEqual({ current: MIRROR_SCHEMA_VERSION, expected: 7 });
+    expect(store.schemaVersion()).toEqual({ current: 8, expected: 8 });
+  });
+});
+
+/**
+ * Papers for the hyphen (#106) and author-spelling (#107) cases: the two the
+ * issue names under `ti:polytopic AND ti:Sobolev`, a `Reed-Muller` title as
+ * arXiv serves it, and constructed papers that each hold one spelling.
+ */
+const SPELLING_RECORDS: ArxivRawRecord[] = [
+  mkRecord({
+    paper_id: '2611.06646',
+    title:
+      'Sobolev--Poincaré inequalities for piecewise $W^{2,p}$ functions over general polytopic meshes',
+    authors: 'Michele Botti, Lorenzo Mascotto',
+    categories: 'math.NA',
+  }),
+  mkRecord({
+    paper_id: '2504.03449',
+    title:
+      'Sobolev-Poincaré inequalities for piecewise $W^{1,p}$ functions over general polytopic meshes',
+    authors: 'Michele Botti, Lorenzo Mascotto',
+    categories: 'math.NA',
+  }),
+  mkRecord({
+    paper_id: '2611.03145',
+    title: 'Reed-Muller Codes are Optimal Binary Linear 3-Query LCCs',
+    authors: 'Oliver Janzer, Peter Manohar',
+    categories: 'cs.IT',
+  }),
+  mkRecord({ paper_id: '2612.00001', title: 'Sobolev and Poincaré, apart in one title' }),
+  mkRecord({ paper_id: '2612.00002', title: 'Weighted Sobolev, Poincaré and Hardy inequalities' }),
+  mkRecord({ paper_id: '2612.00003', title: 'Transverse momentum $k_t$ factorization' }),
+  mkRecord({ paper_id: '2612.00004', title: 'A k t pair kept apart' }),
+  mkRecord({ paper_id: '2612.00005', journal_ref: 'Phys. Rev. D 1-10 (2020)' }),
+  mkRecord({ paper_id: '2612.00006', journal_ref: 'Some Journal 1 10 (2021)' }),
+  mkRecord({ paper_id: '2612.00007', abstract: 'We study x-ray spectra.' }),
+  mkRecord({ paper_id: '2612.00008', comments: 'camera-ready version' }),
+  mkRecord({ paper_id: '2612.00009', authors: 'Pablo Jarillo-Herrero, A. B. Other' }),
+  mkRecord({ paper_id: '2612.00010', authors: 'Javier Jarillo' }),
+  mkRecord({ paper_id: '2612.00011', authors: 'Hans Müller' }),
+  mkRecord({ paper_id: '2612.00012', authors: 'Karl Mueller' }),
+  mkRecord({ paper_id: '2612.00013', authors: 'Eva Muller' }),
+  mkRecord({ paper_id: '2612.00014', authors: 'Morten Kjærgaard' }),
+  mkRecord({ paper_id: '2612.00015', authors: 'Morten Kjaergaard' }),
+  mkRecord({ paper_id: '2612.00016', authors: 'L. Kjargaard' }),
+  mkRecord({ paper_id: '2612.00017', authors: 'S. Kjargard' }),
+  mkRecord({ paper_id: '2612.00018', authors: 'Jens K. Nørskov' }),
+  mkRecord({ paper_id: '2612.00019', authors: 'J. Noerskov' }),
+  mkRecord({ paper_id: '2612.00020', authors: 'João Silva' }),
+  mkRecord({ paper_id: '2612.00021', authors: 'Joao Pereira' }),
+  mkRecord({ paper_id: '2612.00022', authors: 'Wei Yue' }),
+  mkRecord({ paper_id: '2612.00023', authors: 'Wei Yu' }),
+  mkRecord({ paper_id: '2612.00024', authors: 'A. Bauer' }),
+  mkRecord({ paper_id: '2612.00025', authors: 'B. Baur' }),
+  mkRecord({ paper_id: '2612.00026', title: 'Mueller matrix polarimetry' }),
+  mkRecord({ paper_id: '2612.00027', title: 'Muller C-elements' }),
+  mkRecord({ paper_id: '2612.00028', title: 'More is different' }),
+  mkRecord({ paper_id: '2612.00029', title: 'Moore graphs' }),
+  mkRecord({ paper_id: '2612.00030', abstract: 'We use the Muller method.' }),
+  // One part of `Sobolev-Poincaré` in the title, the other in the abstract.
+  mkRecord({
+    paper_id: '2612.00031',
+    title: 'Sobolev embeddings on metric spaces',
+    abstract: 'We prove a Poincaré inequality.',
+  }),
+  // `ễ` (U+1EC5) and `ộ` (U+1ED9) carry two marks each and sit outside the author
+  // fold's U+00C0–U+017F range: only the tokenizer's `remove_diacritics 2` strips them.
+  mkRecord({ paper_id: '2612.00032', authors: 'Nguyễn Văn Hộ' }),
+];
+
+const SOBOLEV_POINCARE = ['2504.03449', '2611.06646', '2612.00001', '2612.00002'];
+const MULLER = ['2612.00011', '2612.00012', '2612.00013'];
+const KJARGARD = ['2612.00014', '2612.00015', '2612.00016', '2612.00017'];
+
+/** Each query and the papers of {@link SPELLING_RECORDS} arXiv's search returns for it. */
+const SPELLING_CASES: readonly (readonly [query: string, ids: readonly string[]])[] = [
+  // #106: a word matches inside a hyphenated compound in titles, abstracts, comments, and journal refs.
+  ['ti:polytopic AND ti:Sobolev', ['2504.03449', '2611.06646']],
+  ['ti:Muller', ['2611.03145', '2612.00027']],
+  // The parts are AND-ed: a title holding one of them does not match.
+  ['ti:Sobolev-Poincaré', SOBOLEV_POINCARE],
+  ['ti:Poincaré', SOBOLEV_POINCARE],
+  // `all:` ANDs the parts across the columns, so they may sit in two.
+  ['all:Sobolev-Poincaré', [...SOBOLEV_POINCARE, '2612.00031']],
+  ['ti:"Sobolev-Poincaré"', ['2504.03449', '2611.06646', '2612.00002']],
+  ['ti:k_t', ['2612.00003']],
+  ['abs:ray', ['2612.00007']],
+  ['abs:x-ray', ['2612.00007']],
+  ['co:ready', ['2612.00008']],
+  ['jr:"1-10"', ['2612.00005', '2612.00006']],
+  // A hyphenated author name stays one word.
+  ['au:jarillo', ['2612.00010']],
+  ['au:jarillo-herrero', ['2612.00009']],
+  ['all:jarillo-herrero', ['2612.00009']],
+  ['jarillo-herrero', ['2612.00009']],
+  // #107: arXiv's author search reads these spellings as one name.
+  ['au:Mueller', MULLER],
+  ['au:Müller', MULLER],
+  ['au:Muller', MULLER],
+  ['au:Kjargaard', KJARGARD],
+  ['au:Kjærgaard', KJARGARD],
+  ['au:Norskov', ['2612.00018', '2612.00019']],
+  ['au:Nørskov', ['2612.00018', '2612.00019']],
+  ['au:Joa', ['2612.00020', '2612.00021']],
+  ['au:João', ['2612.00020', '2612.00021']],
+  ['au:Nguyen', ['2612.00032']],
+  ['au:Ho', ['2612.00032']],
+  ['Mueller', [...MULLER, '2612.00026']],
+  // And keeps these apart.
+  ['au:Yue', ['2612.00022']],
+  ['au:Yu', ['2612.00023']],
+  ['au:Bauer', ['2612.00024']],
+  ['au:Baur', ['2612.00025']],
+  // Titles and abstracts match every spelling as written.
+  ['ti:Mueller', ['2612.00026']],
+  ['ti:Moore', ['2612.00029']],
+  ['ti:More', ['2612.00028']],
+  ['abs:Mueller', []],
+];
+
+// Issues #106 and #107 — the tokenizer splits every column at a hyphen, and the
+// index folds `authors` as arXiv's author search does, the hyphen kept inside
+// one word.
+describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106, #107)', () => {
+  let dir: string;
+  let dbPath: string;
+  let store: MirrorStore;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'arxiv-mirror-spelling-'));
+    dbPath = join(dir, 'mirror.db');
+    store = await MirrorStore.open(dbPath);
+  });
+
+  afterEach(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** The ids `query` returns through the translator, sorted; fails the test when it goes live. */
+  const idsFor = (query: string): string[] => {
+    const translated = translateQuery(query);
+    if (translated.route === 'live') throw new Error(`${query} routes live (${translated.reason})`);
+    return store
+      .search({
+        ...(translated.matchExpr !== undefined && { matchExpr: translated.matchExpr }),
+        categoryGroups: translated.categoryGroups,
+        limit: 50,
+        offset: 0,
+        sortBy: 'relevance',
+        sortOrder: 'descending',
+      })
+      .papers.map((p) => p.id)
+      .sort();
+  };
+
+  /** Papers whose index row matches `matchExpr` as written, with no fold applied to it. */
+  const indexed = (matchExpr: string): number => {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return (
+        db
+          .query('SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?')
+          .get(matchExpr) as {
+          n: number;
+        }
+      ).n;
+    } finally {
+      db.close();
+    }
+  };
+
+  /** SQLite's `integrity_check` and FTS5's rank-1 check of the index against its content view. */
+  const checks = (): [string, string] => {
+    const db = new Database(dbPath);
+    try {
+      const integrity = (db.query('PRAGMA integrity_check').get() as { integrity_check: string })
+        .integrity_check;
+      try {
+        db.run(`INSERT INTO papers_fts(papers_fts, rank) VALUES ('integrity-check', 1)`);
+        return [integrity, 'ok'];
+      } catch (err) {
+        return [integrity, (err as Error).message];
+      }
+    } finally {
+      db.close();
+    }
+  };
+
+  it.each(SPELLING_CASES)('answers %j with the papers arXiv returns', (query, ids) => {
+    store.applyBatch(SPELLING_RECORDS, []);
+    expect(idsFor(query)).toEqual(ids);
+    expect(checks()).toEqual(['ok', 'ok']);
+  });
+
+  it('indexes a hyphenated title as its words and a hyphenated author name as one word', () => {
+    store.applyBatch(SPELLING_RECORDS, []);
+    expect([indexed('title:"Muller"'), indexed('title:"Reed-Muller"')]).toEqual([2, 1]);
+    expect([indexed('authors:"jarillo"'), indexed('authors:"herrero"')]).toEqual([1, 0]);
+    expect(indexed(`authors:"jarillo${PUA_HYPHEN}herrero"`)).toBe(1);
+    expect([indexed('authors:"muller"'), indexed('authors:"mueller"')]).toEqual([3, 0]);
+  });
+
+  it('keeps the index folded through inserts, rewrites, and tombstones', () => {
+    const paper = (authors: string) =>
+      mkRecord({ paper_id: '2612.00011', title: 'Reed-Muller decoding', authors });
+
+    store.applyBatch([paper('Karl Mueller')], []);
+    expect([indexed('authors:"muller"'), indexed('title:"Muller"')]).toEqual([1, 1]);
+    expect(checks()).toEqual(['ok', 'ok']);
+
+    store.applyBatch([paper('Karl Mueller-Lüdenscheidt')], []);
+    expect(indexed('authors:"muller"')).toBe(0);
+    expect(indexed(`authors:"muller${PUA_HYPHEN}ludenscheidt"`)).toBe(1);
+    expect(checks()).toEqual(['ok', 'ok']);
+
+    store.applyBatch([], [{ paper_id: '2612.00011' }]);
+    expect([
+      indexed(`authors:"muller${PUA_HYPHEN}ludenscheidt"`),
+      indexed('title:"Muller"'),
+    ]).toEqual([0, 0]);
+    expect(checks()).toEqual(['ok', 'ok']);
+  });
+
+  it('keeps the fold and the split when FTS5 rebuilds the index from its content', () => {
+    store.applyBatch(SPELLING_RECORDS, []);
+    const db = new Database(dbPath);
+    db.run(`INSERT INTO papers_fts(papers_fts) VALUES ('rebuild')`);
+    db.close();
+
+    expect(idsFor('au:Mueller')).toEqual(MULLER);
+    expect(idsFor('ti:Muller')).toEqual(['2611.03145', '2612.00027']);
+    expect(idsFor('au:jarillo-herrero')).toEqual(['2612.00009']);
+    expect(checks()).toEqual(['ok', 'ok']);
+  });
+
+  it('rebuilds the index once for a file recording v3 through v7, writing no papers row', async () => {
+    store.applyBatch(SPELLING_RECORDS, []);
+    const dump = () => {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        return JSON.stringify([
+          db.query('SELECT rowid, * FROM papers ORDER BY rowid').all(),
+          db.query('SELECT rowid, * FROM paper_categories ORDER BY rowid').all(),
+        ]);
+      } finally {
+        db.close();
+      }
+    };
+    const rows = dump();
+    for (const recorded of [7, 5, 3]) {
+      store.close();
+      const rewind = new Database(dbPath);
+      rewind.run(`UPDATE schema_version SET version = ${recorded}`);
+      rewind.close();
+      const writes = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      let rebuilt: string[];
+      try {
+        store = await MirrorStore.open(dbPath);
+        rebuilt = writes.mock.calls
+          .map(([line]) => String(line))
+          .filter((line) => line.includes('fts rebuild'));
+      } finally {
+        writes.mockRestore();
+      }
+      expect(rebuilt, `from v${recorded}`).toEqual([
+        `mirror migration v7→v8 (fts rebuild): ${SPELLING_RECORDS.length}/${SPELLING_RECORDS.length} rows\n`,
+      ]);
+      expect(store.schemaVersion().current).toBe(8);
+      expect(dump()).toBe(rows);
+      expect(idsFor('ti:polytopic AND ti:Sobolev')).toEqual(['2504.03449', '2611.06646']);
+      expect(idsFor('au:Kjargaard')).toEqual(KJARGARD);
+      expect(checks()).toEqual(['ok', 'ok']);
+    }
   });
 });
 
@@ -2153,8 +2619,26 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     unfolded: number;
   }
 
+  /** A store call's result, or the error it threw as the `node` child saw it. */
+  type Attempt<T> = T | { code?: string; threw: string };
+
+  /** What the store's checks report on one file of the #108 scenario. */
+  interface ContentState {
+    content: Attempt<ReturnType<MirrorStore['checkFtsContent']>>;
+    failedObjects: string[];
+    integrity: ReturnType<MirrorStore['integrityCheck']>;
+  }
+
   /** Each scenario's outcome, as the `node` child reports it. */
   interface NodeReport {
+    contentCheck: {
+      ftsRewind: readonly string[];
+      readOnly: Attempt<ReturnType<MirrorStore['checkFtsContent']>>;
+      stray: ContentState;
+      tokens: ContentState;
+      unindexed: ContentState;
+      written: ContentState;
+    };
     created: { exists: boolean; version: number };
     failedOpens: {
       afterReader: number;
@@ -2183,6 +2667,19 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       tworzydlo: number;
       version: number;
     };
+    migratedV7: {
+      before: V7FileState;
+      interrupted: V7FileState & {
+        failure: { code: number; holderPid?: number; reason?: string } | null;
+        lines: string[];
+      };
+      resumed: V7FileState &
+        Pick<ContentState, 'integrity'> & {
+          content: ReturnType<MirrorStore['checkFtsContent']>;
+          lines: string[];
+          rowsKept: boolean;
+        };
+    };
     overwrittenPage: {
       byCategory: DriverFailure | null;
       byId: DriverFailure | null;
@@ -2191,6 +2688,10 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       owner: string | null;
     };
     runtime: string;
+    spellings: {
+      afterWrites: IndexState & { muller: string[] };
+      ids: Record<string, string[]>;
+    };
   }
 
   /** A store call's error as the `node` child saw it, and whether {@link isDriverError} takes it as the driver's. */
@@ -2200,14 +2701,49 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     name: string;
   }
 
-  /** A v6 file's schema as a pre-v7 writer left it: the FTS index holds `authors` as stored. */
-  const V6_FIXTURE_STATEMENTS = [
+  /**
+   * The v7 file of the #107 scenario, read on a separate connection: its
+   * recorded version and lease, the rows the index held at each lease renewal,
+   * and index rows matching each probe as written.
+   */
+  interface V7FileState {
+    /** `authors:"Kjargard"`: v8's spelling of `Kjærgaard`. */
+    kjargard: number;
+    leases: string[];
+    /** `authors:"Mueller"`, as v7 indexes `Mueller`. */
+    mueller: number;
+    /** `authors:"Muller"`: v8's spelling of `Mueller`. */
+    muller: number;
+    renewals: number[];
+    /** `title:"Muller"`: a word of `Reed-Muller` once v8 splits it. */
+    titleMuller: number;
+    version: number;
+  }
+
+  /** The schema through v5, then `fts`: a file's schema as a writer of the version `fts` comes from left it. */
+  const fixtureStatements = (fts: readonly string[]) => [
     ...MIRROR_PRAGMA_STATEMENTS,
     ...MIRROR_SCHEMA_STATEMENTS,
     ...MIRROR_V4_STATEMENTS,
     ...MIRROR_V5_STATEMENTS,
-    ...PRE_V7_FTS_STATEMENTS,
+    ...fts,
   ];
+  /** A v6 file's schema as a pre-v7 writer left it: the FTS index holds `authors` as stored. */
+  const V6_FIXTURE_STATEMENTS = fixtureStatements(PRE_V7_FTS_STATEMENTS);
+  /** A v7 file's schema as release 1.8.2 left it: `authors` folded for #100's letters, `-` kept inside a token. */
+  const V7_FIXTURE_STATEMENTS = fixtureStatements(V7_FTS_STATEMENTS);
+
+  /** Each case of {@link SPELLING_CASES} and the FTS expression the translator emits for it. */
+  const SPELLING_MATCHES = SPELLING_CASES.map(([query]) => {
+    const translated = translateQuery(query);
+    if (translated.route === 'live') throw new Error(`${query} routes live (${translated.reason})`);
+    return [query, translated.matchExpr];
+  });
+
+  /** The insert and update sync triggers as the schema defines them, by name. */
+  const FTS_SYNC_TRIGGERS = Object.fromEntries(
+    ['papers_ai', 'papers_au'].map((name) => [name, ftsTrigger(name)]),
+  );
 
   const SCRIPT = `
     import { createRequire } from 'node:module';
@@ -2395,15 +2931,22 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       unfolded: tokens(building, 'authors:"Tworzydło"'), atilgan: tokens(building, 'authors:"Atilgan"'),
     };
     building.close();
-    const stdoutWrite = process.stdout.write;
-    const lines = [];
-    process.stdout.write = (chunk, ...rest) => {
-      if (!String(chunk).includes('fts rebuild')) return stdoutWrite.call(process.stdout, chunk, ...rest);
-      lines.push(String(chunk));
-      return true;
+    // What fn returns, and the FTS rebuild's progress lines it writes to stdout.
+    const rebuildLines = async (fn) => {
+      const stdoutWrite = process.stdout.write;
+      const lines = [];
+      process.stdout.write = (chunk, ...rest) => {
+        if (!String(chunk).includes('fts rebuild')) return stdoutWrite.call(process.stdout, chunk, ...rest);
+        lines.push(String(chunk));
+        return true;
+      };
+      try {
+        return { result: await fn(), lines };
+      } finally {
+        process.stdout.write = stdoutWrite;
+      }
     };
-    const migrating = await MirrorStore.open(v6);
-    process.stdout.write = stdoutWrite;
+    const { result: migrating, lines } = await rebuildLines(() => MirrorStore.open(v6));
     const total = (matchExpr) => migrating.search({
       matchExpr, limit: 1, offset: 0, sortBy: 'published', sortOrder: 'ascending',
     }).total;
@@ -2416,6 +2959,137 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     report.migrated.rowsKept = dump(reading6) === rowsBefore;
     reading6.close();
     Object.assign(report.migrated, indexState(v6));
+
+    // #106, #107: hyphenated words and arXiv's author spellings, through this driver.
+    const spelled = join(dir, 'spelled.db');
+    const spelling = await MirrorStore.open(spelled);
+    spelling.applyBatch(${JSON.stringify(SPELLING_RECORDS)}, []);
+    report.spellings = {
+      ids: Object.fromEntries(
+        ${JSON.stringify(SPELLING_MATCHES)}.map(([query, matchExpr]) => [query, idsFor(spelling, matchExpr)]),
+      ),
+    };
+    // A rewrite to a hyphenated name and a tombstone, through the update and delete triggers.
+    spelling.applyBatch([{
+      paper_id: '2612.00011', identifier: 'oai:arXiv.org:2612.00011', datestamp: '2024-01-22',
+      title: 'Default title', authors: 'Hans Müller-Lüdenscheidt', abstract: 'Default abstract.',
+      categories: 'cs.LG', versions: [{ version: 'v1', date: '2024-01-22T00:00:00Z' }],
+    }], [{ paper_id: '2612.00012' }]);
+    report.spellings.afterWrites = {
+      muller: idsFor(spelling, 'authors:"muller"'), ...indexState(spelled),
+    };
+    spelling.close();
+
+    // #108: the index checked against the rows it indexes, on files whose
+    // schema objects and integrity_check all pass, and on a query-only
+    // connection, which refuses the check's INSERT with SQLITE_READONLY.
+    const attempt = (fn) => {
+      try { return fn(); } catch (err) { return { threw: err.name, code: err.code }; }
+    };
+    const runOn = (path, ...statements) => {
+      const db = new Database(path);
+      for (const sql of statements) db.prepare(sql).run();
+      db.close();
+    };
+    const FTS_SYNC_TRIGGERS = ${JSON.stringify(FTS_SYNC_TRIGGERS)};
+    const withoutTrigger = (path, name, write) => {
+      runOn(path, 'DROP TRIGGER ' + name);
+      write();
+      runOn(path, FTS_SYNC_TRIGGERS[name]);
+    };
+    const contentFile = async (name, damage) => {
+      const path = join(dir, 'content-' + name + '.db');
+      const store = await MirrorStore.open(path);
+      store.applyBatch([
+        paper('2401.00001', 'A. Author', 'Protein folding'),
+        paper('2401.00002', 'B. Author', 'Cosmic background'),
+        paper('2401.00003', 'C. Author', 'Graph coloring'),
+      ], []);
+      damage(path, store);
+      const state = {
+        failedObjects: store.checkSchemaObjects().filter((o) => o.status !== 'ok').map((o) => o.name),
+        integrity: store.integrityCheck(),
+        content: attempt(() => store.checkFtsContent()),
+      };
+      store.close();
+      return state;
+    };
+    const intactPath = join(dir, 'content-intact.db');
+    const intact = await MirrorStore.open(intactPath);
+    report.contentCheck = {
+      ftsRewind: intact.checkSchemaObjects().find((o) => o.name === 'papers_fts').restore,
+      written: await contentFile('written', (path, store) =>
+        store.applyBatch(
+          [paper('2401.00002', 'J. Tworzydło', 'Rewritten title')], [{ paper_id: '2401.00003' }],
+        )),
+      stray: await contentFile('stray', (path) => runOn(path,
+        "INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref) VALUES (999, 'stray', 'stray', 'stray', 'stray', 'stray')")),
+      unindexed: await contentFile('unindexed', (path, store) => withoutTrigger(path, 'papers_ai',
+        () => store.applyBatch([paper('2401.00004', 'D. Author', 'Unindexed')], []))),
+      tokens: await contentFile('tokens', (path, store) => withoutTrigger(path, 'papers_au',
+        () => store.applyBatch([paper('2401.00002', 'B. Author', 'Rewritten title')], []))),
+    };
+    const queryOnly = await MirrorStore.openReader(intactPath);
+    report.contentCheck.readOnly = attempt(() => queryOnly.store.checkFtsContent());
+    queryOnly.store.close();
+    intact.close();
+
+    // #107: a v7 file as release 1.8.2 left it, migrated by this driver. Every
+    // lease renewal records how many rows the index holds as it commits; in the
+    // first open the second renewal hands the lease to another writer, and the
+    // next open, that lease lapsed, refills the index from the top.
+    const v7 = join(dir, 'v7.db');
+    const building7 = new Database(v7);
+    for (const sql of ${JSON.stringify(V7_FIXTURE_STATEMENTS)}) building7.prepare(sql).run();
+    building7.prepare("INSERT INTO schema_version(version, applied_at) VALUES (7, '2026-11-20T00:00:00.000Z')").run();
+    building7.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) INSERT INTO papers(id, version, title, authors, abstract, primary_category, categories, published, updated, latest_version) SELECT printf('2401.%05d', i), '1', 'Paper ' || i || CASE WHEN i % 6 = 3 THEN ' on Reed-Muller codes' ELSE '' END, CASE i % 2 WHEN 0 THEN 'Hans Mueller and Morten Kjærgaard' ELSE 'J. Tworzydło' END, 'Abstract ' || i, 'cs.LG', 'cs.LG', '2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000Z' FROM n").run();
+    building7.prepare("INSERT INTO paper_categories(category, paper_id, updated, published) SELECT 'cs.LG', id, updated, published FROM papers").run();
+    const rows7 = dump(building7);
+    building7.close();
+    const recordRenewals = (stealAt) => runOn(v7,
+      'DROP TRIGGER IF EXISTS record_renewal',
+      'DROP TABLE IF EXISTS renewals',
+      'CREATE TABLE renewals (indexed INTEGER NOT NULL)',
+      "CREATE TRIGGER record_renewal AFTER UPDATE OF renewed_at ON migration_lease BEGIN INSERT INTO renewals(indexed) SELECT COUNT(*) FROM papers_fts_docsize; UPDATE migration_lease SET holder = 'another-writer', pid = 4242 WHERE id = 1 AND (SELECT COUNT(*) FROM renewals) = " + stealAt + '; END');
+    const v7State = () => {
+      const db = new Database(v7, { readonly: true });
+      const state = {
+        version: db.prepare('SELECT version FROM schema_version').get().version,
+        leases: db.prepare('SELECT holder FROM migration_lease').all().map((r) => r.holder),
+        renewals: db.prepare('SELECT indexed FROM renewals ORDER BY rowid').all().map((r) => r.indexed),
+        mueller: tokens(db, 'authors:"Mueller"'),
+        muller: tokens(db, 'authors:"Muller"'),
+        kjargard: tokens(db, 'authors:"Kjargard"'),
+        titleMuller: tokens(db, 'title:"Muller"'),
+      };
+      db.close();
+      return state;
+    };
+    recordRenewals(2);
+    report.migratedV7 = { before: v7State() };
+    const interrupted = await rebuildLines(() => MirrorStore.open(v7).then(
+      (store) => { store.close(); return null; },
+      (err) => ({ code: err.code, reason: err.data?.reason, holderPid: err.data?.holderPid }),
+    ));
+    report.migratedV7.interrupted = {
+      failure: interrupted.result, lines: interrupted.lines, ...v7State(),
+    };
+    runOn(v7, "UPDATE migration_lease SET renewed_at = '2000-01-01T00:00:00.000Z'");
+    recordRenewals(0);
+    const resumed = await rebuildLines(async () => {
+      const store = await MirrorStore.open(v7);
+      try {
+        return { integrity: store.integrityCheck(), content: store.checkFtsContent() };
+      } finally {
+        store.close();
+      }
+    });
+    const reading7 = new Database(v7, { readonly: true });
+    const rowsKept7 = dump(reading7) === rows7;
+    reading7.close();
+    report.migratedV7.resumed = {
+      ...resumed.result, lines: resumed.lines, rowsKept: rowsKept7, ...v7State(),
+    };
 
     console.log(JSON.stringify(report));
   `;
@@ -2498,6 +3172,21 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
   });
 
+  it('checks the FTS index against the rows it indexes, reading only SQLITE_CORRUPT_VTAB as drift (#108)', () => {
+    const { ftsRewind, ...files } = report.contentCheck;
+    // The version before v8's rebuild, the last migration that rebuilds the index.
+    expect(ftsRewind).toEqual(['UPDATE schema_version SET version = 7']);
+    const intact = { failedObjects: [], integrity: { ok: true, results: ['integrity_check: ok'] } };
+    const differs = { status: 'differs', restore: ftsRewind };
+    expect(files).toEqual({
+      written: { ...intact, content: { status: 'ok' } },
+      stray: { ...intact, content: differs },
+      unindexed: { ...intact, content: differs },
+      tokens: { ...intact, content: differs },
+      readOnly: { threw: 'SqliteError', code: 'SQLITE_READONLY' },
+    });
+  });
+
   it('keeps author names folded through inserts, a rewrite, a tombstone, and an FTS5 rebuild (#100)', () => {
     const intact = { content: 'ok', integrity: 'ok', unfolded: 0 };
     expect(report.folded).toEqual({
@@ -2510,12 +3199,12 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
   });
 
-  it('migrates a v6 file to v7 in 5,000-row batches, every row as it was and the index folded (#100)', () => {
+  it('migrates a v6 file to v8 in one rebuild of 5,000-row batches, every row as it was and the index folded (#100)', () => {
     expect(report.migrated).toEqual({
       before: { unfolded: 1_500, atilgan: 0 },
       lines: [
-        'mirror migration v6→v7 (fts rebuild): 5000/6000 rows\n',
-        'mirror migration v6→v7 (fts rebuild): 6000/6000 rows\n',
+        'mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n',
+        'mirror migration v7→v8 (fts rebuild): 6000/6000 rows\n',
       ],
       version: MIRROR_SCHEMA_VERSION,
       rowsKept: true,
@@ -2524,6 +3213,56 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       content: 'ok',
       integrity: 'ok',
       unfolded: 0,
+    });
+  });
+
+  it('migrates a v7 file to v8 under the migration lease, a renewal per 5,000-row window, and restarts the refill from the top after an interruption (#107)', () => {
+    const { before, interrupted, resumed } = report.migratedV7;
+    // The fixture as v7 indexes it: `Mueller` as written, `Reed-Muller` one word.
+    expect(before).toEqual({
+      version: 7,
+      leases: [],
+      renewals: [],
+      mueller: 3_000,
+      muller: 0,
+      kjargard: 0,
+      titleMuller: 0,
+    });
+    expect(interrupted).toEqual({
+      failure: { code: JsonRpcErrorCode.Conflict, reason: 'migration_lease_lost', holderPid: 4242 },
+      lines: ['mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n'],
+      version: 7,
+      leases: ['another-writer'],
+      renewals: [0, 5_000],
+      // Half an index, as v8 defines it: the first window's papers only.
+      mueller: 0,
+      muller: 2_500,
+      kjargard: 2_500,
+      titleMuller: 833,
+    });
+    expect(resumed).toEqual({
+      lines: [
+        'mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n',
+        'mirror migration v7→v8 (fts rebuild): 6000/6000 rows\n',
+      ],
+      // The drop and recreate, then each window, commit under the lease: a renewal apiece.
+      renewals: [0, 5_000, 6_000],
+      version: 8,
+      leases: [],
+      integrity: { ok: true, results: ['integrity_check: ok'] },
+      content: { status: 'ok' },
+      rowsKept: true,
+      mueller: 0,
+      muller: 3_000,
+      kjargard: 3_000,
+      titleMuller: 1_000,
+    });
+  });
+
+  it('answers the hyphen and author-spelling cases as arXiv does, through every write path (#106, #107)', () => {
+    expect(report.spellings).toEqual({
+      ids: Object.fromEntries(SPELLING_CASES),
+      afterWrites: { muller: ['2612.00013'], content: 'ok', integrity: 'ok', unfolded: 0 },
     });
   });
 });

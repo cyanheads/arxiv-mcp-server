@@ -30,6 +30,11 @@
  *   - `papers_fts` indexes `authors` folded to arXiv's ASCII spellings, read
  *     through the view `papers_fts_source`; the migration rebuilds the index.
  *
+ * Schema v8 (issues #106, #107):
+ *   - The tokenizer splits every column at `-`, and `authors` folds as arXiv's
+ *     author search reads it, a hyphenated name kept one token; the migration
+ *     rebuilds the index once, in place of v7's rebuild.
+ *
  * Writers own the file (issue #55). `MirrorStore.open` is the writers' open
  * (`runHarvest`, `mirror:verify`): it creates the file, applies the schema, and
  * runs the in-place migrations an existing DB still needs, in order, before
@@ -201,7 +206,7 @@ export interface SchemaObjectCheck {
   /**
    * The statements that restore it, in order: for an index or the fill trigger,
    * its drop and its create. For a part of the FTS index, the record of the
-   * version before v7's rebuild: an index whose trigger or view went missing or
+   * version before v8's rebuild: an index whose trigger or view went missing or
    * changed can have drifted from `papers`, which only a rebuild repairs, and
    * the next writer open repeats it, in rowid batches under the lease.
    */
@@ -232,14 +237,16 @@ function createdObject(create: string): Pick<SchemaObjectCheck, 'name' | 'type'>
 const FILL_TRIGGER = createdObject(MIRROR_JUNCTION_PUBLISHED_TRIGGER_SQL).name;
 
 /**
- * The version a file records before v7's FTS rebuild, the last step `migrate`
- * runs before it ({@link SchemaObjectCheck.restore}).
+ * The restore for the FTS index and for an index that has drifted from
+ * `papers`: record the version a file holds before v8's FTS rebuild, the last
+ * step `migrate` runs before it, so the next writer open repeats that rebuild
+ * ({@link SchemaObjectCheck.restore}).
  */
-const BEFORE_FTS_REBUILD = 6;
+const REWIND_BEFORE_FTS_REBUILD: readonly string[] = ['UPDATE schema_version SET version = 7'];
 
 /**
  * The indexes and the trigger v4 and v5 define, and the FTS index, its content
- * view, and its triggers v7 defines, each with the statements that restore it:
+ * view, and its triggers v8 defines, each with the statements that restore it:
  * everything a migration redefines, which `IF NOT EXISTS` would never repair.
  */
 const SCHEMA_OBJECTS: readonly (Omit<SchemaObjectCheck, 'status'> & { create: string })[] = [
@@ -257,7 +264,7 @@ const SCHEMA_OBJECTS: readonly (Omit<SchemaObjectCheck, 'status'> & { create: st
   ...MIRROR_FTS_STATEMENTS.map((create) => ({
     ...createdObject(create),
     create,
-    restore: [`UPDATE schema_version SET version = ${BEFORE_FTS_REBUILD}`],
+    restore: REWIND_BEFORE_FTS_REBUILD,
   })),
 ];
 
@@ -426,7 +433,7 @@ export class MirrorStore {
   /**
    * The writers' open (`runHarvest`, `mirror:verify`): open or create the store
    * at `path`, apply the schema, and run each migration the file still needs
-   * (v1→v2 through v6→v7) before returning. A failed open closes its
+   * (v1→v2 through v7→v8) before returning. A failed open closes its
    * connection.
    *
    * One writer migrates a file (issue #71). The schema is applied in one write
@@ -468,25 +475,18 @@ export class MirrorStore {
   static async openReader(path: string): Promise<MirrorReaderOpen> {
     if (!existsSync(path)) return { status: 'missing_file' };
     let db: SqliteHandle | undefined;
-    let version: number | undefined;
-    let lease: MigrationLease | undefined;
+    let notReady: FileNotReady | undefined;
     try {
       db = await openSqliteHandle(path, 'reader');
       db.exec(['PRAGMA busy_timeout = 0', 'PRAGMA query_only = ON']);
-      version = readSchemaVersion(db);
-      if (version !== undefined && version >= MIRROR_SCHEMA_VERSION) {
-        return { status: 'open', store: new MirrorStore(db) };
-      }
-      if (version !== undefined) lease = readLease(db);
+      notReady = fileNotReady(db, readSchemaVersion(db));
+      if (notReady === undefined) return { status: 'open', store: new MirrorStore(db) };
     } catch (err) {
       db?.close();
       throw databaseError(`Failed to open mirror store at ${path}`, { path }, { cause: err });
     }
     db.close();
-    if (version === undefined) return { status: 'missing_schema' };
-    return lease && leaseIsLive(lease)
-      ? { status: 'migrating', version }
-      : { status: 'older_schema', version };
+    return notReady;
   }
 
   close(): void {
@@ -1033,7 +1033,34 @@ export class MirrorStore {
   }
 
   /**
-   * Each index and trigger v4 and v5 define, and each part of the FTS index v7
+   * The version read of {@link MirrorStore.schemaNotReady}, compiled on its
+   * first call and kept: `readSchemaVersion`'s query without its table check,
+   * since a store opens only on a file that records a version (a table dropped
+   * since fails the read with a driver error, which callers already send
+   * live). Compiling it on every call cost a fifth of the fastest mirror
+   * search.
+   */
+  private versionRead: Statement<{ version: number }> | undefined;
+
+  /**
+   * Why this open store's file cannot be served now, as
+   * {@link MirrorStore.openReader} would report it, or `undefined` while it
+   * records this build's schema version (or a later one). An open store keeps
+   * its connection whatever the file records, and a writer can rewind the
+   * version under it (`mirror:verify`'s full-text restore, a rollback repair)
+   * and then migrate the file; the reader asks before a read that a migration
+   * in progress would answer wrongly. Costs one cached version read, plus the
+   * lease read on an older file.
+   */
+  schemaNotReady(): FileNotReady | undefined {
+    this.versionRead ??= this.db.prepare<{ version: number }>(
+      `SELECT version FROM schema_version ORDER BY version DESC LIMIT 1`,
+    );
+    return fileNotReady(this.db, this.versionRead.get()?.version);
+  }
+
+  /**
+   * Each index and trigger v4 and v5 define, and each part of the FTS index v8
    * defines, as this file holds it against the schema module's definition. A
    * file can record its version and still lack one an operator or another
    * build dropped or redefined — a search naming a missing index fails with a
@@ -1055,17 +1082,59 @@ export class MirrorStore {
     });
   }
 
+  /**
+   * `PRAGMA integrity_check`: every page, index, and constraint, and FTS5's
+   * check of its index's own structure, which never reads the rows it indexes
+   * ({@link MirrorStore.checkFtsContent} does). `PRAGMA quick_check` is a subset
+   * of it that would read the FTS index a second time.
+   */
   integrityCheck(): { ok: boolean; results: string[] } {
-    const integrity = this.db.prepare<{ integrity_check: string }>(`PRAGMA integrity_check`).all();
-    const quick = this.db.prepare<{ quick_check: string }>(`PRAGMA quick_check`).all();
-    const results = [
-      ...integrity.map((r) => `integrity_check: ${r.integrity_check}`),
-      ...quick.map((r) => `quick_check: ${r.quick_check}`),
-    ];
-    const ok = results.every((r) => r.endsWith('ok'));
-    return { ok, results };
+    const results = this.db
+      .prepare<{ integrity_check: string }>(`PRAGMA integrity_check`)
+      .all()
+      .map((r) => `integrity_check: ${r.integrity_check}`);
+    return { ok: results.every((r) => r.endsWith('ok')), results };
+  }
+
+  /**
+   * FTS5's rank-1 `'integrity-check'`: `papers_fts` against the rows it
+   * indexes, read through its content view — the one check that sees an index
+   * entry with no row, a row with no entry, or an entry whose tokens differ
+   * from its row (issue #108). Only the driver's `SQLITE_CORRUPT_VTAB` reads as
+   * `differs`; any other error, `SQLITE_BUSY` included, is thrown. Run it once
+   * {@link MirrorStore.integrityCheck} passes, so a damaged page, which a
+   * rebuild does not repair, is reported as itself and never as drift.
+   *
+   * It runs as an `INSERT`, so it takes the write lock, waiting out another
+   * writer's for the busy timeout, and holds it until it finishes, for a time
+   * linear in the rows indexed, although it writes nothing.
+   */
+  checkFtsContent(): FtsContentCheck {
+    try {
+      this.db
+        .prepare(`INSERT INTO papers_fts(papers_fts, rank) VALUES ('integrity-check', 1)`)
+        .run();
+      return { status: 'ok' };
+    } catch (err) {
+      if (!(isDriverError(err) && 'code' in err && err.code === 'SQLITE_CORRUPT_VTAB')) throw err;
+      return { status: 'differs', restore: REWIND_BEFORE_FTS_REBUILD };
+    }
   }
 }
+
+/** What {@link MirrorStore.checkFtsContent} found. */
+export type FtsContentCheck =
+  | { status: 'ok' }
+  | {
+      /**
+       * The record of the version before the last FTS rebuild, as for a part
+       * of the FTS index ({@link SchemaObjectCheck.restore}): the next writer
+       * open rebuilds the index from `papers` under the migration lease, the
+       * only repair for an index that has drifted from its rows.
+       */
+      restore: readonly string[];
+      status: 'differs';
+    };
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1224,6 +1293,23 @@ function readLease(db: SqliteHandle): MigrationLease | undefined {
     .get();
 }
 
+/** The {@link MirrorReaderOpen} statuses of a file that exists but cannot be served yet. */
+type FileNotReady = Exclude<MirrorReaderOpen, { status: 'open' | 'missing_file' }>;
+
+/**
+ * Why a file that records `version` (`undefined` for none) cannot be served by
+ * this build, or `undefined` when it can. An older file reads the lease, to tell
+ * `migrating` from `older_schema` (issue #71).
+ */
+function fileNotReady(db: SqliteHandle, version: number | undefined): FileNotReady | undefined {
+  if (version === undefined) return { status: 'missing_schema' };
+  if (version >= MIRROR_SCHEMA_VERSION) return;
+  const lease = readLease(db);
+  return lease && leaseIsLive(lease)
+    ? { status: 'migrating', version }
+    : { status: 'older_schema', version };
+}
+
 function leaseLapsesAt(lease: MigrationLease): number {
   return Date.parse(lease.renewed_at) + MIGRATION_LEASE_TTL_MS;
 }
@@ -1357,8 +1443,9 @@ function migrate(db: SqliteHandle, path: string, { from, lease }: ClaimedMigrati
       convertTexText(db, fenced);
       fenced(() => writeSchemaVersion(db, 6));
     }
-    // The v3 step builds the index as v7 defines it, so a file it ran on is done.
-    if (from >= 3 && from < 7) rebuildFtsIndex(db, fenced, 'v6→v7');
+    // The v3 step builds the index as v8 defines it, so a file it ran on is done;
+    // a v3–v7 file rebuilds once here, v7's own rebuild included.
+    if (from >= 3 && from < 8) rebuildFtsIndex(db, fenced, 'v7→v8');
     db.transaction(() => {
       assertHeld();
       writeSchemaVersion(db, MIRROR_SCHEMA_VERSION);
@@ -1463,8 +1550,10 @@ function migrateToV2(db: SqliteHandle, inTransaction: InTransaction, batchSize =
  * Rebuild `papers_fts` as {@link MIRROR_FTS_STATEMENTS} defines it, in place:
  * the v2→v3 step, which adds the `comment` and `journal_ref` columns so the
  * documented `co:` and `jr:` field prefixes resolve on the mirror path (issue
- * #37), and the v6→v7 step, which folds `authors` (issue #100). A file below
- * v3 gets the current definition from the v3 step and skips the v7 one.
+ * #37), and the v7→v8 step, which splits every column at `-` and folds
+ * `authors` as arXiv's author search reads it (issues #100, #106, #107); a
+ * v3–v6 file runs that step once, in place of v7's. A file below v3 gets the
+ * current definition from the v3 step and skips the v8 one.
  *
  * FTS5 has no `ALTER TABLE`, so the index, its three sync triggers, and its
  * content view are dropped ({@link MIRROR_FTS_DROP_STATEMENTS}) and recreated
@@ -1488,7 +1577,7 @@ function migrateToV2(db: SqliteHandle, inTransaction: InTransaction, batchSize =
 function rebuildFtsIndex(
   db: SqliteHandle,
   inTransaction: InTransaction,
-  step: 'v2→v3' | 'v6→v7',
+  step: 'v2→v3' | 'v7→v8',
   batchSize = 5_000,
 ): void {
   inTransaction(() => {

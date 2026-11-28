@@ -1003,8 +1003,9 @@ function describeLiveLookupFailure(
 /**
  * Log a mirror file a reader open cannot serve, and report an older schema no
  * writer is migrating to `onSchemaOutdated`, the hook that starts the writer
- * that migrates it. Shared by the request thread's open and the reader
- * worker's own.
+ * that migrates it. Shared by the request thread's open, the reader worker's
+ * own, and a term search that finds an open store's file rewound below the
+ * schema version it opened at (`searchWithinCap`).
  */
 function reportMirrorNotReady(
   ctx: Context,
@@ -1043,6 +1044,12 @@ function reportMirrorOpenFailed(ctx: Context, err: unknown): void {
  * migrated here. An older schema with no writer migrating it is reported to
  * `onSchemaOutdated`, the hook that starts the writer that migrates it; one a
  * writer is migrating already (`migrating`) is not (issue #71).
+ *
+ * The store, once open, is kept even if a writer later rewinds the file's
+ * version under it and migrates it. ID lookups read whole `papers` rows, which
+ * a migration rewrites in place at most, so they keep serving; term searches,
+ * which read the full-text index a rewound file's writer rebuilds, re-read the
+ * version themselves (`searchWithinCap`).
  *
  * Readiness keys off the durable `completed_at` marker, NOT the live `status`.
  * The mirror's tables stay transactionally queryable during an incremental
@@ -1367,9 +1374,10 @@ export class ArxivService {
    * index-backed mirror path (#19, #49), and unless it filters on one category
    * code alone, its count stops at the cap and the result carries
    * `total_is_lower_bound` (#78). `undefined` too when the reader
-   * worker's own open finds the file not ready or throws, each reported as the
-   * request thread's open reports it, and when SQLite raises during the probe
-   * or the search, logged as a warning (#76).
+   * worker's own open finds the file not ready or throws, or a term search
+   * finds the store's file rewound below the current schema version, each
+   * reported as the request thread's open reports it, and when SQLite raises
+   * during the probe or the search, logged as a warning (#76).
    *
    * The probe and the search run through the service's `MirrorSearcher`: in the
    * reader worker unless the service was built with another (issue #58).

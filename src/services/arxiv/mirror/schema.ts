@@ -60,24 +60,36 @@
  *     the view `papers_fts_source`, which folds them the same way. See
  *     {@link MIRROR_FTS_STATEMENTS}; the migration rebuilds the index as v3's
  *     does (`rebuildFtsIndex` in `store.ts`). No `papers` row changes.
+ *
+ * v8 changes (issues #106, #107):
+ *   - The tokenizer splits every column at `-` (`tokenchars '_'`), as arXiv's
+ *     title, abstract, comment, and journal-ref search does.
+ *   - The `authors` fold adds every accented `a`, `e`, `o`, and `u` of
+ *     U+00C0–U+017F, ASCII `lower()`, arXiv's German and Scandinavian pairs,
+ *     and `-` to U+E000, which keeps a hyphenated name one token
+ *     (`author-fold.ts`). The migration rebuilds the index once, replacing
+ *     v7's (`rebuildFtsIndex` in `store.ts`). No `papers` row changes.
  * @module services/arxiv/mirror/schema
  */
 
 import { foldAuthorsSql } from './author-fold.js';
 
-export const MIRROR_SCHEMA_VERSION = 7;
+export const MIRROR_SCHEMA_VERSION = 8;
 
 /**
  * The FTS5 index, the view it reads as its external content, and its `papers`
- * sync triggers, as v7 defines them. A new file runs them in the transaction
+ * sync triggers, as v8 defines them. A new file runs them in the transaction
  * that creates it; an older one, after {@link MIRROR_FTS_DROP_STATEMENTS}, as
- * the index rebuild of its v3 or v7 migration. Kept out of
+ * the index rebuild of its v3 or v8 migration. Kept out of
  * {@link MIRROR_SCHEMA_STATEMENTS}: against an older file `IF NOT EXISTS`
  * would skip each redefinition.
  *
- * `authors` is folded in SQL, in the view and in every trigger, so every
- * writer and driver keeps the index in step with `papers`, a pre-v7 writer
- * included (its own schema pass finds these objects and keeps them). The view
+ * The tokenizer keeps `_` inside a token (arXiv's `ti:k_t` matches `$K_t$`, not
+ * `k t`) and splits at `-` and every other character but letters, numbers, and
+ * private-use characters. `authors` is folded in SQL, in the view and in every
+ * trigger, so every writer and driver keeps the index in step with `papers`, a
+ * pre-v8 writer included (its own schema pass finds these objects and keeps
+ * them). The view
  * makes FTS5's `'rebuild'` and its content-reading `'integrity-check'` read
  * the folded text too; with `papers` as the content, both would compare the
  * index against the unfolded column. The triggers enumerate their columns
@@ -97,7 +109,7 @@ export const MIRROR_FTS_STATEMENTS: readonly string[] = [
   journal_ref,
   content='papers_fts_source',
   content_rowid='rid',
-  tokenize="unicode61 remove_diacritics 2 tokenchars '-_'"
+  tokenize="unicode61 remove_diacritics 2 tokenchars '_'"
 )`,
   `CREATE TRIGGER papers_ai AFTER INSERT ON papers BEGIN
   INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref)
@@ -143,7 +155,7 @@ export const MIRROR_PRAGMA_STATEMENTS: readonly string[] = [
 /**
  * The schema a writer applies on every open, in order, inside one write
  * transaction (issue #71). Each entry is idempotent. It holds the shape no
- * later version redefines; what v4, v5, and v7 add or redefine is
+ * later version redefines; what v4, v5, and v8 add or redefine is
  * {@link MIRROR_V4_STATEMENTS}, {@link MIRROR_V5_STATEMENTS}, and
  * {@link MIRROR_FTS_STATEMENTS}, which a new file runs in the same transaction
  * and an older one runs as its migration. Kept out of this list on purpose:

@@ -5,8 +5,9 @@
  * deadline that stops it after a whole page (#39), which writes keep the token
  * for a later run (#62), the stalled token recovery that fails a run (#59), the
  * outage wait only `init` runs (#61), the run on a file another writer is
- * migrating (#71), `mirror:verify` on a file missing an index or trigger,
- * and the mirror scripts run from an installed package (#75).
+ * migrating (#71), `mirror:verify` on a file missing an index or trigger or
+ * whose FTS index disagrees with `papers` (#108), and the mirror scripts run
+ * from an installed package (#75).
  * Drives the real `MirrorStore` on a temp file; only `fetch` (the OAI endpoint)
  * is stubbed, except in the real-process blocks, which run the mirror scripts
  * against a loopback OAI endpoint or, for the installed package, against stub
@@ -26,8 +27,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { worstCasePageFetchMs } from '@/services/arxiv/mirror/harvester.js';
 import { runHarvest } from '@/services/arxiv/mirror/runner.js';
-import { MIRROR_SCHEMA_VERSION } from '@/services/arxiv/mirror/schema.js';
+import { MIRROR_FTS_STATEMENTS, MIRROR_SCHEMA_VERSION } from '@/services/arxiv/mirror/schema.js';
 import { MirrorStore, openStore, resetStore } from '@/services/arxiv/mirror/store.js';
+import { V7_FTS_STATEMENTS } from '../../../helpers/v7-fts-statements.js';
 
 const config = {
   apiTimeoutMs: 15_000,
@@ -1149,13 +1151,77 @@ describe('runHarvest', () => {
   });
 
   // -------------------------------------------------------------------------
-  // mirror:verify against the schema's indexes, fill trigger, and FTS index (#78, #85, #100)
+  // mirror:verify against the schema's indexes, fill trigger, and FTS index (#78, #85, #100, #107, #108)
   // -------------------------------------------------------------------------
 
   describe('mirror:verify script (real process)', () => {
     const SCRIPT = fileURLToPath(
       new URL('../../../../scripts/arxiv-mirror-verify.ts', import.meta.url),
     );
+
+    /** Every schema object verify lists, as `<type> <name>`. */
+    const SCHEMA_OBJECTS = [
+      'index paper_categories_cat_published_idx',
+      'index paper_categories_cat_updated_idx',
+      'index papers_published_idx',
+      'index papers_updated_idx',
+      'index papers_revised_early_idx',
+      'index paper_categories_paper_id_idx',
+      'trigger paper_categories_published_fill',
+      'view papers_fts_source',
+      'table papers_fts',
+      'trigger papers_ai',
+      'trigger papers_ad',
+      'trigger papers_au',
+    ];
+
+    /** A paper record as the harvester yields it. */
+    const paperRecord = (paperId: string, title: string, authors = 'A. Author') => ({
+      paper_id: paperId,
+      identifier: `oai:arXiv.org:${paperId}`,
+      datestamp: '2026-05-21',
+      title,
+      authors,
+      abstract: 'X',
+      categories: 'cs.LG',
+      versions: [{ version: 'v1', date: '2026-05-21T00:00:00Z' }],
+    });
+
+    /** Apply one batch to the mirror file through a writer open of its own. */
+    async function writeBatch(
+      records: ReturnType<typeof paperRecord>[],
+      tombstones: { paper_id: string }[] = [],
+    ): Promise<void> {
+      const writer = await MirrorStore.open(config.mirrorPath);
+      writer.applyBatch(records, tombstones);
+      writer.close();
+    }
+
+    /** Run `statements` against the mirror file on a separate connection. */
+    function runOnFile(...statements: string[]): void {
+      const db = new Database(config.mirrorPath);
+      for (const sql of statements) db.run(sql);
+      db.close();
+    }
+
+    /** The `CREATE TRIGGER` statement the schema defines for the FTS sync trigger `name`. */
+    function ftsTrigger(name: string): string {
+      const create = MIRROR_FTS_STATEMENTS.find((sql) => sql.startsWith(`CREATE TRIGGER ${name} `));
+      if (create === undefined) throw new Error(`MIRROR_FTS_STATEMENTS defines no trigger ${name}`);
+      return create;
+    }
+
+    /** The rewind the schema-object check gives for a broken part of the FTS index. */
+    async function ftsRewind(): Promise<readonly string[]> {
+      const store = await MirrorStore.open(config.mirrorPath);
+      try {
+        const fts = store.checkSchemaObjects().find((o) => o.name === 'papers_fts');
+        if (fts === undefined) throw new Error('checkSchemaObjects lists no papers_fts');
+        return fts.restore;
+      } finally {
+        store.close();
+      }
+    }
 
     function runVerify() {
       return new Promise<{ code: number | null; stderr: string; stdout: string }>((resolve) => {
@@ -1178,9 +1244,7 @@ describe('runHarvest', () => {
     /** A current mirror file, then `statements` run against it on a separate connection. */
     async function currentFileAfter(...statements: string[]): Promise<void> {
       (await MirrorStore.open(config.mirrorPath)).close();
-      const db = new Database(config.mirrorPath);
-      for (const sql of statements) db.run(sql);
-      db.close();
+      runOnFile(...statements);
     }
 
     /** The SQL the file stores for the schema object `name`, or `null` when it has none. */
@@ -1199,23 +1263,126 @@ describe('runHarvest', () => {
       const { code, stderr, stdout } = await runVerify();
 
       expect(code, stderr).toBe(0);
-      for (const object of [
-        'index paper_categories_cat_published_idx',
-        'index paper_categories_cat_updated_idx',
-        'index papers_published_idx',
-        'index papers_updated_idx',
-        'index papers_revised_early_idx',
-        'index paper_categories_paper_id_idx',
-        'trigger paper_categories_published_fill',
-        'view papers_fts_source',
-        'table papers_fts',
-        'trigger papers_ai',
-        'trigger papers_ad',
-        'trigger papers_au',
-      ]) {
-        expect(stdout).toContain(`  ${object}: ok\n`);
-      }
+      for (const object of SCHEMA_OBJECTS) expect(stdout).toContain(`  ${object}: ok\n`);
       expect(stdout).toContain('Mirror OK');
+    }, 30_000);
+
+    it('passes a new file, and one written through inserts, a rewrite, and a tombstone, reporting integrity_check and the FTS index against papers as ok (#108)', async () => {
+      await currentFileAfter();
+      const fresh = await runVerify();
+      await writeBatch([
+        paperRecord('2605.22701', 'Monitored transport'),
+        paperRecord('2605.22702', 'Quantum dots'),
+        paperRecord('2605.22703', 'Graph coloring'),
+      ]);
+      await writeBatch(
+        [paperRecord('2605.22702', 'Quantum dots, revised', 'J. Tworzydło')],
+        [{ paper_id: '2605.22703' }],
+      );
+      const written = await runVerify();
+
+      for (const { code, stderr, stdout } of [fresh, written]) {
+        expect(code, stderr).toBe(0);
+        expect(stdout).toContain('  integrity_check: ok\n  papers_fts against papers: ok\n');
+        expect(stdout).not.toContain('quick_check');
+        expect(stdout).toContain('Mirror OK');
+      }
+    }, 30_000);
+
+    it.each([
+      {
+        label: 'an index entry whose rowid papers lacks',
+        damage: async () =>
+          runOnFile(
+            `INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref) VALUES (999, 'stray', 'stray', 'stray', 'stray', 'stray')`,
+          ),
+      },
+      {
+        label: 'a papers row with no index entry',
+        damage: async () => {
+          runOnFile('DROP TRIGGER papers_ai');
+          await writeBatch([paperRecord('2605.22704', 'Unindexed')]);
+          runOnFile(ftsTrigger('papers_ai'));
+        },
+      },
+      {
+        label: 'an index entry whose tokens differ from its row',
+        damage: async () => {
+          runOnFile('DROP TRIGGER papers_au');
+          await writeBatch([paperRecord('2605.22702', 'Rewritten title')]);
+          runOnFile(ftsTrigger('papers_au'));
+        },
+      },
+    ])(
+      'exits 1 on $label with every schema object ok, printing the FTS rewind once, which makes the next verify rebuild the index (#108)',
+      async ({ damage }) => {
+        await currentFileAfter();
+        await writeBatch([
+          paperRecord('2605.22701', 'Monitored transport'),
+          paperRecord('2605.22702', 'Quantum dots'),
+        ]);
+        await damage();
+        const rewind = await ftsRewind();
+        expect(rewind).toEqual([
+          expect.stringMatching(/^UPDATE schema_version SET version = \d+$/),
+        ]);
+
+        const failed = await runVerify();
+
+        expect(failed.code, failed.stdout).toBe(1);
+        for (const object of SCHEMA_OBJECTS) expect(failed.stdout).toContain(`  ${object}: ok\n`);
+        expect(failed.stdout).toContain(
+          '  integrity_check: ok\n  papers_fts against papers: differs\n',
+        );
+        expect(failed.stdout).not.toContain('Mirror OK');
+        expect(failed.stderr).toContain(
+          'Full-text index FAILED: papers_fts disagrees with the papers rows it indexes.',
+        );
+        const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
+        expect(printed).toEqual(rewind.map((sql) => `${sql};`));
+
+        runOnFile(...printed);
+        const repaired = await runVerify();
+
+        expect(repaired.code, repaired.stderr).toBe(0);
+        expect(repaired.stdout).toContain('  papers_fts against papers: ok\n');
+        expect(repaired.stdout).toContain('Mirror OK');
+      },
+      30_000,
+    );
+
+    it('fails on integrity_check before the FTS index is checked against papers, printing no rewind, though the index disagrees with papers too', async () => {
+      await currentFileAfter();
+      await writeBatch([1, 2, 3].map((i) => paperRecord(`2605.2270${i}`, `Title ${i}`)));
+      runOnFile(
+        // An index outside the schema, so every schema object stays ok.
+        'CREATE INDEX extra_idx ON papers(title)',
+        `INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref) VALUES (999, 'stray', 'stray', 'stray', 'stray', 'stray')`,
+      );
+      // Rewrite one key in extra_idx's page so the index no longer matches its table.
+      const db = new Database(config.mirrorPath);
+      const { rootpage } = db
+        .query(`SELECT rootpage FROM sqlite_master WHERE name = 'extra_idx'`)
+        .get() as { rootpage: number };
+      const { page_size: pageSize } = db.query('PRAGMA page_size').get() as { page_size: number };
+      db.run('PRAGMA wal_checkpoint(TRUNCATE)');
+      db.close();
+      const bytes = await readFile(config.mirrorPath);
+      const page = bytes.subarray((rootpage - 1) * pageSize, rootpage * pageSize);
+      const key = page.indexOf('Title 2');
+      if (key < 0) throw new Error('extra_idx root page holds no key "Title 2"');
+      page[key + 'Title '.length] = '9'.charCodeAt(0);
+      await writeFile(config.mirrorPath, bytes);
+
+      const { code, stderr, stdout } = await runVerify();
+
+      expect(code, stdout).toBe(1);
+      for (const object of SCHEMA_OBJECTS) expect(stdout).toContain(`  ${object}: ok\n`);
+      expect(stdout).toMatch(/ {2}integrity_check: .*extra_idx\n/);
+      expect(stderr).toContain('Integrity check FAILED');
+      expect(stdout).not.toContain('papers_fts against papers');
+      expect(stderr.split('\n').filter((line) => line.endsWith(';'))).toEqual([]);
+      expect(stdout).not.toContain('Mirror OK');
     }, 30_000);
 
     it.each([
@@ -1349,9 +1516,9 @@ END`,
       expect(failed.stderr).toContain(
         `Schema objects FAILED: trigger papers_ad is missing; trigger papers_au differs from schema v${MIRROR_SCHEMA_VERSION}.`,
       );
-      // Both parts restore through the same rewind, printed once.
+      // Both parts restore through the same rewind, printed once: the version before v8's rebuild.
       const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
-      expect(printed).toEqual(['UPDATE schema_version SET version = 6;']);
+      expect(printed).toEqual(['UPDATE schema_version SET version = 7;']);
       expect(storedSql('papers_au')).toBe(before);
 
       const db = new Database(config.mirrorPath);
@@ -1360,7 +1527,7 @@ END`,
       const repaired = await runVerify();
 
       expect(repaired.code, repaired.stderr).toBe(0);
-      expect(repaired.stdout).toContain('mirror migration v6→v7 (fts rebuild): 1/1 rows\n');
+      expect(repaired.stdout).toContain('mirror migration v7→v8 (fts rebuild): 1/1 rows\n');
       expect(repaired.stdout).toContain('  trigger papers_ad: ok\n');
       expect(repaired.stdout).toContain('  trigger papers_au: ok\n');
       expect(repaired.stdout).toContain(
@@ -1368,6 +1535,54 @@ END`,
       );
       expect(repaired.stdout).toContain('Mirror OK');
       expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([0, 1]);
+    }, 30_000);
+
+    it('exits 1 on the FTS index as v7 defines it, every part listed as differing, printing the rewind to v7 once, which makes the next verify rebuild it as v8 (#107)', async () => {
+      const FTS_OBJECTS = SCHEMA_OBJECTS.slice(-5);
+      await currentFileAfter();
+      await writeBatch([paperRecord('2605.22701', 'Reed-Muller decoding', 'Karl Mueller')]);
+      // The index, its content view, and its triggers as release 1.8.2 left them.
+      runOnFile(...V7_FTS_STATEMENTS);
+      const indexed = (matchExpr: string) => {
+        const db = new Database(config.mirrorPath, { readonly: true });
+        const { n } = db
+          .query('SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?')
+          .get(matchExpr) as { n: number };
+        db.close();
+        return n;
+      };
+      // v7 keeps `Reed-Muller` one word and `Mueller` as written.
+      expect([indexed('title:"Muller"'), indexed('authors:"Mueller"')]).toEqual([0, 1]);
+      const before = FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''));
+
+      const failed = await runVerify();
+
+      expect(failed.code, failed.stdout).toBe(1);
+      for (const object of SCHEMA_OBJECTS.slice(0, -5)) {
+        expect(failed.stdout).toContain(`  ${object}: ok\n`);
+      }
+      for (const object of FTS_OBJECTS) {
+        expect(failed.stdout).toContain(`  ${object}: differs from schema v8\n`);
+      }
+      expect(failed.stderr).toContain(
+        `Schema objects FAILED: ${FTS_OBJECTS.map((o) => `${o} differs from schema v8`).join('; ')}.`,
+      );
+      const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
+      expect(printed).toEqual(['UPDATE schema_version SET version = 7;']);
+      expect(failed.stdout).not.toContain('Mirror OK');
+      // The writer open verify makes rebuilds nothing.
+      expect(FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''))).toEqual(before);
+
+      runOnFile(...printed);
+      const repaired = await runVerify();
+
+      expect(repaired.code, repaired.stderr).toBe(0);
+      expect(repaired.stdout).toContain('mirror migration v7→v8 (fts rebuild): 1/1 rows\n');
+      for (const object of SCHEMA_OBJECTS) expect(repaired.stdout).toContain(`  ${object}: ok\n`);
+      expect(repaired.stdout).toContain('Schema version: 8 (expected 8)');
+      expect(repaired.stdout).toContain('  papers_fts against papers: ok\n');
+      expect(repaired.stdout).toContain('Mirror OK');
+      expect([indexed('title:"Muller"'), indexed('authors:"Muller"')]).toEqual([1, 1]);
     }, 30_000);
   });
 
@@ -1378,8 +1593,14 @@ END`,
   describe('mirror scripts installed from the package (real process, #75)', () => {
     const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 
-    /** Server modules that report the tree they were loaded from as the mirror path. */
-    const serverStubs = (tree: string): Record<string, string> => ({
+    /**
+     * Server modules that report the tree they were loaded from as the mirror
+     * path; `checkFtsContent` is the source of the stub store's method.
+     */
+    const serverStubs = (
+      tree: string,
+      checkFtsContent = `() => ({ status: 'ok' })`,
+    ): Record<string, string> => ({
       'config/server-config': `export const getServerConfig = () => ({ mirrorPath: '${tree}' });`,
       'services/arxiv/mirror/index': `export const isMigrationConflict = () => false;
 export const openStore = async () => ({
@@ -1387,6 +1608,7 @@ export const openStore = async () => ({
   schemaVersion: () => ({ current: 3, expected: 3 }),
   checkSchemaObjects: () => [],
   integrityCheck: () => ({ ok: true, results: ['ok'] }),
+  checkFtsContent: ${checkFtsContent},
 });`,
     });
 
@@ -1396,7 +1618,7 @@ export const openStore = async () => ({
      * build, and a `src/` beside it only when `withSrc` (a checkout). The project
      * root carries its own `tsconfig.json` mapping `@/*` elsewhere.
      */
-    async function installPackage(withSrc: boolean): Promise<string> {
+    async function installPackage(withSrc: boolean, checkFtsContent?: string): Promise<string> {
       const pkg = join(dir, 'node_modules', '@cyanheads', 'arxiv-mcp-server');
       const { files } = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8')) as {
         files: string[];
@@ -1412,7 +1634,7 @@ export const openStore = async () => ({
           ]
         : [['dist', '.js']];
       for (const [tree, ext] of trees) {
-        for (const [module, body] of Object.entries(serverStubs(tree))) {
+        for (const [module, body] of Object.entries(serverStubs(tree, checkFtsContent))) {
           const file = join(pkg, tree, `${module}${ext}`);
           await mkdir(dirname(file), { recursive: true });
           await writeFile(file, body);
@@ -1462,6 +1684,20 @@ export const openStore = async () => ({
 
       expect(code, stderr).toBe(0);
       expect(stdout).toContain('Verifying mirror at src');
+    }, 30_000);
+
+    it('fails verify on a content-check error that is not drift, with the error and no rewind (#108)', async () => {
+      const pkg = await installPackage(
+        false,
+        `() => { throw Object.assign(new Error('database is locked'), { name: 'SQLiteError', code: 'SQLITE_BUSY' }); }`,
+      );
+
+      const { code, stderr, stdout } = await runVerify(pkg, pkg);
+
+      expect(code, stdout).toBe(1);
+      expect(stderr).toContain('Verify failed: database is locked');
+      expect(stderr.split('\n').filter((line) => line.endsWith(';'))).toEqual([]);
+      expect(stdout).not.toContain('Mirror OK');
     }, 30_000);
   });
 });
