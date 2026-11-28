@@ -73,7 +73,7 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 - Tries arXiv HTML, then ar5iv, then PDF text extraction; the `source` field reports which answered. PDF text is plain, so math, tables, and headings flatten
 - ar5iv keeps one render per paper, so an ar5iv body may be another revision than `paper_id` and carries `revision_unconfirmed: true`, unless the read named no version and arXiv's API reported v1 as the paper's only version; `pdf_url` is exactly the `paper_id` revision
 - `max_characters` defaults to 100,000 (pass `null` for the whole paper); page with `start`. The first page carries an `outline` of section headings with offsets
-- `paper_id` accepts the same ID spellings as `arxiv_get_metadata`
+- `paper_id` accepts the same ID spellings as `arxiv_get_metadata`; `arxiv_id` and `id` are read as `paper_id`
 - Fails `invalid_id`, `no_match` (arXiv has no such paper, or no such version of it), `content_unavailable` (no render, no PDF), `pdf_extraction_failed` (the PDF has no text layer or does not parse), `version_unavailable` (arXiv is unreachable and the local mirror holds another version of the pinned ID), or `version_not_served` (a superseded pre-2007 version arXiv will not serve; names the latest version and this version's PDF)
 
 ---

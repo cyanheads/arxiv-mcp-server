@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-11-08 18:00:36
+Generated on: 2026-11-28 04:46:08
 
 ```text
 arxiv-mcp-server/
@@ -245,7 +245,8 @@ arxiv-mcp-server/
 │   │       └── oai-arxivraw.xml.gz
 │   ├── helpers/
 │   │   ├── commonmark-text.ts
-│   │   └── pre-v7-fts-statements.ts
+│   │   ├── pre-v7-fts-statements.ts
+│   │   └── v7-fts-statements.ts
 │   ├── mcp-server/
 │   │   ├── resources/
 │   │   │   └── definitions/
@@ -274,6 +275,7 @@ arxiv-mcp-server/
 │           │   ├── reader.test.ts
 │           │   ├── refresh-subprocess.test.ts
 │           │   ├── runner.test.ts
+│           │   ├── schema.test.ts
 │           │   ├── store.test.ts
 │           │   └── tex2utf.test.ts
 │           ├── arxiv-service-errors.test.ts
