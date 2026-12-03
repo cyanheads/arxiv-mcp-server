@@ -131,9 +131,10 @@ interface SearchOptions {
 const TITLE_EDGE = ' !"#$%&\'()*+,-./:;<=>?@[\\]^`{|}~“”‘’«»–—…';
 
 /**
- * Relevance's first key (issue #123), 1 for a match whose title is made of the
- * query's matched instances: `highlight()` of the title, trimmed of
- * {@link TITLE_EDGE}, opens and closes on a marker. FTS5's BM25 divides by the
+ * Relevance's first key (issue #123), 1 for a match whose title opens and
+ * closes on the query's matched instances, as a title that is the query's
+ * phrase does: `highlight()` of the title, trimmed of {@link TITLE_EDGE}, opens
+ * and closes on a marker. FTS5's BM25 divides by the
  * token count of the whole row, so a long abstract or author list sinks a
  * title that is exactly the phrase, and a column weight, which scales instance
  * counts only, cannot lift it. Tested only for a title no longer than the
