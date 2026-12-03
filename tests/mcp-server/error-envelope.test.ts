@@ -11,6 +11,9 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { paperResource } from '@/mcp-server/resources/definitions/paper.resource.js';
+import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
+import { arxivReadPaper } from '@/mcp-server/tools/definitions/arxiv-read-paper.tool.js';
 import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
 import { initArxivService } from '@/services/arxiv/arxiv-service.js';
 
@@ -140,5 +143,87 @@ describe('domain failure envelope', () => {
     expect(text).toContain('Recovery:');
     expect(text).toContain('cooldownAppliedMs');
     expect(text).toContain('(reason rate_limited · retryable)');
+  });
+
+  it('carries access_denied and its recovery, never a query-syntax hint, on both surfaces for an HTTP 403 (#124)', async () => {
+    mockFetch.mockImplementation(
+      async () =>
+        new Response('<html><head><title>403 Forbidden</title></head></html>', {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+    );
+    const recovery = arxivSearchPapers.errors?.find(
+      (entry) => entry.reason === 'access_denied',
+    )?.recovery;
+    expect(recovery).toBeDefined();
+
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'University',
+      max_results: 3,
+    });
+
+    expect(result.isError).toBe(true);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    const data = error.data as Record<string, unknown>;
+    expect(data).toMatchObject({
+      reason: 'access_denied',
+      status: 403,
+      recovery: { hint: recovery },
+    });
+    expect(data).not.toHaveProperty('retryable');
+    expect(data).not.toHaveProperty('body');
+
+    const text = textOf(result);
+    expect(text).toContain(`Recovery: ${recovery}`);
+    expect(text).not.toContain('query syntax');
+    expect(text).not.toContain('403 Forbidden</title>');
+    // No retryable marker: a replay within the call meets the same refusal.
+    expect(text).toContain('(reason access_denied)');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps arXiv's response body off both surfaces of a request arXiv rejected", async () => {
+    mockFetch.mockImplementation(
+      async () =>
+        new Response('<feed><summary>upstream-response-body</summary></feed>', {
+          status: 400,
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+    );
+
+    const result = await runToolContract(arxivSearchPapers, { query: 'all:test' });
+
+    expect(result.isError).toBe(true);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidRequest);
+    expect(error.data).toMatchObject({ reason: 'invalid_request', status: 400 });
+    expect(error.data).not.toHaveProperty('body');
+    expect(JSON.stringify(result)).not.toContain('upstream-response-body');
+  });
+});
+
+describe('every definition that calls the arXiv API declares the 403 refusal apart from a rejected request (#124)', () => {
+  const definitions = [
+    ['arxiv_search_papers', arxivSearchPapers.errors],
+    ['arxiv_get_metadata', arxivGetMetadata.errors],
+    ['arxiv_read_paper', arxivReadPaper.errors],
+    ['arxiv://paper/{paperId}', paperResource.errors],
+  ] as const;
+
+  it.each(definitions)('%s', (_name, errors) => {
+    const accessDenied = errors?.find((entry) => entry.reason === 'access_denied');
+    expect(accessDenied).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      thrownBy: 'service',
+    });
+    expect(accessDenied).not.toHaveProperty('retryable');
+    expect(accessDenied?.when).toContain('HTTP 403');
+    expect(accessDenied?.recovery).toContain('will not help');
+
+    const invalidRequest = errors?.find((entry) => entry.reason === 'invalid_request');
+    expect(invalidRequest?.code).toBe(JsonRpcErrorCode.InvalidRequest);
+    expect(invalidRequest?.when).toContain('HTTP 4xx other than 403 and 429');
   });
 });

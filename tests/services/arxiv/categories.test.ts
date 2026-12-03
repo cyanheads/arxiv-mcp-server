@@ -9,6 +9,7 @@ import {
   canonicalCategory,
   categorySearchTerm,
   categorySubtree,
+  foldCategoryCase,
   GROUPS,
   getGroup,
   SEARCHABLE_CATEGORY_CODES,
@@ -138,6 +139,91 @@ describe('SEARCHABLE_CATEGORY_CODES', () => {
 
   it('adds exactly the eleven subdivided archives to the taxonomy set', () => {
     expect(SEARCHABLE_CATEGORY_CODES.size).toBe(VALID_CATEGORY_CODES.size + 11);
+  });
+});
+
+// Issue #118: arXiv's cat: ignores case, so a code in another case is read as
+// its taxonomy spelling.
+describe('foldCategoryCase (#118)', () => {
+  /** Every prefix of every searchable code, the codes themselves included. */
+  const PREFIXES = [
+    ...new Set(
+      [...SEARCHABLE_CATEGORY_CODES].flatMap((code) =>
+        Array.from({ length: code.length }, (_, n) => code.slice(0, n + 1)),
+      ),
+    ),
+  ];
+
+  it('spells a code or wildcard in any case as the taxonomy does', () => {
+    for (const [written, spelled] of [
+      ['cs.cl', 'cs.CL'],
+      ['CS.CL', 'cs.CL'],
+      [' cs.CL ', 'cs.CL'],
+      ['\tCs.Cl\n', 'cs.CL'],
+      ['CS', 'cs'],
+      ['ASTRO-PH', 'astro-ph'],
+      ['cs.na', 'cs.NA'],
+      ['COND-MAT.STR-EL', 'cond-mat.str-el'],
+      ['CS.*', 'cs.*'],
+      ['CS*', 'cs*'],
+      ['cs.n*', 'cs.N*'],
+      ['COND-MAT.S*', 'cond-mat.s*'],
+      ['Q-BIO.*', 'q-bio.*'],
+      ['c*', 'c*'],
+    ] as const) {
+      expect(foldCategoryCase(written), written).toBe(spelled);
+    }
+  });
+
+  it('reads an alias or an archive in another case with the expansion its spelling gets', () => {
+    expect(categorySubtree(foldCategoryCase('cs.na') ?? '')).toEqual(['math.NA']);
+    expect(categorySearchTerm(foldCategoryCase('CS') ?? '')).toBe(
+      '(cat:cs* OR cat:math.NA OR cat:eess.SY)',
+    );
+    expect(categorySearchTerm(foldCategoryCase('cs.n*') ?? '')).toBe('(cat:cs.N* OR cat:math.NA)');
+  });
+
+  it('folds every searchable code, in any case and padded, to itself', () => {
+    expect(SEARCHABLE_CATEGORY_CODES.size).toBe(166);
+    for (const code of SEARCHABLE_CATEGORY_CODES) {
+      for (const written of [code, code.toLowerCase(), code.toUpperCase(), ` ${code}\t`]) {
+        expect(foldCategoryCase(written), written).toBe(code);
+      }
+    }
+  });
+
+  it('folds a wildcard on every prefix of a searchable code, in any case, to that prefix', () => {
+    // No two prefixes differ only in case, so each has one spelling.
+    expect(new Set(PREFIXES.map((p) => p.toLowerCase())).size).toBe(PREFIXES.length);
+    for (const prefix of PREFIXES) {
+      expect(foldCategoryCase(`${prefix.toUpperCase()}*`)).toBe(`${prefix}*`);
+      expect(foldCategoryCase(`${prefix.toLowerCase()}*`)).toBe(`${prefix}*`);
+    }
+  });
+
+  it('returns undefined for a code no searchable code matches in any case', () => {
+    for (const written of [
+      'zz.unknown',
+      // Subsumed archives are not searchable codes and keep their literal meaning (#99).
+      'chao-dyn',
+      'CHAO-DYN',
+      'cs CL',
+      // A prefix of a code is no code without a wildcard.
+      'cs.',
+      'c',
+      'cs.CL.x',
+      '',
+      '   ',
+      '*',
+      'zz*',
+      'cs**',
+      '__proto__',
+      'constructor',
+      'toString',
+      'hasOwnProperty*',
+    ]) {
+      expect(foldCategoryCase(written), JSON.stringify(written)).toBeUndefined();
+    }
   });
 });
 

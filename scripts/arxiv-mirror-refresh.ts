@@ -12,8 +12,12 @@
  * Exit status:
  *   0   the refresh drained
  *   1   the refresh failed or was interrupted
- *   75  another writer is migrating the mirror file's schema; nothing changed,
- *       run again once it finishes (the message names its pid)
+ *   75  another writer is migrating the mirror file's schema or harvesting
+ *       into it (a `mirror:init`, or the HTTP server's cron refresh); nothing
+ *       changed, run again once it finishes (the message names its pid, which
+ *       SIGTERM stops at a checkpoint) — or another writer took over this
+ *       harvest after it went 5 min without renewing its lease, and this run
+ *       stopped before its next write
  *
  * @module scripts/arxiv-mirror-refresh
  */

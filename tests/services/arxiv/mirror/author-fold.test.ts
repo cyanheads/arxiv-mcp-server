@@ -1,13 +1,18 @@
 /**
- * @fileoverview Tests for the author-name fold (issues #100, #106, #107): every
- * letter of #100's table, every accented `a`, `e`, `o`, and `u` of U+00C0–U+017F,
+ * @fileoverview Tests for the author-name fold (issues #100, #106, #107, #112):
+ * every letter of #100's table, every accented letter of U+00C0–U+017F and
+ * every other letter the index's tokenizer folds to one the fold's steps read,
  * the spellings arXiv's author search reads as one name, the order of the pair
- * steps, and the hyphen, each written out here independently of the module,
- * against `foldAuthorText` and against the SQL `foldAuthorsSql` builds,
- * evaluated by the SQLite driver the runtime uses (`bun:sqlite` on Bun,
- * `better-sqlite3` on Node); the two folds against each other on random text;
- * each table letter end to end through `translateQuery` and a mirror store; and
- * the fold's cost on caller-sized text. Runs on both test lanes.
+ * steps, the hyphen, and the stem shield and its removal, each written out here independently
+ * of the module, against `foldAuthorText` and against the SQL `foldAuthorsSql`
+ * builds, evaluated by the SQLite driver the runtime uses (`bun:sqlite` on Bun,
+ * `better-sqlite3` on Node); the fold against the tokenizer itself, code point
+ * by code point; the two folds against each other on random text; the SQL
+ * fold's guard on its first stage, on NULL, a NUL, a blob, and a UTF-16 file,
+ * and by its cost per row; each table letter, each spelled letter, and the
+ * names arXiv reads as one or apart end to end through `translateQuery` and a
+ * mirror store; and the fold's cost on caller-sized text. Runs on both test
+ * lanes.
  * @module services/arxiv/mirror/author-fold.test
  */
 
@@ -15,9 +20,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { foldAuthorsSql, foldAuthorText } from '@/services/arxiv/mirror/author-fold.js';
+import {
+  foldAuthorsSql,
+  foldAuthorText,
+  withoutStemShield,
+} from '@/services/arxiv/mirror/author-fold.js';
 import { translateQuery } from '@/services/arxiv/mirror/query.js';
 import { MirrorStore } from '@/services/arxiv/mirror/store.js';
+import { SHIELD, shielded } from '../../../helpers/author-shield.js';
 
 /**
  * Each letter of #100's table, the ASCII spelling arXiv's author search gives
@@ -52,19 +62,66 @@ const FOLDS: readonly (readonly [letter: string, ascii: string, folded: string])
 ];
 
 /**
- * Every precomposed letter of U+00C0–U+017F whose canonical decomposition is
- * `a`, `e`, `o`, or `u` and a mark, keyed by that base letter in lower case:
- * the fold spells each one as its base before the digraph steps see it (#107).
+ * Every precomposed letter of U+00C0–U+017F whose canonical decomposition is an
+ * ASCII letter and a mark, keyed by that base letter in lower case: the fold
+ * spells each one as its base before the digraph steps and the shield see it
+ * (#107, #112).
  */
-const ACCENTED: Readonly<Record<'a' | 'e' | 'o' | 'u', string>> = {
-  a: 'ÀÁÂÃÄÅĀĂĄàáâãäåāăą',
-  e: 'ÈÉÊËĒĔĖĘĚèéêëēĕėęě',
-  o: 'ÒÓÔÕÖŌŎŐòóôõöōŏő',
-  u: 'ÙÚÛÜŨŪŬŮŰŲùúûüũūŭůűų',
+const ACCENTED: Readonly<Record<string, string>> = {
+  a: 'ÀÁÂÃÄÅàáâãäåĀāĂăĄą',
+  c: 'ÇçĆćĈĉĊċČč',
+  d: 'Ďď',
+  e: 'ÈÉÊËèéêëĒēĔĕĖėĘęĚě',
+  g: 'ĜĝĞğĠġĢģ',
+  h: 'Ĥĥ',
+  i: 'ÌÍÎÏìíîïĨĩĪīĬĭĮįİ',
+  j: 'Ĵĵ',
+  k: 'Ķķ',
+  l: 'ĹĺĻļĽľ',
+  n: 'ÑñŃńŅņŇň',
+  o: 'ÒÓÔÕÖòóôõöŌōŎŏŐő',
+  r: 'ŔŕŖŗŘř',
+  s: 'ŚśŜŝŞşŠš',
+  t: 'ŢţŤť',
+  u: 'ÙÚÛÜùúûüŨũŪūŬŭŮůŰűŲų',
+  w: 'Ŵŵ',
+  y: 'ÝýÿŶŷŸ',
+  z: 'ŹźŻżŽž',
 };
-const ACCENTED_LETTERS = Object.entries(ACCENTED).flatMap(([base, letters]) =>
-  [...letters].map((letter) => [letter, base] as const),
-);
+
+/**
+ * Every other letter the index's tokenizer folds to `a`, `o`, or a letter the
+ * shield follows, keyed by that letter, as measured by tokenizing each code
+ * point of the BMP (#112): the fold spells each one too, or the pairs and the
+ * shield would miss it, since the tokenizer folds only after the fold runs.
+ * `Å` is the Ångström sign, which NFC would rewrite as `Å`.
+ */
+const TOKENIZER_FOLDED: Readonly<Record<string, string>> = {
+  a: 'ǍǎǞǟǺǻȀȁȂȃȦȧḀḁẠạẢảẤấẦầẨẩẪẫẬậẮắẰằẲẳẴẵẶặÅ',
+  o: 'ƠơǑǒǪǫǬǭȌȍȎȏȪȫȬȭȮȯȰȱṌṍṎṏṐṑṒṓỌọỎỏỐốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợ',
+  s: 'ſȘșṠṡṢṣṤṥṦṧṨṩẛ',
+  d: 'ḊḋḌḍḎḏḐḑḒḓ',
+  g: 'ǦǧǴǵḠḡ',
+  y: 'ȲȳẎẏẙỲỳỴỵỶỷỸỹ',
+  l: 'ḶḷḸḹḺḻḼḽ',
+  i: 'ǏǐȈȉȊȋḬḭḮḯỈỉỊị',
+  r: 'ȐȑȒȓṘṙṚṛṜṝṞṟ',
+  n: 'ǸǹṄṅṆṇṈṉṊṋ',
+  m: 'ḾḿṀṁṂṃ',
+  e: 'ȄȅȆȇȨȩḔḕḖḗḘḙḚḛḜḝẸẹẺẻẼẽẾếỀềỂểỄễỆệ',
+  c: 'Ḉḉ',
+  t: 'ȚțṪṫṬṭṮṯṰṱẗ',
+  u: 'ƯưǓǔǕǖǗǘǙǚǛǜȔȕȖȗṲṳṴṵṶṷṸṹṺṻỤụỦủỨứỪừỬửỮữỰự',
+};
+
+const lettersOf = (table: Readonly<Record<string, string>>) =>
+  Object.entries(table).flatMap(([base, letters]) =>
+    [...letters].map((letter) => [letter, base] as const),
+  );
+const ACCENTED_LETTERS = lettersOf(ACCENTED);
+const TOKENIZER_FOLDED_LETTERS = lettersOf(TOKENIZER_FOLDED);
+/** Every letter the fold spells as one ASCII letter, beyond #100's table. */
+const SPELLED_LETTERS = [...ACCENTED_LETTERS, ...TOKENIZER_FOLDED_LETTERS];
 
 /**
  * Spellings arXiv's author search reads as one name, each group measured live
@@ -123,34 +180,114 @@ const PUA_HYPHEN = String.fromCharCode(0xe000);
 
 /**
  * Characters the fold leaves as written: lower-case ASCII holding no folded
- * pair, decomposable letters whose base is not `a`, `e`, `o`, or `u` (the
- * tokenizer strips those marks), upper-case letters outside ASCII (SQLite's
- * `lower()` is ASCII-only), letters near the table that are not in it
- * (ligatures, `ſ`, `ŀ`, the dotted `İ`), a lone combining mark, digits,
- * punctuation other than `-`, the en dash, CJK, and characters outside the BMP.
+ * pair and no letter the shield follows, letters the tokenizer folds to a
+ * letter no step reads (`ḥ`, `ḳ`, `ẉ`: it strips those marks itself), upper-case
+ * letters outside ASCII it does not spell (SQLite's `lower()` is ASCII-only),
+ * letters near the table that are not in it (ligatures, `ŀ`, `ĸ`, `ŧ`), a lone
+ * combining mark, digits, punctuation other than `-`, the en dash, CJK, and
+ * characters outside the BMP.
  */
-const UNTOUCHED = 'smith ç ñ ý ÿ ğ š ž Ç Ñ Š Ž İ ĳ Ĳ ſ ŀ Ŀ ǆ ﬁ ́ 0 9 “x” – 日本語 😀 𝔄 tsai lu';
+const UNTOUCHED = 'bob ḥ ḳ ẉ Ḥ Ŧ ĳ Ĳ ĸ ŀ Ŀ ŧ ǆ ﬁ ́ 0 9 “x” – 日本語 😀 𝔄 kwak hpa';
 
-/** An in-memory database of the driver the runtime uses, answering one `SELECT … AS v`. */
-async function openScalar(): Promise<{
-  close(): void;
-  value(sql: string, ...params: string[]): string;
-}> {
+/** The ids `query` returns from `store` through the translator, sorted; fails the test when it goes live. */
+function matchedIds(store: MirrorStore, query: string): string[] {
+  const translated = translateQuery(query);
+  if (translated.route === 'live') throw new Error(`${query} routes live (${translated.reason})`);
+  return store
+    .search({
+      ...(translated.matchExpr !== undefined && { matchExpr: translated.matchExpr }),
+      categoryGroups: translated.categoryGroups,
+      limit: 50,
+      offset: 0,
+      sortBy: 'relevance',
+      sortOrder: 'descending',
+    })
+    .papers.map((p) => p.id)
+    .sort();
+}
+
+/**
+ * Each BMP code point the mirror index's tokenizer folds to one of `letters`,
+ * and the letter it folds to: one row per code point, through the driver the
+ * runtime uses, read back from `fts5vocab`. The tokenizer, not NFD, decides
+ * what the fold must spell (#112).
+ */
+async function tokenizerFolds(letters: string): Promise<(readonly [string, string])[]> {
+  const ddl = [
+    `CREATE VIRTUAL TABLE t USING fts5(x, tokenize="porter unicode61 remove_diacritics 2 tokenchars '_'")`,
+    'CREATE VIRTUAL TABLE v USING fts5vocab(t, instance)',
+  ];
+  const select = `SELECT doc, term FROM v WHERE term IN (${[...letters].map((c) => `'${c}'`).join(', ')}) ORDER BY doc`;
+  const codePoints = Array.from({ length: 0xffff - 0x7f }, (_, i) => 0x80 + i).filter(
+    (cp) => cp < 0xd800 || cp > 0xdfff,
+  );
+  let rows: { doc: number; term: string }[];
   if (process.versions.bun) {
     const { Database } = await import('bun:sqlite');
     const db = new Database(':memory:');
+    for (const statement of ddl) db.run(statement);
+    const insert = db.prepare('INSERT INTO t(rowid, x) VALUES (?, ?)');
+    db.transaction(() => {
+      for (const cp of codePoints) insert.run(cp, String.fromCharCode(cp));
+    })();
+    rows = db.query(select).all() as typeof rows;
+    db.close();
+  } else {
+    const { default: Database } = await import('better-sqlite3');
+    const db = new Database(':memory:');
+    for (const statement of ddl) db.exec(statement);
+    const insert = db.prepare('INSERT INTO t(rowid, x) VALUES (?, ?)');
+    db.transaction(() => {
+      for (const cp of codePoints) insert.run(cp, String.fromCharCode(cp));
+    })();
+    rows = db.prepare(select).all() as typeof rows;
+    db.close();
+  }
+  return rows.map(({ doc, term }) => [String.fromCharCode(Number(doc)), term] as const);
+}
+
+/**
+ * An in-memory database of the driver the runtime uses, answering one `SELECT …
+ * AS v`, in `encoding` (SQLite's default, UTF-8, when omitted).
+ */
+async function openScalar(encoding?: 'UTF-16le'): Promise<{
+  close(): void;
+  run(sql: string): void;
+  value<T = string>(sql: string, ...params: unknown[]): T;
+}> {
+  const pragma = encoding && `PRAGMA encoding = '${encoding}'`;
+  if (process.versions.bun) {
+    const { Database } = await import('bun:sqlite');
+    const db = new Database(':memory:');
+    if (pragma) db.run(pragma);
     return {
-      value: (sql, ...params) => (db.query(sql).get(...params) as { v: string }).v,
+      run: (sql) => db.run(sql),
+      value: <T>(sql: string, ...params: unknown[]) =>
+        (db.query(sql).get(...(params as never[])) as { v: T }).v,
       close: () => db.close(),
     };
   }
   const { default: Database } = await import('better-sqlite3');
   const db = new Database(':memory:');
+  if (pragma) db.exec(pragma);
+  // Prepared once per SQL text, as bun:sqlite's `query()` caches: the fold is ~480 nested calls to parse.
+  const prepared = new Map<string, ReturnType<typeof db.prepare>>();
   return {
-    value: (sql, ...params) => (db.prepare(sql).get(...params) as { v: string }).v,
+    run: (sql) => db.exec(sql),
+    value: <T>(sql: string, ...params: unknown[]) => {
+      const statement = prepared.get(sql) ?? db.prepare(sql);
+      prepared.set(sql, statement);
+      return (statement.get(...params) as { v: T }).v;
+    },
     close: () => db.close(),
   };
 }
+
+/**
+ * The SQL fold of the one value a statement binds: `foldAuthorsSql` reads its
+ * column four times, so it folds a column, here the bound value's.
+ */
+const FOLD_BOUND = `SELECT ${foldAuthorsSql('a')} AS v FROM (SELECT ? AS a)`;
 
 describe('the author fold, letter by letter (#100, #107)', () => {
   let sql: Awaited<ReturnType<typeof openScalar>>;
@@ -163,86 +300,115 @@ describe('the author fold, letter by letter (#100, #107)', () => {
     sql.close();
   });
 
-  const sqlFold = (value: string) => sql.value(`SELECT ${foldAuthorsSql('?')} AS v`, value);
+  const sqlFold = (value: string) => sql.value(FOLD_BOUND, value);
   /** Both folds of `value`: the string fold, then the SQL fold. */
   const folds = (value: string) => [foldAuthorText(value), sqlFold(value)];
+
+  /** `expected` twice: what the string fold and the SQL fold must each give. */
+  const both = (expected: string) => [expected, expected];
 
   it.each(FOLDS)(
     'spells %s as %s, folded to %s, in the string fold and the SQL fold',
     (letter, _ascii, folded) => {
-      expect(folds(letter)).toEqual([folded, folded]);
+      expect(folds(letter)).toEqual(both(shielded(folded)));
       // Between `bi` and `x` no folded pair forms, so the letter's spelling shows through.
-      expect(folds(`Bi${letter}x ${letter}`)).toEqual(Array(2).fill(`bi${folded}x ${folded}`));
+      expect(folds(`Bi${letter}x ${letter}`)).toEqual(both(shielded(`bi${folded}x ${folded}`)));
     },
   );
 
   it('folds every letter of a name that holds them all, the two folds alike', () => {
     const name = FOLDS.map(([letter], i) => `${letter}${i}`).join('');
     const expected = FOLDS.map(([, , folded], i) => `${folded}${i}`).join('');
-    expect(folds(name)).toEqual([expected, expected]);
+    expect(folds(name)).toEqual(both(shielded(expected)));
   });
 
-  it.each(ACCENTED_LETTERS)('spells the accented %s as %s in both folds', (letter, base) => {
-    expect(folds(letter)).toEqual([base, base]);
-    expect(folds(`B${letter}x`)).toEqual([`b${base}x`, `b${base}x`]);
+  it.each(SPELLED_LETTERS)('spells the accented %s as %s in both folds', (letter, base) => {
+    expect(folds(letter)).toEqual(both(shielded(base)));
+    expect(folds(`B${letter}x`)).toEqual(both(shielded(`b${base}x`)));
   });
 
-  it('folds all 72 accented vowels of U+00C0–U+017F and no other letter of the range', () => {
-    expect(ACCENTED_LETTERS).toHaveLength(72);
+  it('folds all 161 accented letters of U+00C0–U+017F and no other letter of the range but `ſ`', () => {
+    expect(ACCENTED_LETTERS).toHaveLength(161);
+    expect(TOKENIZER_FOLDED_LETTERS).toHaveLength(269);
     const range = Array.from({ length: 0x17f - 0xc0 + 1 }, (_, i) =>
       String.fromCodePoint(0xc0 + i),
     );
-    const table = new Set(FOLDS.map(([letter]) => letter));
-    const accented = new Set(ACCENTED_LETTERS.map(([letter]) => letter));
+    const spelled = new Set([...FOLDS, ...SPELLED_LETTERS].map(([letter]) => letter));
     // Every other letter of the range the fold leaves as written, upper case included.
-    const others = range.filter(
-      (ch) => !table.has(ch) && !accented.has(ch) && ch !== '×' && ch !== '÷',
-    );
-    expect(others.length).toBeGreaterThan(80);
+    const others = range.filter((ch) => !spelled.has(ch) && ch !== '×' && ch !== '÷');
+    expect(others).toEqual([...'ĲĳĸĿŀŉŦŧ']);
     for (const ch of others)
       expect(folds(ch), `U+${ch.codePointAt(0)?.toString(16)}`).toEqual([ch, ch]);
   });
 
+  it('spells every letter the index tokenizer folds to a letter the pairs or the shield read (#112)', async () => {
+    const folded = await tokenizerFolds('aoqsdgylirnmectu');
+    // Pinned whole, so a SQLite whose Unicode tables fold another letter fails here first.
+    expect(folded).toHaveLength(416);
+    const missed = folded.filter(([letter, base]) =>
+      folds(letter).some((fold) => fold !== shielded(base)),
+    );
+    expect(missed).toEqual([]);
+  });
+
   it('leaves every other character as written', () => {
     expect(folds(UNTOUCHED)).toEqual([UNTOUCHED, UNTOUCHED]);
-    expect(folds(`${UNTOUCHED} Tworzydło`)).toEqual(Array(2).fill(`${UNTOUCHED} tworzydlo`));
+    expect(folds(`${UNTOUCHED} Tworzydło`)).toEqual(both(`${UNTOUCHED} ${shielded('tworzydlo')}`));
     expect(folds('')).toEqual(['', '']);
   });
 
   it('lowers ASCII letters only', () => {
-    expect(folds('ABCDEFGHIJKLMNPRSTVWXZ')).toEqual(Array(2).fill('abcdefghijklmnprstvwxz'));
+    expect(folds('ABCDEFGHIJKLMNPRSTVWXZ')).toEqual(both(shielded('abcdefghijklmnprstvwxz')));
+  });
+
+  it('writes U+E001 after every letter a Porter rule can strip, and only there (#112)', () => {
+    // Written out by hand: s d g y l i r n m e c t u each gain the shield.
+    expect(folds('Williams')).toEqual(
+      both(`wi${SHIELD}l${SHIELD}l${SHIELD}i${SHIELD}am${SHIELD}s${SHIELD}`),
+    );
+    expect(folds('sdgylirnmectu')).toEqual(both([...'sdgylirnmectu'].join(SHIELD) + SHIELD));
+    expect(folds('abfhjkopqvwxz')).toEqual(both('abfhjkopqvwxz'));
+    // The shield is a character the fold writes, not one it reads: a written U+E001 stays one.
+    expect(folds(`a${SHIELD}b`)).toEqual(both(`a${SHIELD}b`));
+  });
+
+  it('reads a folded value back as plain text without its shield (#112)', () => {
+    expect(withoutStemShield(foldAuthorText('The Mueller'))).toBe('the muller');
+    expect(withoutStemShield(foldAuthorText('of'))).toBe('of');
+    expect(withoutStemShield(`a${SHIELD}b${SHIELD}`)).toBe('ab');
   });
 
   it.each(SAME_NAME)('folds every spelling of %s to it, in both folds', (folded, spellings) => {
-    for (const spelling of spellings) expect(folds(spelling), spelling).toEqual([folded, folded]);
+    for (const spelling of spellings)
+      expect(folds(spelling), spelling).toEqual(both(shielded(folded)));
   });
 
   it.each(APART)('keeps %s and %s apart', (a, b, foldedA, foldedB) => {
-    expect(folds(a)).toEqual([foldedA, foldedA]);
-    expect(folds(b)).toEqual([foldedB, foldedB]);
+    expect(folds(a)).toEqual(both(shielded(foldedA)));
+    expect(folds(b)).toEqual(both(shielded(foldedB)));
   });
 
   it.each(PAIR_ORDER)(
     'folds %s to %s, each pair step in its turn, in both folds',
     (value, folded) => {
-      expect(folds(value)).toEqual([folded, folded]);
+      expect(folds(value)).toEqual(both(shielded(folded)));
     },
   );
 
   it('keeps `ue` after a vowel, `y`, or `q`, and folds it after anything else', () => {
     expect(folds('aue eue iue oue uue yue que')).toEqual(
-      Array(2).fill('aue eue iue oue uue yue que'),
+      both(shielded('aue eue iue oue uue yue que')),
     );
-    expect(folds('bue mue zue 1ue -ue')).toEqual(Array(2).fill(`bu mu zu 1u ${PUA_HYPHEN}u`));
+    expect(folds('bue mue zue 1ue -ue')).toEqual(both(shielded(`bu mu zu 1u ${PUA_HYPHEN}u`)));
   });
 
   it('writes every hyphen as one private-use character, so a hyphenated name stays one word (#106)', () => {
-    expect(folds('Jarillo-Herrero')).toEqual(Array(2).fill(`jarillo${PUA_HYPHEN}herrero`));
+    expect(folds('Jarillo-Herrero')).toEqual(both(shielded(`jarillo${PUA_HYPHEN}herrero`)));
     expect(folds('Garcia--Viltres -')).toEqual(
-      Array(2).fill(`garcia${PUA_HYPHEN}${PUA_HYPHEN}viltres ${PUA_HYPHEN}`),
+      both(shielded(`garcia${PUA_HYPHEN}${PUA_HYPHEN}viltres ${PUA_HYPHEN}`)),
     );
     // An en dash and a minus sign are separators to the tokenizer already.
-    expect(folds('Jarillo–Herrero −')).toEqual(Array(2).fill('jarillo–herrero −'));
+    expect(folds('Jarillo–Herrero −')).toEqual(both(shielded('jarillo–herrero −')));
   });
 
   it('agrees with the SQL fold on random text over every folded letter and pair', () => {
@@ -254,6 +420,18 @@ describe('the author fold, letter by letter (#100, #107)', () => {
     };
     const alphabet = [
       ...`aeiouyqAEIOUYQbmx -\u0001${PUA_HYPHEN}`,
+      // Issue #112 — the shielded letters, the shield itself, and letters only the tokenizer folds.
+      ...`sdgylrnctSDT${SHIELD}`,
+      'ș',
+      'Ș',
+      'ſ',
+      'ễ',
+      'ả',
+      'Ả',
+      'ọ',
+      'ǔ',
+      'ỳ',
+      'Å',
       'æ',
       'Æ',
       'œ',
@@ -283,6 +461,78 @@ describe('the author fold, letter by letter (#100, #107)', () => {
       ).join('');
       expect(foldAuthorText(value), JSON.stringify(value)).toBe(sqlFold(value));
     }
+  });
+});
+
+/**
+ * Values for the SQL fold's guard on its first stage (#112), each with its fold
+ * written out by hand: the guard passes a value by only when its bytes number
+ * its characters, so a NUL ahead of a folded letter (`length()` stops at the
+ * NUL) and a blob (`replace()` reads it as its text) both take the stage, and
+ * NULL stays NULL.
+ */
+const GUARDED_VALUES: readonly (readonly [label: string, value: unknown, folded: string | null])[] =
+  [
+    [
+      'an ASCII list',
+      'Smith, Jarillo-Herrero, Mueller',
+      shielded(`smith, jarillo${PUA_HYPHEN}herrero, muller`),
+    ],
+    [
+      'a list of letters outside ASCII',
+      'Müller, Łukasz, Nguyễn',
+      shielded('muller, lukasz, nguyen'),
+    ],
+    ['ASCII and one letter outside it', 'Smith, Muller, Søren', shielded('smith, muller, soren')],
+    ['an empty value', '', ''],
+    ['NULL', null, null],
+    ['a NUL ahead of a folded letter', 'A\u0000ł', shielded('a\u0000l')],
+    ['a blob of a folded letter’s UTF-8 bytes', Buffer.from('Bł'), shielded('bl')],
+  ];
+
+// The bound is thread CPU; the wall-clock timeout only has to outlast a loaded machine.
+describe('the SQL fold’s guard on its first stage (#112)', { timeout: 60_000 }, () => {
+  let utf8: Awaited<ReturnType<typeof openScalar>>;
+  let utf16: Awaited<ReturnType<typeof openScalar>>;
+
+  beforeAll(async () => {
+    utf8 = await openScalar();
+    utf16 = await openScalar('UTF-16le');
+  });
+
+  afterAll(() => {
+    utf8.close();
+    utf16.close();
+  });
+
+  it.each(GUARDED_VALUES)('folds %s as the stage run on it does', (_label, value, folded) => {
+    expect(utf8.value(FOLD_BOUND, value)).toBe(folded);
+  });
+
+  // A UTF-16 file gives every non-empty value more bytes than characters, and reads a blob in UTF-16.
+  it.each(GUARDED_VALUES.filter(([, value]) => !Buffer.isBuffer(value)))(
+    'folds %s alike in a UTF-16 file',
+    (_label, value, folded) => {
+      expect(utf16.value(FOLD_BOUND, value)).toBe(folded);
+    },
+  );
+
+  it('folds an ASCII list for under half the CPU of the same list with one ü', () => {
+    for (const [table, name] of [
+      ['plain', 'Muller'],
+      ['accented', 'Müller'],
+    ] as const)
+      utf8.run(`CREATE TABLE ${table} AS
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+        SELECT 'Jane Smith, Robert Williams, Pablo Jarillo-Herrero, Ahmed Rahman, Ivan ${name}' AS a FROM n`);
+    // A column, as the content view and the triggers fold: SQLite folds a bound value once per statement.
+    const perScan = (table: string) =>
+      cpuMs(() =>
+        utf8.value<number>(`SELECT sum(length(${foldAuthorsSql('a')})) AS v FROM ${table}`),
+      );
+    const plain = perScan('plain');
+    const accented = perScan('accented');
+    expect(plain / accented, `${plain} ms against ${accented} ms`).toBeLessThan(0.5);
   });
 });
 
@@ -321,22 +571,7 @@ describe('each table letter through the translator and a mirror store (#100)', (
     await rm(dir, { recursive: true, force: true });
   });
 
-  /** The ids `query` returns through the translator, sorted; fails the test when it goes live. */
-  const idsFor = (query: string): string[] => {
-    const translated = translateQuery(query);
-    if (translated.route === 'live') throw new Error(`${query} routes live (${translated.reason})`);
-    return store
-      .search({
-        ...(translated.matchExpr !== undefined && { matchExpr: translated.matchExpr }),
-        categoryGroups: translated.categoryGroups,
-        limit: 50,
-        offset: 0,
-        sortBy: 'relevance',
-        sortOrder: 'descending',
-      })
-      .papers.map((p) => p.id)
-      .sort();
-  };
+  const idsFor = (query: string): string[] => matchedIds(store, query);
 
   it.each(FOLDS.map(([letter, ascii], i) => [letter, ascii, i] as const))(
     '%s matches %s under au:, all:, and an unprefixed term, and as written under ti: and abs:',
@@ -355,6 +590,74 @@ describe('each table letter through the translator and a mirror store (#100)', (
       expect(idsFor(`abs:Ab${ascii}s${tag}`), `abs:Ab${ascii}s${tag}`).toEqual([]);
     },
   );
+});
+
+/**
+ * One paper per spelled letter, its author word `Qu<tag><letter>` ending in the
+ * letter, where the stemmer would reach it without the shield; the tag is three
+ * of `bfhjkpvwxz`, letters neither the pairs nor the shield read, so every word
+ * is unique. Then one paper per name of SAME_NAME, by its first spelling, and
+ * one per name of APART (#107, #112).
+ */
+describe('spelled letters and arXiv’s name spellings through the translator and a mirror store (#107, #112)', () => {
+  let dir: string;
+  let store: MirrorStore;
+  const tagOf = (i: number) =>
+    [...String(i).padStart(3, '0')].map((digit) => 'bfhjkpvwxz'[Number(digit)]).join('');
+  const names = [
+    ...SPELLED_LETTERS.map(([letter], i) => `Qu${tagOf(i)}${letter}`),
+    ...SAME_NAME.map(([, [first = '']]) => first),
+    ...APART.flatMap(([a, b]) => [a, b]),
+  ];
+  const idOf = (name: string) => `2606.${String(30_000 + names.indexOf(name))}`;
+  const idsFor = (query: string): string[] => matchedIds(store, query);
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'arxiv-author-spellings-'));
+    store = await MirrorStore.open(join(dir, 'mirror.db'));
+    store.applyBatch(
+      names.map((name) => ({
+        paper_id: idOf(name),
+        identifier: `oai:arXiv.org:${idOf(name)}`,
+        datestamp: '2026-06-01',
+        title: 'Plaquette sums',
+        authors: `B. ${name}`,
+        abstract: 'Bounds.',
+        categories: 'hep-lat',
+        versions: [{ version: 'v1', date: '2026-06-01T00:00:00Z' }],
+      })),
+      [],
+    );
+  });
+
+  afterAll(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('finds each spelled letter ending a name by the letter and by its ASCII spelling', () => {
+    expect(SPELLED_LETTERS).toHaveLength(430);
+    const missed = SPELLED_LETTERS.flatMap(([letter, base], i) => {
+      const paper = [idOf(`Qu${tagOf(i)}${letter}`)];
+      return [`au:Qu${tagOf(i)}${letter}`, `au:Qu${tagOf(i)}${base}`].filter(
+        (query) => JSON.stringify(idsFor(query)) !== JSON.stringify(paper),
+      );
+    });
+    expect(missed).toEqual([]);
+  });
+
+  it.each(SAME_NAME)(
+    'finds the %s paper under every spelling arXiv reads as it',
+    (_, spellings) => {
+      const paper = [idOf(spellings[0] ?? '')];
+      for (const spelling of spellings) expect(idsFor(`au:${spelling}`), spelling).toEqual(paper);
+    },
+  );
+
+  it.each(APART)('keeps %s and %s apart in the index', (a, b) => {
+    expect(idsFor(`au:${a}`)).toEqual([idOf(a)]);
+    expect(idsFor(`au:${b}`)).toEqual([idOf(b)]);
+  });
 });
 
 /**
@@ -398,6 +701,9 @@ describe('foldAuthorText cost on caller-sized text (#100, #106, #107)', { timeou
     ['pairs that chain across steps', (n: number) => 'Æaueoeü'.repeat(n / 7)],
     // Issue #106.
     ['every character a hyphen', (n: number) => '-'.repeat(n)],
+    // Issue #112 — the shield after every character, and letters only the tokenizer folds.
+    ['every character a shielded letter', (n: number) => 's'.repeat(n)],
+    ['every character a letter only the tokenizer folds', (n: number) => 'ș'.repeat(n)],
   ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
     const times: number[] = [];
     for (let size = 5_000; size <= 320_000; size *= 2) {

@@ -3,8 +3,15 @@
  * @module mcp-server/tools/definitions/arxiv-search-papers.test
  */
 
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import type { PaperMetadata, SearchOptions, SearchResult } from '@/services/arxiv/types.js';
@@ -13,6 +20,7 @@ import {
   readCommonMarkFences,
   readCommonMarkText,
 } from '../../../helpers/commonmark-text.js';
+import { recordMetrics } from '../../../helpers/recorded-metrics.js';
 
 vi.mock('@/services/arxiv/arxiv-service.js', () => ({
   getArxivService: vi.fn(),
@@ -41,7 +49,9 @@ const MOCK_RESULT: SearchResult = {
 };
 
 const mockSearch =
-  vi.fn<(query: string, options: SearchOptions, ctx: unknown) => Promise<SearchResult>>();
+  vi.fn<
+    (query: string | undefined, options: SearchOptions, ctx: unknown) => Promise<SearchResult>
+  >();
 
 beforeEach(() => {
   mockSearch.mockReset();
@@ -51,6 +61,10 @@ beforeEach(() => {
 /** Every content block's text, joined — what a format-only client reads. */
 const textOf = (result: { content: { type: string; text?: string }[] }): string =>
   result.content.map((block) => block.text ?? '').join('\n');
+
+/** The `error` object a failed tool call carries on `structuredContent`. */
+const errorOf = (result: { structuredContent?: unknown }): unknown =>
+  (result.structuredContent as { error?: unknown } | undefined)?.error;
 
 describe('arxivSearchPapers', () => {
   // Issue #46: the search tool names its object; the old bare name is gone, with no alias.
@@ -314,7 +328,7 @@ describe('arxivSearchPapers', () => {
     // The inputSchema tools/list carries. Parsed JSON, so key order is not compared.
     const schema = arxivSearchPapers.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
-    }) as { properties: Record<string, unknown>; required: string[] };
+    }) as { properties: Record<string, unknown>; required?: string[] };
     expect(schema.properties.sort_by).toStrictEqual({
       type: 'string',
       enum: ['relevance', 'submitted', 'updated'],
@@ -322,7 +336,8 @@ describe('arxivSearchPapers', () => {
       description:
         'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
     });
-    expect(schema.required).toStrictEqual(['query']);
+    // Nothing is required while ARXIV_OPTIONAL_QUERY is on (#121), sort_by included.
+    expect(schema.required).toBeUndefined();
   });
 
   it('sets empty-result notice in enrichment when no papers match', async () => {
@@ -431,22 +446,57 @@ describe('arxivSearchPapers', () => {
   });
 });
 
-// Issue #51: max_results past the 50-per-call cap serves 50 and names the next
-// page through the existing truncation disclosure instead of rejecting.
-describe('arxivSearchPapers — max_results past the per-call cap', () => {
-  /** A page of `count` distinct papers. */
-  function page(count: number): PaperMetadata[] {
-    return Array.from({ length: count }, (_, i) => ({
-      ...MOCK_PAPER,
-      id: `2401.${String(i + 1).padStart(5, '0')}v1`,
-    }));
-  }
+/** A page of `count` distinct papers. */
+function page(count: number): PaperMetadata[] {
+  return Array.from({ length: count }, (_, i) => ({
+    ...MOCK_PAPER,
+    id: `2401.${String(i + 1).padStart(5, '0')}v1`,
+  }));
+}
 
-  it('requests 50, reports cap 50, and names start=<start + 50> for the next page', async () => {
+/** The `max_results` property of the inputSchema tools/list carries. */
+function advertisedMaxResults(): Record<string, unknown> {
+  const schema = arxivSearchPapers.input['~standard'].jsonSchema.input({
+    target: 'draft-2020-12',
+  }) as { properties: Record<string, Record<string, unknown>> };
+  return schema.properties.max_results ?? {};
+}
+
+/** The clamp counter's name (#120). */
+const CLAMP_COUNTER = 'arxiv.search.max_results_clamped';
+
+// Issues #51, #120: max_results past the 500-per-call cap serves 500 and names
+// the next page through the existing truncation disclosure instead of rejecting.
+describe('arxivSearchPapers — max_results past the per-call cap', () => {
+  it('requests 500, reports cap 500, and names start=500 for the next page', async () => {
     mockSearch.mockResolvedValue({
-      total_results: 120,
+      total_results: 1_200,
       start: 0,
-      papers: page(50),
+      papers: page(500),
+      effective_query: 'all:transformer',
+    });
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'all:transformer',
+      max_results: 20_000,
+    });
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(mockSearch).toHaveBeenCalledWith(
+      'all:transformer',
+      expect.objectContaining({ maxResults: 500, start: 0 }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 500, cap: 500 });
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toMatch(/\bstart=500\b/);
+    expect(textOf(result)).toMatch(/\bstart=500\b/);
+  });
+
+  it('requests a max_results between the old cap of 50 and the cap of 500 as asked', async () => {
+    mockSearch.mockResolvedValue({
+      total_results: 1_200,
+      start: 0,
+      papers: page(200),
       effective_query: 'all:transformer',
     });
     const result = await runToolContract(arxivSearchPapers, {
@@ -456,26 +506,41 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
 
     expect(mockSearch).toHaveBeenCalledWith(
       'all:transformer',
-      expect.objectContaining({ maxResults: 50, start: 0 }),
+      expect.objectContaining({ maxResults: 200 }),
       expect.anything(),
     );
+    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 200, cap: 200 });
+    expect((result.structuredContent as { notice: string }).notice).toMatch(/\bstart=200\b/);
+  });
+
+  // An integer past Number.MAX_SAFE_INTEGER is still an integer, so it clamps.
+  it('serves 500 for max_results 1e20', async () => {
+    mockSearch.mockResolvedValue({
+      total_results: 1_200,
+      start: 0,
+      papers: page(500),
+      effective_query: 'all:transformer',
+    });
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'all:transformer',
+      max_results: 1e20,
+    });
+
     expect(result.isError, JSON.stringify(result)).not.toBe(true);
-    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 50, cap: 50 });
-    const notice = (result.structuredContent as { notice: string }).notice;
-    expect(notice).toMatch(/\bstart=50\b/);
-    const text = result.content
-      .filter((block) => block.type === 'text')
-      .map((block) => block.text)
-      .join('\n');
-    expect(text).toMatch(/\bstart=50\b/);
+    expect(mockSearch).toHaveBeenCalledWith(
+      'all:transformer',
+      expect.objectContaining({ maxResults: 500 }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ shown: 500, cap: 500 });
   });
 
   // A mirror-answered page: no result_limit, so start caps at 10,000 plus a page.
-  it('measures the reachable bound with the applied 50, not the requested max_results', async () => {
+  it('measures the reachable bound with the applied 500, not the requested max_results', async () => {
     mockSearch.mockResolvedValue({
-      total_results: 10_051,
+      total_results: 10_600,
       start: 9_990,
-      papers: page(50),
+      papers: page(500),
       effective_query: 'all:transformer',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
@@ -484,13 +549,13 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
     const input = arxivSearchPapers.input.parse({
       query: 'all:transformer',
       start: 9_990,
-      max_results: 200,
+      max_results: 2_000,
     });
     await arxivSearchPapers.handler(input, ctx);
 
     const enrichment = getEnrichment(ctx);
-    expect(enrichment.cap).toBe(50);
-    expect(enrichment.notice).toContain('only the first 10050 are reachable');
+    expect(enrichment.cap).toBe(500);
+    expect(enrichment.notice).toContain('only the first 10500 are reachable');
     expect(enrichment.notice).toContain('submitted_from');
     expect(enrichment.notice).not.toMatch(/start=/);
   });
@@ -581,6 +646,533 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       ctx,
     );
     expect(getEnrichment(ctx).cap).toBe(50);
+  });
+
+  it('keeps a max_results of exactly 500 as requested', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'all:transformer',
+      max_results: 500,
+    });
+
+    expect(mockSearch).toHaveBeenCalledWith(
+      'all:transformer',
+      expect.objectContaining({ maxResults: 500 }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ cap: 500 });
+  });
+
+  it('counts a clamp once and logs the requested and applied page sizes', async () => {
+    const metrics = recordMetrics();
+    try {
+      mockSearch.mockResolvedValue(MOCK_RESULT);
+      const run = async (max_results: number) => {
+        const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
+          typeof arxivSearchPapers.handler
+        >[1];
+        await arxivSearchPapers.handler(
+          arxivSearchPapers.input.parse({ query: 'all:transformer', max_results }),
+          ctx,
+        );
+        return (ctx.log as MockContextLogger).calls.filter(
+          (call) => call.msg === 'Search completed',
+        );
+      };
+
+      expect(await run(20_000)).toEqual([
+        {
+          level: 'info',
+          msg: 'Search completed',
+          data: expect.objectContaining({ maxResults: 20_000, pageSize: 500 }),
+        },
+      ]);
+      expect(metrics.adds(CLAMP_COUNTER)).toEqual([{ value: 1, attributes: undefined }]);
+
+      // At or under the cap nothing is clamped: logged as asked, never counted.
+      expect(await run(500)).toEqual([
+        {
+          level: 'info',
+          msg: 'Search completed',
+          data: expect.objectContaining({ maxResults: 500, pageSize: 500 }),
+        },
+      ]);
+      await run(10);
+      expect(metrics.adds(CLAMP_COUNTER)).toHaveLength(1);
+    } finally {
+      metrics.restore();
+    }
+  });
+
+  it('rejects a fractional max_results as not an integer', async () => {
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'all:transformer',
+      max_results: 10.5,
+    });
+
+    expect(result.isError).toBe(true);
+    // The issue `.int()` raised before #120 moved the integer test into `.check()`.
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: {
+        issues: [
+          expect.objectContaining({ code: 'invalid_type', expected: 'int', format: 'safeint' }),
+        ],
+      },
+    });
+    expect(textOf(result)).toContain('expected int');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('advertises max_results as an integer with a default and a minimum, and no maximum', () => {
+    expect(advertisedMaxResults()).toStrictEqual({
+      default: 10,
+      description: expect.stringContaining(
+        'At most 500 are returned per call: a larger value returns the first 500,',
+      ),
+      type: 'integer',
+      minimum: 1,
+    });
+  });
+
+  it('describes the applied page size as capped at 500', () => {
+    expect(arxivSearchPapers.enrichment?.cap?.description).toContain(
+      'The page size applied: max_results, capped at 500',
+    );
+  });
+});
+
+// Issue #120: ARXIV_CLAMP_LIMITS=false restores a strict maximum at the cap.
+describe('arxivSearchPapers — max_results with ARXIV_CLAMP_LIMITS=false', () => {
+  beforeEach(() => {
+    vi.stubEnv('ARXIV_CLAMP_LIMITS', 'false');
+    resetServerConfig();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  it('advertises maximum 500 and a description that names it as the limit', () => {
+    const advertised = advertisedMaxResults();
+    expect(advertised).toStrictEqual({
+      default: 10,
+      description: expect.stringContaining('At most 500 per call.'),
+      type: 'integer',
+      minimum: 1,
+      maximum: 500,
+    });
+    expect(advertised.description).not.toContain('a larger value');
+  });
+
+  it('rejects 501 and 1e20 with -32602 before any search', async () => {
+    for (const max_results of [501, 1e20]) {
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'all:transformer',
+        max_results,
+      });
+      expect(result.isError, String(max_results)).toBe(true);
+      expect(errorOf(result)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+      expect(textOf(result)).toContain('<=500');
+    }
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('serves 500 as asked', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'all:transformer',
+      max_results: 500,
+    });
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(mockSearch).toHaveBeenCalledWith(
+      'all:transformer',
+      expect.objectContaining({ maxResults: 500 }),
+      expect.anything(),
+    );
+  });
+});
+
+// Issue #118: the category description says a code is read in any case only
+// while ARXIV_NORMALIZE_CATEGORY_CASE is on.
+describe('arxivSearchPapers — category description and ARXIV_NORMALIZE_CATEGORY_CASE', () => {
+  const ANY_CASE =
+    'Restrict results to an arXiv category, its code read in any case ("cs.cl" as cs.CL). A leaf code';
+  const advertisedCategory = () =>
+    (
+      arxivSearchPapers.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }) as {
+        properties: Record<string, { description?: string; type?: string }>;
+      }
+    ).properties.category;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  it('says a code is read in any case by default', () => {
+    resetServerConfig();
+    expect(advertisedCategory()).toMatchObject({ type: 'string' });
+    expect(advertisedCategory()?.description).toContain(ANY_CASE);
+  });
+
+  it('says nothing of case with the switch off', () => {
+    vi.stubEnv('ARXIV_NORMALIZE_CATEGORY_CASE', 'false');
+    resetServerConfig();
+    const description = advertisedCategory()?.description ?? '';
+    expect(description).toContain('Restrict results to an arXiv category. A leaf code');
+    expect(description).not.toContain('any case');
+  });
+
+  // The query description's cat: entry follows the same switch.
+  it('says a cat: code in query is read in any case by default', () => {
+    resetServerConfig();
+    const description = String(advertisedInput().properties.query?.description);
+    expect(description).toContain(ANY_CASE_CAT_ENTRY);
+    expect(description).not.toContain(CAT_ENTRY_1_8_3);
+  });
+
+  it('describes the cat: entry in query as 1.8.3 did with the switch off', () => {
+    vi.stubEnv('ARXIV_NORMALIZE_CATEGORY_CASE', 'false');
+    resetServerConfig();
+    const description = String(advertisedInput().properties.query?.description);
+    expect(description).toBe(`${QUERY_DESCRIPTION_1_8_3} ${OPTIONAL_QUERY_SENTENCE}`);
+    expect(description).not.toContain('any case');
+  });
+});
+
+/** The inputSchema tools/list carries for a definition of the search tool. */
+function advertisedInput(def: typeof arxivSearchPapers = arxivSearchPapers): {
+  properties: Record<string, Record<string, unknown>>;
+  required?: string[];
+} {
+  return def.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }) as {
+    properties: Record<string, Record<string, unknown>>;
+    required?: string[];
+  };
+}
+
+/** The `query` description as 1.8.3 shipped it, required, before #118 and #121. */
+const QUERY_DESCRIPTION_1_8_3 = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. arXiv ignores common words such as of, the, and, for, in, so leave them out or keep them inside a quoted phrase. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+
+/** The query description's cat: entry in 1.8.3, and with ARXIV_NORMALIZE_CATEGORY_CASE on (#118). */
+const CAT_ENTRY_1_8_3 = 'cat: (category — a leaf code matches exactly,';
+const ANY_CASE_CAT_ENTRY =
+  'cat: (category, its code read in any case — a leaf code matches exactly,';
+
+/** The sentence the `query` description gains while a query is optional (#121). */
+const OPTIONAL_QUERY_SENTENCE =
+  'Omit query, or leave it empty, to search by category, submitted_from, or submitted_to alone; a call needs a query or at least one of those three.';
+
+/** The one-of-four rejection, as the framework renders the issue on `query` (#121). */
+const NO_QUERY_OR_FILTER =
+  'query: Provide query, or at least one of category, submitted_from, submitted_to.';
+
+/** The counter a search served with no query adds to (#121). */
+const QUERY_OMITTED_COUNTER = 'arxiv.search.query_omitted';
+
+// Issue #121: with ARXIV_OPTIONAL_QUERY on (the default), category and the
+// submitted-date bounds search on their own, and a blank query reads as none.
+describe('arxivSearchPapers — a search on its filters alone, with no query', () => {
+  it('passes no query to the service for a category and date window, and echoes the filters', async () => {
+    const effective = 'cat:q-bio.GN AND submittedDate:[202611010000 TO 300001010000]';
+    mockSearch.mockResolvedValue({ ...MOCK_RESULT, total_results: 60, effective_query: effective });
+    // The input type keeps `query` required: the switch that makes it optional is read at runtime.
+    const result = await runToolContract(arxivSearchPapers, {
+      category: 'q-bio.GN',
+      submitted_from: '2026-11-01',
+      sort_by: 'submitted',
+      max_results: 10,
+    } as never);
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(mockSearch).toHaveBeenCalledTimes(1);
+    expect(mockSearch.mock.calls[0]?.[0]).toBeUndefined();
+    expect(mockSearch.mock.calls[0]?.[1]).toStrictEqual({
+      category: 'q-bio.GN',
+      submittedFrom: '2026-11-01',
+      maxResults: 10,
+      sortBy: 'submitted',
+      sortOrder: 'descending',
+      start: 0,
+    });
+    expect(result.structuredContent).toMatchObject({ effectiveQuery: effective, totalFound: 60 });
+    expect(readCommonMarkText(textOf(result))).toContain(
+      `⟨strong⟩Query:⟨/strong⟩ ⟨code_inline:${effective}⟩`,
+    );
+  });
+
+  it('searches a submitted_from bound alone', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    const result = await runToolContract(arxivSearchPapers, {
+      submitted_from: '2026-11-01',
+    } as never);
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(mockSearch).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ submittedFrom: '2026-11-01' }),
+      expect.anything(),
+    );
+    expect(mockSearch.mock.calls[0]?.[1]).not.toHaveProperty('category');
+  });
+
+  it('reads an empty or blank query beside a filter as no query', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    for (const query of ['', '   ', '\t\r\n']) {
+      const result = await runToolContract(arxivSearchPapers, { query, category: 'cs.CL' });
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    }
+    const result = await runToolContract(arxivSearchPapers, {
+      query: ' ',
+      submitted_to: '2026-11-30',
+    });
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+
+    expect(mockSearch).toHaveBeenCalledTimes(4);
+    for (const [query] of mockSearch.mock.calls) expect(query).toBeUndefined();
+  });
+
+  it('rejects a call with no query and no filter with -32602 before any search', async () => {
+    const calls: Record<string, unknown>[] = [
+      {},
+      { query: '' },
+      { query: '   ' },
+      { max_results: 5 },
+      { sort_by: 'submitted', start: 10 },
+      // Form clients send every key; blank filters are no filters.
+      { query: '', category: '', submitted_from: '', submitted_to: '' },
+      { category: '  ' },
+    ];
+    for (const args of calls) {
+      const result = await runToolContract(arxivSearchPapers, args as never);
+      const label = JSON.stringify(args);
+      expect(result.isError, label).toBe(true);
+      expect(errorOf(result), label).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: expect.objectContaining({ reason: 'invalid_arguments' }),
+      });
+      // An error's text is Markdown-encoded: read it back as a CommonMark parse does.
+      expect(readCommonMarkText(textOf(result)), label).toContain(NO_QUERY_OR_FILTER);
+    }
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing query beside another rejected argument in one rejection', async () => {
+    const result = await runToolContract(arxivSearchPapers, { max_results: 0 } as never);
+
+    expect(result.isError).toBe(true);
+    expect(readCommonMarkText(textOf(result))).toContain(NO_QUERY_OR_FILTER);
+    expect(readCommonMarkText(textOf(result))).toContain('max_results: Too small');
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the query checks for a query that is not blank', async () => {
+    for (const query of ['valid\x01query', 'x'.repeat(1001)]) {
+      const result = await runToolContract(arxivSearchPapers, { query, category: 'cs.CL' });
+      expect(result.isError, query.slice(0, 20)).toBe(true);
+      expect(errorOf(result)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    }
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('words the empty-result notice for the filters a search with no query ran on', async () => {
+    mockSearch.mockImplementation(async (query, options) => ({
+      total_results: 0,
+      start: 0,
+      papers: [],
+      effective_query: query ?? JSON.stringify(options),
+    }));
+    const WINDOW = 'widen the submitted_from/submitted_to window';
+    const CATEGORY = 'check the category code with arxiv_list_categories';
+    const cases: [Record<string, unknown>, string][] = [
+      [
+        { query: 'xyzzy', category: 'cs.CL', submitted_from: '2026-11-01' },
+        'No papers found. Try broader search terms, remove field prefixes (ti:, au:), or check category codes with arxiv_list_categories.',
+      ],
+      [{ category: 'cs.CL' }, `No papers match these filters; ${CATEGORY}.`],
+      [{ submitted_from: '2099-01-01' }, `No papers match these filters; ${WINDOW}.`],
+      [{ query: '', submitted_to: '1990-01-01' }, `No papers match these filters; ${WINDOW}.`],
+      [
+        { category: 'cs.CL', submitted_from: '2099-01-01', submitted_to: '2099-12-31' },
+        `No papers match these filters; ${WINDOW}, or ${CATEGORY}.`,
+      ],
+    ];
+
+    for (const [args, notice] of cases) {
+      const label = JSON.stringify(args);
+      const result = await runToolContract(arxivSearchPapers, args as never);
+      expect(result.isError, label).not.toBe(true);
+      expect(result.structuredContent, label).toMatchObject({ totalFound: 0, notice, papers: [] });
+      expect(readCommonMarkText(textOf(result)), label).toContain(notice);
+    }
+    expect(mockSearch).toHaveBeenCalledTimes(cases.length);
+  });
+
+  it('counts and logs each call served without a query, and no call with one', async () => {
+    const metrics = recordMetrics();
+    try {
+      mockSearch.mockResolvedValue(MOCK_RESULT);
+      const run = async (args: Record<string, unknown>) => {
+        const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
+          typeof arxivSearchPapers.handler
+        >[1];
+        await arxivSearchPapers.handler(arxivSearchPapers.input.parse(args), ctx);
+        return (ctx.log as MockContextLogger).calls.filter(
+          (call) =>
+            call.msg === 'Search has no query; filtering by category and submitted date alone',
+        );
+      };
+
+      expect(await run({ category: 'q-bio.GN', submitted_from: '2026-11-01' })).toEqual([
+        {
+          level: 'info',
+          msg: 'Search has no query; filtering by category and submitted date alone',
+          data: { category: 'q-bio.GN', submittedFrom: '2026-11-01' },
+        },
+      ]);
+      expect(metrics.adds(QUERY_OMITTED_COUNTER)).toEqual([{ value: 1, attributes: undefined }]);
+
+      expect(await run({ query: 'all:transformer', category: 'q-bio.GN' })).toEqual([]);
+      expect(metrics.adds(QUERY_OMITTED_COUNTER)).toHaveLength(1);
+    } finally {
+      metrics.restore();
+    }
+  });
+
+  it('advertises query as optional, with no required list and no combinator at the root', () => {
+    const schema = advertisedInput();
+
+    expect(schema).not.toHaveProperty('required');
+    for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
+      expect(schema).not.toHaveProperty(combinator);
+    }
+    expect(schema.properties.query).toStrictEqual({
+      description: expect.stringMatching(/^Search query\. Field prefixes: /),
+      type: 'string',
+      minLength: 1,
+      maxLength: 1000,
+      pattern: '^[^\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]*$',
+    });
+    expect(schema.properties.query?.description).toMatch(
+      new RegExp(`all:transformer AND cat:cs\\.CL"\\. ${OPTIONAL_QUERY_SENTENCE}$`),
+    );
+  });
+});
+
+// The tool reads ARXIV_OPTIONAL_QUERY when its module loads, before setup()
+// parses the config. A malformed ARXIV_* variable must still reach setup(),
+// whose configuration banner names it, rather than stop the import on a raw stack.
+describe('arxivSearchPapers — a malformed ARXIV_* variable at load', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  for (const [name, value] of [
+    ['ARXIV_OPTIONAL_QUERY', 'maybe'],
+    ['ARXIV_MIRROR_ENABLED', 'maybe'],
+  ] as const) {
+    it(`loads with ${name}=${value} and leaves the configuration error to setup()`, async () => {
+      vi.stubEnv(name, value);
+      vi.resetModules();
+      const loaded = await import('@/mcp-server/tools/definitions/arxiv-search-papers.tool.js');
+      expect(loaded.arxivSearchPapers.name).toBe('arxiv_search_papers');
+
+      const freshConfig = await import('@/config/server-config.js');
+      expect(() => freshConfig.getServerConfig()).toThrow(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message: expect.stringContaining(name),
+        }),
+      );
+    });
+  }
+});
+
+// Issue #121: ARXIV_OPTIONAL_QUERY=false restores the required query. The tool
+// reads the switch when its module loads, so each case loads it afresh with the
+// switch off.
+describe('arxivSearchPapers — query required with ARXIV_OPTIONAL_QUERY=false', () => {
+  let strictTool: typeof arxivSearchPapers;
+
+  beforeEach(async () => {
+    vi.stubEnv('ARXIV_OPTIONAL_QUERY', 'false');
+    vi.resetModules();
+    ({ arxivSearchPapers: strictTool } = await import(
+      '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js'
+    ));
+    const freshService = await import('@/services/arxiv/arxiv-service.js');
+    vi.mocked(freshService.getArxivService).mockReturnValue({ search: mockSearch } as any);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('advertises query as required, described as before', () => {
+    const strict = advertisedInput(strictTool);
+    const optional = advertisedInput();
+
+    expect(strict.required).toEqual(['query']);
+    const { description, ...rest } = strict.properties.query ?? {};
+    expect(rest).toStrictEqual({
+      type: 'string',
+      minLength: 1,
+      maxLength: 1000,
+      pattern: '^[^\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]*$',
+    });
+    expect(description).not.toContain(OPTIONAL_QUERY_SENTENCE);
+    expect(optional.properties.query?.description).toBe(
+      `${String(description)} ${OPTIONAL_QUERY_SENTENCE}`,
+    );
+  });
+
+  it('with ARXIV_NORMALIZE_CATEGORY_CASE=false as well, describes query in the 1.8.3 bytes', async () => {
+    const freshConfig = await import('@/config/server-config.js');
+    expect(advertisedInput(strictTool).properties.query?.description).toContain(ANY_CASE_CAT_ENTRY);
+
+    vi.stubEnv('ARXIV_NORMALIZE_CATEGORY_CASE', 'false');
+    freshConfig.resetServerConfig();
+    expect(advertisedInput(strictTool).properties.query?.description).toBe(QUERY_DESCRIPTION_1_8_3);
+  });
+
+  it('rejects a category alone, and an empty query, as before', async () => {
+    const missing = await runToolContract(strictTool, { category: 'q-bio.GN' } as never);
+    expect(missing.isError).toBe(true);
+    expect(errorOf(missing)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    expect(readCommonMarkText(textOf(missing))).toContain(
+      'query: Invalid input: expected string, received undefined',
+    );
+    expect(textOf(missing)).not.toContain('Provide query, or at least one of');
+
+    const empty = await runToolContract(strictTool, { query: '', category: 'cs.CL' });
+    expect(empty.isError).toBe(true);
+    expect(readCommonMarkText(textOf(empty))).toContain('Query cannot be empty.');
+
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('serves a call that passes a query, counting nothing', async () => {
+    const metrics = recordMetrics();
+    try {
+      mockSearch.mockResolvedValue(MOCK_RESULT);
+      const result = await runToolContract(strictTool, {
+        query: 'all:transformer',
+        category: 'cs.CL',
+      });
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockSearch).toHaveBeenCalledWith(
+        'all:transformer',
+        expect.objectContaining({ category: 'cs.CL' }),
+        expect.anything(),
+      );
+      expect(metrics.adds(QUERY_OMITTED_COUNTER)).toEqual([]);
+    } finally {
+      metrics.restore();
+    }
   });
 });
 

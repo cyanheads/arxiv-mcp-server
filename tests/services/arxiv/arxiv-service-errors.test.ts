@@ -104,6 +104,22 @@ function htmlResponse(html: string): Response {
   });
 }
 
+/** arXiv refusing this server: HTTP 403 with a bare `403 Forbidden` page. */
+function forbidden(): Response {
+  return new Response(
+    '<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n</body>\r\n</html>\r\n',
+    { status: 403, headers: { 'content-type': 'text/html' } },
+  );
+}
+
+/** What a call settled with when it failed; `undefined` when it resolved. */
+async function failureOf(call: Promise<unknown>): Promise<unknown> {
+  return call.then(
+    () => undefined,
+    (err: unknown) => err,
+  );
+}
+
 beforeEach(() => {
   mockFetch.mockReset();
   // A request no test mocked is refused rather than answered with `undefined`.
@@ -261,6 +277,23 @@ describe('ArxivService.search — error paths', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   }, 30_000);
 
+  it('fails an HTTP 403 as access_denied after one request, never as invalid query syntax (#124)', async () => {
+    mockFetch.mockImplementation(async () => forbidden());
+
+    const failure = await failureOf(getArxivService().search('all:test', {}, createMockContext()));
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message:
+        "arXiv refused this server's request (HTTP 403 Forbidden); the input was not the cause",
+      data: { reason: 'access_denied', status: 403 },
+    });
+    // A later call can succeed, so nothing on the wire says not to retry.
+    expect((failure as McpError).data).not.toHaveProperty('retryable');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('empty result set does not throw, returns total_results=0', async () => {
     mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
     const ctx = createMockContext();
@@ -298,6 +331,33 @@ describe('ArxivService.getPapers — additional cases', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    [400, JsonRpcErrorCode.InvalidRequest, 'invalid_request'],
+    [404, JsonRpcErrorCode.InvalidRequest, 'invalid_request'],
+    [403, JsonRpcErrorCode.ServiceUnavailable, 'access_denied'],
+  ])(
+    'fails an HTTP %i lookup with code %i, reason %s, after one request (#124)',
+    async (status, code, reason) => {
+      mockFetch.mockImplementation(async () =>
+        status === 403
+          ? forbidden()
+          : new Response('<feed/>', {
+              status,
+              headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
+            }),
+      );
+
+      const failure = await failureOf(
+        getArxivService().getPapers(['2401.12345'], createMockContext()),
+      );
+
+      expect(failure).toBeInstanceOf(McpError);
+      expect(failure).toMatchObject({ code, data: { reason, status } });
+      expect((failure as McpError).data).not.toHaveProperty('retryable');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('classifies network error in getPapers as ServiceUnavailable', async () => {
     // withRetry retries non-McpErrors once (maxRetries=1), so provide two rejections.
     const networkErr = Object.assign(new Error('ETIMEDOUT'), { name: 'Error' });
@@ -308,6 +368,79 @@ describe('ArxivService.getPapers — additional cases', () => {
       code: JsonRpcErrorCode.ServiceUnavailable,
     });
   });
+});
+
+// ---------------------------------------------------------------------------
+// The arXiv API's response body stays off every error it fails with
+// ---------------------------------------------------------------------------
+
+describe("ArxivService — an arXiv API failure carries none of arXiv's response body", () => {
+  const BODY = 'upstream-response-body';
+  const atom = { 'content-type': 'application/atom+xml; charset=UTF-8' };
+  const failures: [label: string, respond: () => Response, code: JsonRpcErrorCode][] = [
+    [
+      'HTTP 400',
+      () => new Response(`<feed>${BODY}</feed>`, { status: 400, headers: atom }),
+      JsonRpcErrorCode.InvalidRequest,
+    ],
+    [
+      'HTTP 403',
+      () =>
+        new Response(`<html>${BODY}</html>`, {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+      JsonRpcErrorCode.ServiceUnavailable,
+    ],
+    [
+      'HTTP 429',
+      () => new Response(`Rate exceeded. ${BODY}`, { status: 429, headers: atom }),
+      JsonRpcErrorCode.RateLimited,
+    ],
+    [
+      'HTTP 500, after its retry',
+      () => new Response(`<feed>${BODY}</feed>`, { status: 500, headers: atom }),
+      JsonRpcErrorCode.ServiceUnavailable,
+    ],
+    [
+      'a 200 "Rate exceeded." body',
+      () =>
+        new Response(`Rate exceeded. ${BODY}`, {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        }),
+      JsonRpcErrorCode.RateLimited,
+    ],
+    [
+      'a 200 HTML page',
+      () =>
+        new Response(`<html>${BODY}</html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      JsonRpcErrorCode.SerializationError,
+    ],
+  ];
+
+  it.each(failures)(
+    '%s',
+    async (_label, respond, code) => {
+      mockFetch.mockImplementation(async () => respond());
+
+      const failure = await failureOf(
+        getArxivService().search('all:test', {}, createMockContext()),
+      );
+
+      expect(failure).toBeInstanceOf(McpError);
+      const error = failure as McpError;
+      expect(error.code).toBe(code);
+      expect(error.data).toHaveProperty('url');
+      expect(error.data).not.toHaveProperty('body');
+      expect(JSON.stringify(error.data)).not.toContain(BODY);
+      expect(error.message).not.toContain(BODY);
+    },
+    30_000,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -471,6 +604,48 @@ describe('ArxivService.readContent — additional error paths', () => {
       code: JsonRpcErrorCode.NotFound,
       data: { reason: 'content_unavailable' },
     });
+  });
+
+  it('fails access_denied, not content_unavailable, when every content host answers 403, with no replay (#124)', async () => {
+    stubHosts({ html: forbidden, ar5iv: forbidden, pdf: forbidden });
+
+    const failure = await failureOf(readPaper());
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message:
+        "arXiv refused this server's PDF download for '2401.12345v1' (HTTP 403 Forbidden); the paper ID was not the cause",
+      data: {
+        reason: 'access_denied',
+        status: 403,
+        paperId: '2401.12345v1',
+        url: 'http://arxiv.org/pdf/2401.12345v1',
+      },
+    });
+    expect((failure as McpError).data).not.toHaveProperty('retryable');
+    expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'pdf']);
+  });
+
+  it('moves past a 403 on either HTML rung and serves the paper from the PDF (#124)', async () => {
+    initArxivService({ pdfTextExtractor: extractInThread });
+    stubHosts({ html: forbidden, ar5iv: forbidden, pdf: 'ok' });
+
+    const result = await readPaper();
+
+    expect(result.source).toBe('pdf_text');
+    expect(result.content).toContain('served from the PDF');
+    expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'pdf']);
+  });
+
+  it('reports a PDF 403 ahead of a held ar5iv outage, with no replay (#124)', async () => {
+    stubHosts({ html: 'miss', ar5iv: '503', pdf: forbidden });
+
+    await expect(readPaper()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'access_denied', status: 403 },
+    });
+    expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'pdf']);
   });
 
   it('returns correct source label "ar5iv" when falling back', async () => {

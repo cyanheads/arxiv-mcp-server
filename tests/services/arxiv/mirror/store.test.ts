@@ -40,14 +40,18 @@ import {
   MIRROR_V5_STATEMENTS,
 } from '@/services/arxiv/mirror/schema.js';
 import {
+  EXACT_TITLE_AUTHOR_CHARS,
+  EXACT_TITLE_MATCHES,
   isDriverError,
   MIRROR_SEARCH_MATCH_CAP,
   MirrorStore,
   rawToRow,
 } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
+import { shielded } from '../../../helpers/author-shield.js';
 import { PRE_V7_FTS_STATEMENTS } from '../../../helpers/pre-v7-fts-statements.js';
 import { V7_FTS_STATEMENTS } from '../../../helpers/v7-fts-statements.js';
+import { V8_FTS_STATEMENTS } from '../../../helpers/v8-fts-statements.js';
 
 /** What the author fold writes for `-` (U+E000, invisible), so a hyphenated name is one word (#106). */
 const PUA_HYPHEN = String.fromCharCode(0xe000);
@@ -641,8 +645,8 @@ describe('MirrorStore', () => {
       async ({ damage }) => {
         seed();
         damage();
-        // The version before v8's rebuild, the last migration that rebuilds the index.
-        const rewind = ['UPDATE schema_version SET version = 7'];
+        // The version before v9's rebuild, the last migration that rebuilds the index.
+        const rewind = ['UPDATE schema_version SET version = 8'];
         expect(ftsRewind()).toEqual(rewind);
         expect(store.checkFtsContent()).toEqual({ status: 'differs', restore: rewind });
 
@@ -1132,6 +1136,491 @@ describe('MirrorStore', () => {
       expect(result.papers.map((p) => p.id)).toEqual(['strong', 'medium', 'weak']);
     });
 
+    // Issue #123 — BM25 normalizes by the token count of the whole FTS row, so a
+    // long abstract or author list sinks a title that is exactly the phrase.
+    // Under relevance, a match whose title is made of the query's matched
+    // instances ranks first; every other match keeps its BM25 place.
+    describe('an exact title first under relevance (#123)', () => {
+      /** Words no query here matches, so they lengthen a row and nothing else. */
+      const filler = (n: number, tag = 'pad') =>
+        Array.from({ length: n }, (_, i) => `${tag}${i}`).join(' ');
+      const longRow = (padding: number) => ({
+        authors: Array.from({ length: 12 }, (_, i) => `First${i} Last${i}`).join(', '),
+        abstract: filler(padding),
+      });
+
+      /**
+       * Each exact title (one per query, punctuation aside) carries a longer row
+       * than every longer title holding its phrase, so BM25 alone ranks it below
+       * them all. The longer titles fit under each query's bound, so the key
+       * tests them and turns them down.
+       */
+      const RECORDS: ArxivRawRecord[] = [
+        mkRecord({ paper_id: 'aiayn', title: 'Attention Is All You Need', ...longRow(200) }),
+        mkRecord({
+          paper_id: 'aiayn-hep',
+          title: 'Attention is all you need',
+          categories: 'hep-th',
+          ...longRow(150),
+        }),
+        mkRecord({ paper_id: 'aiayn-why', title: 'Why Attention Is All You Need' }),
+        mkRecord({
+          paper_id: 'aiayn-graphs',
+          title: 'Attention Is All You Need for Graphs',
+          abstract: filler(6, 'w'),
+        }),
+        mkRecord({
+          paper_id: 'aiayn-speech',
+          title: 'Attention Is All You Need in Speech Separation',
+          abstract: filler(2, 'w'),
+        }),
+        mkRecord({
+          paper_id: 'gan-period',
+          title: 'Generative Adversarial Networks.',
+          ...longRow(200),
+        }),
+        mkRecord({
+          paper_id: 'gan-quoted',
+          title: '“Generative Adversarial Networks”',
+          ...longRow(180),
+        }),
+        mkRecord({
+          paper_id: 'gan-conditional',
+          title: 'Conditional Generative Adversarial Networks',
+          abstract: filler(4, 'w'),
+        }),
+        mkRecord({
+          paper_id: 'gan-synthesis',
+          title: 'Generative Adversarial Networks for Image Synthesis',
+        }),
+        mkRecord({
+          paper_id: 'bert',
+          title: 'BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding',
+          ...longRow(200),
+        }),
+        mkRecord({
+          paper_id: 'bert-revisited',
+          title:
+            'Revisiting BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding at Scale',
+          abstract: filler(3, 'w'),
+        }),
+      ];
+
+      /** Seeded as listed or reversed: a fixture already in the expected order hides a selection fault. */
+      const ORDERS = [
+        ['as listed', (records: ArxivRawRecord[]) => records],
+        ['reversed', (records: ArxivRawRecord[]) => [...records].reverse()],
+      ] as const;
+
+      /** The relevance search the translator asks of the store for `q`, bound included. */
+      const relevance = (q: string) => {
+        const t = translateQuery(q);
+        if (t.route === 'live') throw new Error(`${q} routes live (${t.reason})`);
+        return {
+          matchExpr: t.matchExpr as string,
+          ...(t.titleLengthBound !== undefined && { titleLengthBound: t.titleLengthBound }),
+          limit: 100,
+          offset: 0,
+          sortBy: 'relevance' as const,
+          sortOrder: 'descending' as const,
+        };
+      };
+
+      /** The match set in `order`, rowid breaking ties, read on its own connection: BM25 by default, as before #123. */
+      const ranked = (matchExpr: string, order = 'papers_fts.rank'): string[] => {
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          return (
+            db
+              .prepare(
+                `SELECT papers.id AS id FROM papers_fts CROSS JOIN papers ON papers.rowid = papers_fts.rowid
+                 WHERE papers_fts MATCH ? ORDER BY ${order}, papers.rowid`,
+              )
+              .all(matchExpr) as { id: string }[]
+          ).map((r) => r.id);
+        } finally {
+          db.close();
+        }
+      };
+
+      const ids = (page: { papers: { id: string }[] }) => page.papers.map((p) => p.id);
+
+      const CASES: [query: string, exact: string[]][] = [
+        ['ti:"attention is all you need"', ['aiayn-hep', 'aiayn']],
+        ['"attention is all you need"', ['aiayn-hep', 'aiayn']],
+        ['all:"attention is all you need"', ['aiayn-hep', 'aiayn']],
+        // A trailing period, and curly quotes around the whole title.
+        ['ti:"generative adversarial networks"', ['gan-quoted', 'gan-period']],
+        // A colon and a hyphen inside the phrase instance.
+        [
+          'ti:"BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding"',
+          ['bert'],
+        ],
+      ];
+
+      it.each(CASES)(
+        'BM25 alone, column weights or not, ranks the exact titles for %s last',
+        (query, exact) => {
+          store.applyBatch(RECORDS, []);
+          const { matchExpr } = relevance(query);
+          const bm25 = ranked(matchExpr);
+          expect(bm25.length).toBeGreaterThan(exact.length);
+          expect(bm25.slice(-exact.length)).toEqual(exact);
+          // Weights scale a column's instance counts, never the whole-row length
+          // BM25 divides by, so no weighting lifts a title that hits once.
+          for (const weights of ['10, 1, 1, 1, 1', '100, 1, 1, 1, 1', '1, 0, 0, 0, 0']) {
+            expect(ranked(matchExpr, `bm25(papers_fts, ${weights})`), weights).toEqual(bm25);
+          }
+          // Without a bound, the store keeps that order.
+          const { titleLengthBound: _, ...unbounded } = relevance(query);
+          expect(ids(store.search(unbounded))).toEqual(bm25);
+        },
+      );
+
+      it.each(
+        ORDERS.flatMap(([label, arrange]) =>
+          CASES.map(([query, exact]) => [query, label, exact, arrange] as const),
+        ),
+      )(
+        'ranks the exact titles for %s first, the rest in BM25 order (seeded %s)',
+        (query, _label, exact, arrange) => {
+          store.applyBatch(arrange(RECORDS), []);
+          const search = relevance(query);
+          const bm25 = ranked(search.matchExpr);
+          const page = store.search(search);
+          expect(ids(page).slice(0, exact.length)).toEqual(exact);
+          expect(ids(page)).toEqual([...exact, ...bm25.filter((id) => !exact.includes(id))]);
+          expect(page.total).toBe(bm25.length);
+        },
+      );
+
+      it('ranks the exact title first in the filtered statement too, and pages it without gaps', () => {
+        store.applyBatch(RECORDS, []);
+        const search = {
+          ...relevance('ti:"attention is all you need"'),
+          categoryGroups: [['cs.LG']],
+          publishedFrom: '2024-01-01T00:00:00.000Z',
+        };
+        // The hep-th exact title is filtered out; the cs.LG one leads what is left.
+        const bm25 = ranked(search.matchExpr).filter((id) => id !== 'aiayn-hep');
+        const full = store.search(search);
+        expect(ids(full)).toEqual(['aiayn', ...bm25.filter((id) => id !== 'aiayn')]);
+        expect(full.total).toBe(4);
+
+        for (const unfiltered of [false, true]) {
+          const base = unfiltered ? relevance('ti:"attention is all you need"') : search;
+          const whole = ids(store.search(base));
+          const walked: string[] = [];
+          for (let offset = 0; ; offset += 2) {
+            const page = store.search({ ...base, limit: 2, offset });
+            expect(page.total).toBe(whole.length);
+            if (page.papers.length === 0) break;
+            walked.push(...ids(page));
+          }
+          expect(walked, `unfiltered: ${unfiltered}`).toEqual(whole);
+          expect(store.search({ ...base, offset: whole.length + 3 })).toEqual({
+            papers: [],
+            total: whole.length,
+            totalIsLowerBound: false,
+          });
+        }
+      });
+
+      it('tests a title of exactly the bound and no longer', () => {
+        store.applyBatch(
+          [
+            mkRecord({ paper_id: 'at-bound', title: 'Zeta....', ...longRow(200) }),
+            mkRecord({ paper_id: 'past-bound', title: 'Zeta.....', ...longRow(180) }),
+            mkRecord({ paper_id: 'longer', title: 'Zeta functions of graphs' }),
+            mkRecord({ paper_id: 'other', title: 'Zeta values', abstract: filler(5, 'w') }),
+          ],
+          [],
+        );
+        const search = relevance('ti:zeta');
+        expect(search.titleLengthBound).toBe(8);
+        const bm25 = ranked(search.matchExpr);
+        expect(bm25.slice(-2)).toEqual(['past-bound', 'at-bound']);
+        expect(ids(store.search(search))).toEqual(['at-bound', 'longer', 'other', 'past-bound']);
+      });
+
+      it.each(ORDERS)(
+        'keeps BM25 order where no title is exact, short titles under the bound included (seeded %s)',
+        (_label, arrange) => {
+          // Each fits the bound (8) and opens or closes on the term, never both.
+          const nearMisses = [
+            ['opens', 'Zeta Fun'],
+            ['closes', 'Our Zeta'],
+            ['inside', 'A Zeta B'],
+            ['hyphen', 'Zeta-ish'],
+          ] as const;
+          store.applyBatch(
+            arrange([
+              ...nearMisses.map(([paper_id, title], i) =>
+                mkRecord({ paper_id, title, abstract: filler(40 * i + 1, 'w') }),
+              ),
+              mkRecord({ paper_id: 'long-title', title: 'Zeta functions of graphs' }),
+              mkRecord({ paper_id: 'abstract-only', title: 'Values', abstract: 'zeta' }),
+            ]),
+            [],
+          );
+          expect(nearMisses.every(([, title]) => title.length === 8)).toBe(true);
+          const search = relevance('ti:zeta OR abs:zeta');
+          expect(search.titleLengthBound).toBe(8);
+          const bm25 = ranked(search.matchExpr);
+          expect(bm25).toHaveLength(6);
+          expect(ids(store.search(search))).toEqual(bm25);
+          expect(ids(store.search({ ...search, categoryGroups: [['cs.LG']] })), 'filtered').toEqual(
+            bm25,
+          );
+        },
+      );
+
+      it.each(
+        SHAPES.map((s) => [s.q + (s.category ? ` [category ${s.category}]` : ''), s] as const),
+      )('answers %s in the order it gave before, with the translator’s bound', (_label, shape) => {
+        seedVaried();
+        const filters = resolve(shape);
+        const t = translateQuery(shape.q);
+        if (t.route === 'live') throw new Error(`${shape.q} routes live`);
+        const run = (bound: { titleLengthBound?: number }) =>
+          store.search({
+            ...filters,
+            ...bound,
+            limit: 1_000,
+            offset: 0,
+            sortBy: 'relevance',
+            sortOrder: 'descending',
+          });
+        const before = run({});
+        expect(before.total).toBeGreaterThan(0);
+        expect(
+          run(t.titleLengthBound === undefined ? {} : { titleLengthBound: t.titleLengthBound }),
+        ).toEqual(before);
+      });
+
+      it('applies the bound under relevance only', () => {
+        store.applyBatch(
+          RECORDS.map((r, i) => ({
+            ...r,
+            versions: [
+              { version: 'v1', date: new Date(Date.UTC(2020, 0, 1 + i * 17)).toISOString() },
+            ],
+          })),
+          [],
+        );
+        const search = relevance('ti:"attention is all you need"');
+        const { titleLengthBound: _, ...unbounded } = search;
+        for (const sortBy of ['published', 'updated'] as const) {
+          for (const categoryGroups of [[], [['cs.LG']]]) {
+            const statements = preparedBy(() =>
+              expect(ids(store.search({ ...search, categoryGroups, sortBy }))).toEqual(
+                ids(store.search({ ...unbounded, categoryGroups, sortBy })),
+              ),
+            );
+            expect(statements.join('\n'), sortBy).not.toMatch(/highlight\(/);
+          }
+        }
+        // Under relevance the bound is what turns the key on.
+        expect(preparedBy(() => store.search(search)).join('\n')).toMatch(/highlight\(/);
+        expect(preparedBy(() => store.search(unbounded)).join('\n')).not.toMatch(/highlight\(/);
+      });
+
+      it('leaves the probe and the count as they were, and keeps the page FTS-driven', () => {
+        store.applyBatch(RECORDS, []);
+        const search = relevance('ti:"attention is all you need"');
+        expect(search.titleLengthBound).toBe(50);
+
+        const unfiltered = boundBy(() => {
+          store.matchReachesCap(search.matchExpr);
+          store.search(search);
+        });
+        // The probe and the count read as they did; the key's limits are read beside them.
+        const sqls = unfiltered.map((s) => s.sql);
+        expect(sqls[0]).toBe(
+          'SELECT COUNT(*) AS n FROM (SELECT 1 FROM papers_fts WHERE papers_fts MATCH ? LIMIT ?)',
+        );
+        expect(sqls).toContain('SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?');
+        // The translator's bound reaches the page statement.
+        const page = unfiltered.find((s) => /highlight\(/.test(s.sql));
+        expect(page?.params).toEqual(expect.arrayContaining([50, search.matchExpr]));
+
+        const filtered = boundBy(() =>
+          store.search({ ...search, categoryGroups: [['cs.LG']], offset: 50 }),
+        );
+        const read = unfiltered.slice(1).filter((s) => !isPageFetch(s.sql));
+        for (const { sql } of [...read, ...filtered]) {
+          expect(sql).not.toMatch(/rowid IN \(/);
+          if (isPageFetch(sql) || /^SELECT COUNT\(\*\) AS n FROM papers_fts/.test(sql)) continue;
+          const plan = planOf(dbPath, sql).join('\n');
+          // The FTS index is the outer loop; `papers` is read by rowid per match, never scanned.
+          expect(plan, sql).toMatch(
+            /SCAN papers_fts VIRTUAL TABLE[\s\S]*SEARCH papers USING INTEGER PRIMARY KEY/,
+          );
+          expect(plan, sql).not.toMatch(/SCAN papers(?!_fts)/);
+        }
+        // Past the end the page holds no row to carry the count: the count alone, as before.
+        expect(filtered.map((s) => s.sql)).toContain(
+          "SELECT COUNT(*) AS n FROM papers_fts CROSS JOIN papers ON papers.rowid = papers_fts.rowid WHERE papers_fts MATCH ? AND (instr(' ' || papers.categories || ' ', ' ' || ? || ' ') > 0)",
+        );
+      });
+
+      it('returns an exact zero for a term nothing matches', () => {
+        store.applyBatch(RECORDS, []);
+        for (const categoryGroups of [[], [['cs.LG']]]) {
+          expect(
+            store.search({ ...relevance('ti:"nothing matches this"'), categoryGroups }),
+          ).toEqual({ papers: [], total: 0, totalIsLowerBound: false });
+        }
+      });
+
+      /**
+       * The key reads each title it tests through the content view, which folds
+       * the paper's author list, so a search applies it only while the query's
+       * text matches few enough papers and the tested titles' author lists are
+       * short enough in all. Past either limit the page is BM25's alone.
+       */
+      describe('within the limits that bound its cost', () => {
+        const AIAYN = 'ti:"attention is all you need"';
+        const EXACT = ['aiayn-hep', 'aiayn'];
+        /** RECORDS' phrase matches in category cs.LG: `aiayn-hep` is hep-th. */
+        const CS_LG = ['aiayn', 'aiayn-why', 'aiayn-graphs', 'aiayn-speech'];
+        const highlights = (fn: () => unknown) => /highlight\(/.test(preparedBy(fn).join('\n'));
+        /** BM25 order of the phrase's matches, read on its own connection, kept to `keep`. */
+        const bm25Of = (keep: (id: string) => boolean = () => true) =>
+          ranked(relevance(AIAYN).matchExpr).filter(keep);
+
+        /** The match limit clears #123's widest example: `ti:"generative adversarial networks"` matches 2,224 papers on arXiv, which stems as the mirror does. */
+        it('pins both limits', () => {
+          expect(EXACT_TITLE_MATCHES).toBe(3_000);
+          expect(EXACT_TITLE_AUTHOR_CHARS).toBe(200_000);
+        });
+
+        it.each(ORDERS)(
+          'ranks the exact title first at the match limit, filters aside, and BM25 alone one past it (seeded %s)',
+          (_label, arrange) => {
+            /** Short rows whose titles hold the phrase and fit the bound, so the key tests and turns each down. */
+            const parts = (from: number, count: number) =>
+              Array.from({ length: count }, (_, i) =>
+                mkRecord({
+                  paper_id: `part-${from + i}`,
+                  title: `Attention Is All You Need, Part ${from + i}`,
+                  categories: 'math.CO',
+                }),
+              );
+            const unfiltered = relevance(AIAYN);
+            const filtered = { ...unfiltered, categoryGroups: [['cs.LG']] };
+            store.applyBatch(arrange([...RECORDS, ...parts(0, EXACT_TITLE_MATCHES - 5)]), []);
+
+            const atLimit = bm25Of();
+            expect(atLimit).toHaveLength(EXACT_TITLE_MATCHES);
+            expect(atLimit.slice(-2)).toEqual(EXACT);
+            const page = store.search(unfiltered);
+            expect(ids(page)).toEqual(
+              [...EXACT, ...atLimit.filter((id) => !EXACT.includes(id))].slice(0, 100),
+            );
+            expect(page.total).toBe(EXACT_TITLE_MATCHES);
+            expect(ids(store.search(filtered))).toEqual([
+              'aiayn',
+              ...bm25Of((id) => CS_LG.includes(id) && id !== 'aiayn'),
+            ]);
+            expect(highlights(() => store.search(unfiltered))).toBe(true);
+            expect(highlights(() => store.search(filtered))).toBe(true);
+
+            // One more match, outside the filter: both statements page BM25 alone.
+            store.applyBatch(parts(EXACT_TITLE_MATCHES, 1), []);
+            const pastLimit = bm25Of();
+            expect(pastLimit).toHaveLength(EXACT_TITLE_MATCHES + 1);
+            const past = store.search(unfiltered);
+            expect(ids(past)).toEqual(pastLimit.slice(0, 100));
+            expect(past.total).toBe(EXACT_TITLE_MATCHES + 1);
+            const pastFiltered = store.search(filtered);
+            expect(ids(pastFiltered)).toEqual(bm25Of((id) => CS_LG.includes(id)));
+            expect(ids(pastFiltered).at(-1)).toBe('aiayn');
+            expect(pastFiltered.total).toBe(CS_LG.length);
+            expect(highlights(() => store.search(unfiltered))).toBe(false);
+            expect(highlights(() => store.search(filtered))).toBe(false);
+          },
+        );
+
+        it.each(ORDERS)(
+          'ranks the exact title first while the tested titles hold the author budget, and BM25 alone one character past it (seeded %s)',
+          (_label, arrange) => {
+            /**
+             * An ASCII author list of exactly `length` characters that the store
+             * keeps as written: single spaces, no edge whitespace.
+             */
+            const authorsOf = (length: number) => {
+              let names = '';
+              for (let i = 0; names.length < length; i++)
+                names += `${names ? ', ' : ''}Member${i} Collab`;
+              return `${names.slice(0, length - 1)}x`;
+            };
+            /** The stored author characters of `paperIds`, read on its own connection. */
+            const storedAuthors = (paperIds: readonly string[]) => {
+              const db = new Database(dbPath, { readonly: true });
+              try {
+                return (
+                  db
+                    .prepare(
+                      `SELECT SUM(length(authors)) AS n FROM papers WHERE id IN (${paperIds.map(() => '?').join(', ')})`,
+                    )
+                    .get(...paperIds) as { n: number }
+                ).n;
+              } finally {
+                db.close();
+              }
+            };
+            /** A match whose title fits the bound (50) and so is tested, in hep-th. */
+            const heavy = (length: number, title = 'Attention Is All You Need at Scale') =>
+              mkRecord({
+                paper_id: 'heavy',
+                title,
+                categories: 'hep-th',
+                authors: authorsOf(length),
+              });
+            const tested = RECORDS.filter((r) => r.paper_id.startsWith('aiayn')).map(
+              (r) => r.paper_id,
+            );
+            expect(tested).toHaveLength(5);
+            store.applyBatch(arrange(RECORDS), []);
+            const rest = EXACT_TITLE_AUTHOR_CHARS - storedAuthors(tested);
+            const unfiltered = relevance(AIAYN);
+            expect(unfiltered.titleLengthBound).toBe(50);
+            const filtered = { ...unfiltered, categoryGroups: [['cs.LG']] };
+            const keyed = () => [...EXACT, ...bm25Of((id) => !EXACT.includes(id))];
+
+            store.applyBatch([heavy(rest)], []);
+            expect(storedAuthors([...tested, 'heavy'])).toBe(EXACT_TITLE_AUTHOR_CHARS);
+            expect(keyed()).not.toEqual(bm25Of());
+            expect(ids(store.search(unfiltered))).toEqual(keyed());
+            expect(highlights(() => store.search(unfiltered))).toBe(true);
+
+            store.applyBatch([heavy(rest + 1)], []);
+            expect(storedAuthors([...tested, 'heavy'])).toBe(EXACT_TITLE_AUTHOR_CHARS + 1);
+            expect(ids(store.search(unfiltered))).toEqual(bm25Of());
+            expect(highlights(() => store.search(unfiltered))).toBe(false);
+            // Filtered out, the heavy paper's list is no title the key tests.
+            expect(ids(store.search(filtered))).toEqual([
+              'aiayn',
+              ...bm25Of((id) => CS_LG.includes(id) && id !== 'aiayn'),
+            ]);
+
+            // Nor is it with a title past the bound, however long its list.
+            store.applyBatch(
+              [
+                heavy(
+                  2 * EXACT_TITLE_AUTHOR_CHARS,
+                  'Attention Is All You Need at a Scale Past the Bound',
+                ),
+              ],
+              [],
+            );
+            expect(ids(store.search(unfiltered))).toEqual(keyed());
+          },
+        );
+      });
+    });
+
     // Issue #84 — a term beside a category group tests each FTS hit against the
     // group from the hit's own `papers.categories`; no statement reads the junction.
     describe('a term beside a category group (#84)', () => {
@@ -1371,6 +1860,25 @@ describe('MirrorStore.matchReachesCap (#49)', () => {
     expect(run([]).total).toBe(49_999);
     expect(run([['cs.LG']]).total).toBe(49_999);
     expect(run([['cs.LG']]).papers).toHaveLength(2);
+  });
+
+  // Issue #123: an exact-title bound, here past the key's match limit, moves neither count.
+  it('counts a just-under-cap match set exactly with an exact-title bound too', () => {
+    const run = (categoryGroups: string[][]) =>
+      store.search({
+        matchExpr: '"nearcap"',
+        categoryGroups,
+        titleLengthBound: 14,
+        limit: 2,
+        offset: 0,
+        sortBy: 'relevance',
+        sortOrder: 'descending',
+      });
+    for (const categoryGroups of [[], [['cs.LG']]]) {
+      const page = run(categoryGroups);
+      expect(page.total).toBe(49_999);
+      expect(page.papers.map((p) => p.id)).toEqual(['bulk.1', 'bulk.2']);
+    }
   });
 });
 
@@ -2195,7 +2703,9 @@ describe('MirrorStore — author names folded to ASCII (#100)', () => {
       mkRecord({ paper_id: '2605.22701', title: 'On Łojasiewicz gradients', authors, abstract });
 
     store.applyBatch([paper('J. Tworzydło')], []);
-    expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([0, 1]);
+    expect([indexed('authors:"Tworzydło"'), indexed(`authors:"${shielded('tworzydlo')}"`)]).toEqual(
+      [0, 1],
+    );
     // The title keeps its letter, as arXiv's title search does.
     expect([indexed('title:"Łojasiewicz"'), indexed('title:"Lojasiewicz"')]).toEqual([1, 0]);
     expect(contentCheck()).toBe('ok');
@@ -2205,14 +2715,22 @@ describe('MirrorStore — author names folded to ASCII (#100)', () => {
     expect(contentCheck()).toBe('ok');
     store.applyBatch([paper('J. Tworzydło, Y. C. Atılgan', 'Revised abstract.')], []);
     expect([indexed('authors:"Tworzydło"'), indexed('authors:"Atılgan"')]).toEqual([0, 0]);
-    expect([indexed('authors:"Tworzydlo"'), indexed('authors:"Atilgan"')]).toEqual([1, 1]);
+    expect([
+      indexed(`authors:"${shielded('tworzydlo')}"`),
+      indexed(`authors:"${shielded('atilgan')}"`),
+    ]).toEqual([1, 1]);
     expect(contentCheck()).toBe('ok');
     store.applyBatch([paper('A. Other')], []);
-    expect([indexed('authors:"Tworzydlo"'), indexed('authors:"Other"')]).toEqual([0, 1]);
+    expect([
+      indexed(`authors:"${shielded('tworzydlo')}"`),
+      indexed(`authors:"${shielded('other')}"`),
+    ]).toEqual([0, 1]);
     expect(contentCheck()).toBe('ok');
 
     store.applyBatch([], [{ paper_id: '2605.22701' }]);
-    expect([indexed('authors:"Other"'), indexed('title:"Łojasiewicz"')]).toEqual([0, 0]);
+    expect([indexed(`authors:"${shielded('other')}"`), indexed('title:"Łojasiewicz"')]).toEqual([
+      0, 0,
+    ]);
     expect(contentCheck()).toBe('ok');
     expect(store.integrityCheck().ok).toBe(true);
     expect(store.checkFtsContent()).toEqual({ status: 'ok' });
@@ -2230,7 +2748,10 @@ describe('MirrorStore — author names folded to ASCII (#100)', () => {
     db.run(`INSERT INTO papers_fts(papers_fts) VALUES ('rebuild')`);
     db.close();
 
-    expect([indexed('authors:"Tworzydlo"'), indexed('authors:"Norskov"')]).toEqual([1, 1]);
+    expect([
+      indexed(`authors:"${shielded('tworzydlo')}"`),
+      indexed(`authors:"${shielded('norskov')}"`),
+    ]).toEqual([1, 1]);
     expect([indexed('authors:"Tworzydło"'), indexed('authors:"Nørskov"')]).toEqual([0, 0]);
     expect(contentCheck()).toBe('ok');
   });
@@ -2271,7 +2792,9 @@ END`);
     ];
     expect(ftsStatuses()).toEqual(damaged);
     // The rewrite indexed the unfolded name, so the index no longer matches its content.
-    expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([1, 0]);
+    expect([indexed('authors:"Tworzydło"'), indexed(`authors:"${shielded('tworzydlo')}"`)]).toEqual(
+      [1, 0],
+    );
     expect(contentCheck()).not.toBe('ok');
 
     store.close();
@@ -2282,8 +2805,8 @@ END`);
     const restore = [
       ...new Set(store.checkSchemaObjects().flatMap((o) => (o.status === 'ok' ? [] : o.restore))),
     ];
-    // The version before v8's rebuild, the last migration that rebuilds the index.
-    expect(restore).toEqual(['UPDATE schema_version SET version = 7']);
+    // The version before v9's rebuild, the last migration that rebuilds the index.
+    expect(restore).toEqual(['UPDATE schema_version SET version = 8']);
     const rewind = new Database(dbPath);
     for (const sql of restore) rewind.run(sql);
     rewind.close();
@@ -2299,11 +2822,13 @@ END`);
       writes.mockRestore();
     }
 
-    expect(printed).toEqual(['mirror migration v7→v8 (fts rebuild): 1/1 rows\n']);
+    expect(printed).toEqual(['mirror migration v8→v9 (fts rebuild): 1/1 rows\n']);
     expect(ftsStatuses()).toEqual(damaged.map((s) => s.replace(/: \w+$/, ': ok')));
-    expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([0, 1]);
+    expect([indexed('authors:"Tworzydło"'), indexed(`authors:"${shielded('tworzydlo')}"`)]).toEqual(
+      [0, 1],
+    );
     expect(contentCheck()).toBe('ok');
-    expect(store.schemaVersion()).toEqual({ current: 8, expected: 8 });
+    expect(store.schemaVersion()).toEqual({ current: 9, expected: 9 });
   });
 });
 
@@ -2386,8 +2911,8 @@ const SPELLING_CASES: readonly (readonly [query: string, ids: readonly string[]]
   // The parts are AND-ed: a title holding one of them does not match.
   ['ti:Sobolev-Poincaré', SOBOLEV_POINCARE],
   ['ti:Poincaré', SOBOLEV_POINCARE],
-  // `all:` ANDs the parts across the columns, so they may sit in two.
-  ['all:Sobolev-Poincaré', [...SOBOLEV_POINCARE, '2612.00031']],
+  // `all:` ANDs the parts within each column, so two columns holding one each do not match (#113).
+  ['all:Sobolev-Poincaré', SOBOLEV_POINCARE],
   ['ti:"Sobolev-Poincaré"', ['2504.03449', '2611.06646', '2612.00002']],
   ['ti:k_t', ['2612.00003']],
   ['abs:ray', ['2612.00007']],
@@ -2502,9 +3027,15 @@ describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106,
   it('indexes a hyphenated title as its words and a hyphenated author name as one word', () => {
     store.applyBatch(SPELLING_RECORDS, []);
     expect([indexed('title:"Muller"'), indexed('title:"Reed-Muller"')]).toEqual([2, 1]);
-    expect([indexed('authors:"jarillo"'), indexed('authors:"herrero"')]).toEqual([1, 0]);
-    expect(indexed(`authors:"jarillo${PUA_HYPHEN}herrero"`)).toBe(1);
-    expect([indexed('authors:"muller"'), indexed('authors:"mueller"')]).toEqual([3, 0]);
+    expect([
+      indexed(`authors:"${shielded('jarillo')}"`),
+      indexed(`authors:"${shielded('herrero')}"`),
+    ]).toEqual([1, 0]);
+    expect(indexed(`authors:"${shielded(`jarillo${PUA_HYPHEN}herrero`)}"`)).toBe(1);
+    expect([
+      indexed(`authors:"${shielded('muller')}"`),
+      indexed(`authors:"${shielded('mueller')}"`),
+    ]).toEqual([3, 0]);
   });
 
   it('keeps the index folded through inserts, rewrites, and tombstones', () => {
@@ -2512,17 +3043,17 @@ describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106,
       mkRecord({ paper_id: '2612.00011', title: 'Reed-Muller decoding', authors });
 
     store.applyBatch([paper('Karl Mueller')], []);
-    expect([indexed('authors:"muller"'), indexed('title:"Muller"')]).toEqual([1, 1]);
+    expect([indexed(`authors:"${shielded('muller')}"`), indexed('title:"Muller"')]).toEqual([1, 1]);
     expect(checks()).toEqual(['ok', 'ok']);
 
     store.applyBatch([paper('Karl Mueller-Lüdenscheidt')], []);
-    expect(indexed('authors:"muller"')).toBe(0);
-    expect(indexed(`authors:"muller${PUA_HYPHEN}ludenscheidt"`)).toBe(1);
+    expect(indexed(`authors:"${shielded('muller')}"`)).toBe(0);
+    expect(indexed(`authors:"${shielded(`muller${PUA_HYPHEN}ludenscheidt`)}"`)).toBe(1);
     expect(checks()).toEqual(['ok', 'ok']);
 
     store.applyBatch([], [{ paper_id: '2612.00011' }]);
     expect([
-      indexed(`authors:"muller${PUA_HYPHEN}ludenscheidt"`),
+      indexed(`authors:"${shielded(`muller${PUA_HYPHEN}ludenscheidt`)}"`),
       indexed('title:"Muller"'),
     ]).toEqual([0, 0]);
     expect(checks()).toEqual(['ok', 'ok']);
@@ -2540,7 +3071,7 @@ describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106,
     expect(checks()).toEqual(['ok', 'ok']);
   });
 
-  it('rebuilds the index once for a file recording v3 through v7, writing no papers row', async () => {
+  it('rebuilds the index once for a file recording v3 through v8, writing no papers row', async () => {
     store.applyBatch(SPELLING_RECORDS, []);
     const dump = () => {
       const db = new Database(dbPath, { readonly: true });
@@ -2554,7 +3085,7 @@ describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106,
       }
     };
     const rows = dump();
-    for (const recorded of [7, 5, 3]) {
+    for (const recorded of [8, 7, 5, 3]) {
       store.close();
       const rewind = new Database(dbPath);
       rewind.run(`UPDATE schema_version SET version = ${recorded}`);
@@ -2570,9 +3101,9 @@ describe('MirrorStore — hyphenated words and arXiv’s author spellings (#106,
         writes.mockRestore();
       }
       expect(rebuilt, `from v${recorded}`).toEqual([
-        `mirror migration v7→v8 (fts rebuild): ${SPELLING_RECORDS.length}/${SPELLING_RECORDS.length} rows\n`,
+        `mirror migration v8→v9 (fts rebuild): ${SPELLING_RECORDS.length}/${SPELLING_RECORDS.length} rows\n`,
       ]);
-      expect(store.schemaVersion().current).toBe(8);
+      expect(store.schemaVersion().current).toBe(9);
       expect(dump()).toBe(rows);
       expect(idsFor('ti:polytopic AND ti:Sobolev')).toEqual(['2504.03449', '2611.06646']);
       expect(idsFor('au:Kjargaard')).toEqual(KJARGARD);
@@ -2680,6 +3211,21 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
           rowsKept: boolean;
         };
     };
+    migratedV8: {
+      before: V8FileState;
+      interrupted: V8FileState & {
+        failure: { code: number; holderPid?: number; reason?: string } | null;
+        lines: string[];
+      };
+      resumed: V8FileState &
+        Pick<ContentState, 'integrity'> & {
+          /** Papers each query of {@link STEMMING_MATCHES} reaches through the store. */
+          answers: Record<string, number>;
+          content: ReturnType<MirrorStore['checkFtsContent']>;
+          lines: string[];
+          rowsKept: boolean;
+        };
+    };
     overwrittenPage: {
       byCategory: DriverFailure | null;
       byId: DriverFailure | null;
@@ -2707,17 +3253,36 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
    * and index rows matching each probe as written.
    */
   interface V7FileState {
-    /** `authors:"Kjargard"`: v8's spelling of `Kjærgaard`. */
+    /** `authors:"Kjargard"` shielded: v9's spelling of `Kjærgaard`. */
     kjargard: number;
     leases: string[];
     /** `authors:"Mueller"`, as v7 indexes `Mueller`. */
     mueller: number;
-    /** `authors:"Muller"`: v8's spelling of `Mueller`. */
+    /** `authors:"Muller"` shielded: v9's spelling of `Mueller`. */
     muller: number;
     renewals: number[];
     /** `title:"Muller"`: a word of `Reed-Muller` once v8 splits it. */
     titleMuller: number;
     version: number;
+  }
+
+  /**
+   * The v8 file of the #112 scenario, read on a separate connection: its
+   * recorded version and lease, the rows the index held at each lease renewal,
+   * and index rows matching each probe as written.
+   */
+  interface V8FileState {
+    leases: string[];
+    renewals: number[];
+    /** `title:twisting`: the `twisted` titles once v9's tokenizer stems both sides. */
+    twisting: number;
+    /** `authors:"williams"`, as v8 indexes `Williams`. */
+    unshielded: number;
+    version: number;
+    /** `authors:"William"` shielded: v9's spelling of `William`, which `Williams` does not share. */
+    william: number;
+    /** `authors:"Williams"` shielded: v9's spelling of `Williams`. */
+    williams: number;
   }
 
   /** The schema through v5, then `fts`: a file's schema as a writer of the version `fts` comes from left it. */
@@ -2732,13 +3297,24 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
   const V6_FIXTURE_STATEMENTS = fixtureStatements(PRE_V7_FTS_STATEMENTS);
   /** A v7 file's schema as release 1.8.2 left it: `authors` folded for #100's letters, `-` kept inside a token. */
   const V7_FIXTURE_STATEMENTS = fixtureStatements(V7_FTS_STATEMENTS);
+  /** A v8 file's schema as release 1.8.3 left it: no stemmer, `authors` folded but not shielded. */
+  const V8_FIXTURE_STATEMENTS = fixtureStatements(V8_FTS_STATEMENTS);
 
+  /** Each query and the FTS expression the translator emits for it. */
+  const matchExprs = (queries: readonly string[]) =>
+    queries.map((query) => {
+      const translated = translateQuery(query);
+      if (translated.route === 'live')
+        throw new Error(`${query} routes live (${translated.reason})`);
+      return [query, translated.matchExpr];
+    });
   /** Each case of {@link SPELLING_CASES} and the FTS expression the translator emits for it. */
-  const SPELLING_MATCHES = SPELLING_CASES.map(([query]) => {
-    const translated = translateQuery(query);
-    if (translated.route === 'live') throw new Error(`${query} routes live (${translated.reason})`);
-    return [query, translated.matchExpr];
-  });
+  const SPELLING_MATCHES = matchExprs(SPELLING_CASES.map(([query]) => query));
+  /** The #112 queries a migrated v8 file answers: a stemmed title word, and two authors Porter would conflate. */
+  const STEMMING_MATCHES = matchExprs(['ti:twisting', 'au:Williams', 'au:William']);
+
+  /** `authors:"<value>"` as v9 indexes `value`, already folded: the stem shield after each letter Porter strips. */
+  const shieldedAuthor = (folded: string) => JSON.stringify(`authors:"${shielded(folded)}"`);
 
   /** The insert and update sync triggers as the schema defines them, by name. */
   const FTS_SYNC_TRIGGERS = Object.fromEntries(
@@ -2900,8 +3476,8 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       [paper('2605.22701', 'J. Tworzydło', 'On Łojasiewicz gradients')], [{ paper_id: '2605.99999' }],
     );
     report.folded = {
-      tworzydlo: idsFor(folding, 'authors:"Tworzydlo"'),
-      atilgan: idsFor(folding, 'authors:"Atilgan"'),
+      tworzydlo: idsFor(folding, ${shieldedAuthor('tworzydlo')}),
+      atilgan: idsFor(folding, ${shieldedAuthor('atilgan')}),
       lojasiewicz: [idsFor(folding, 'title:"Łojasiewicz"'), idsFor(folding, 'title:"Lojasiewicz"')],
       ...indexState(folded),
     };
@@ -2911,7 +3487,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     rebuilding.close();
     const rebuilt = await MirrorStore.open(folded);
     report.folded.afterRebuild = {
-      tworzydlo: idsFor(rebuilt, 'authors:"Tworzydlo"'), ...indexState(folded),
+      tworzydlo: idsFor(rebuilt, ${shieldedAuthor('tworzydlo')}), ...indexState(folded),
     };
     rebuilt.close();
 
@@ -2952,7 +3528,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     }).total;
     report.migrated = {
       before, lines, version: migrating.schemaVersion().current,
-      tworzydlo: total('authors:"Tworzydlo"'), atilgan: total('authors:"Atilgan"'),
+      tworzydlo: total(${shieldedAuthor('tworzydlo')}), atilgan: total(${shieldedAuthor('atilgan')}),
     };
     migrating.close();
     const reading6 = new Database(v6, { readonly: true });
@@ -2976,7 +3552,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       categories: 'cs.LG', versions: [{ version: 'v1', date: '2024-01-22T00:00:00Z' }],
     }], [{ paper_id: '2612.00012' }]);
     report.spellings.afterWrites = {
-      muller: idsFor(spelling, 'authors:"muller"'), ...indexState(spelled),
+      muller: idsFor(spelling, ${shieldedAuthor('muller')}), ...indexState(spelled),
     };
     spelling.close();
 
@@ -3046,7 +3622,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     building7.prepare("INSERT INTO paper_categories(category, paper_id, updated, published) SELECT 'cs.LG', id, updated, published FROM papers").run();
     const rows7 = dump(building7);
     building7.close();
-    const recordRenewals = (stealAt) => runOn(v7,
+    const recordRenewals = (path, stealAt) => runOn(path,
       'DROP TRIGGER IF EXISTS record_renewal',
       'DROP TABLE IF EXISTS renewals',
       'CREATE TABLE renewals (indexed INTEGER NOT NULL)',
@@ -3058,14 +3634,14 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
         leases: db.prepare('SELECT holder FROM migration_lease').all().map((r) => r.holder),
         renewals: db.prepare('SELECT indexed FROM renewals ORDER BY rowid').all().map((r) => r.indexed),
         mueller: tokens(db, 'authors:"Mueller"'),
-        muller: tokens(db, 'authors:"Muller"'),
-        kjargard: tokens(db, 'authors:"Kjargard"'),
+        muller: tokens(db, ${shieldedAuthor('muller')}),
+        kjargard: tokens(db, ${shieldedAuthor('kjargard')}),
         titleMuller: tokens(db, 'title:"Muller"'),
       };
       db.close();
       return state;
     };
-    recordRenewals(2);
+    recordRenewals(v7, 2);
     report.migratedV7 = { before: v7State() };
     const interrupted = await rebuildLines(() => MirrorStore.open(v7).then(
       (store) => { store.close(); return null; },
@@ -3075,7 +3651,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       failure: interrupted.result, lines: interrupted.lines, ...v7State(),
     };
     runOn(v7, "UPDATE migration_lease SET renewed_at = '2000-01-01T00:00:00.000Z'");
-    recordRenewals(0);
+    recordRenewals(v7, 0);
     const resumed = await rebuildLines(async () => {
       const store = await MirrorStore.open(v7);
       try {
@@ -3089,6 +3665,65 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     reading7.close();
     report.migratedV7.resumed = {
       ...resumed.result, lines: resumed.lines, rowsKept: rowsKept7, ...v7State(),
+    };
+
+    // #112: a v8 file as release 1.8.3 left it, migrated by this driver, under
+    // the same lease handover and lapse as the v7 file.
+    const v8 = join(dir, 'v8.db');
+    const building8 = new Database(v8);
+    for (const sql of ${JSON.stringify(V8_FIXTURE_STATEMENTS)}) building8.prepare(sql).run();
+    building8.prepare("INSERT INTO schema_version(version, applied_at) VALUES (8, '2026-11-28T00:00:00.000Z')").run();
+    building8.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) INSERT INTO papers(id, version, title, authors, abstract, primary_category, categories, published, updated, latest_version) SELECT printf('2401.%05d', i), '1', 'Paper ' || i || CASE WHEN i % 6 = 3 THEN ' on twisted bilayers' ELSE '' END, CASE i % 2 WHEN 0 THEN 'R. Williams' ELSE 'A. William' END, 'Abstract ' || i, 'cs.LG', 'cs.LG', '2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000Z' FROM n").run();
+    building8.prepare("INSERT INTO paper_categories(category, paper_id, updated, published) SELECT 'cs.LG', id, updated, published FROM papers").run();
+    const rows8 = dump(building8);
+    building8.close();
+    const v8State = () => {
+      const db = new Database(v8, { readonly: true });
+      const state = {
+        version: db.prepare('SELECT version FROM schema_version').get().version,
+        leases: db.prepare('SELECT holder FROM migration_lease').all().map((r) => r.holder),
+        renewals: db.prepare('SELECT indexed FROM renewals ORDER BY rowid').all().map((r) => r.indexed),
+        twisting: tokens(db, 'title:twisting'),
+        unshielded: tokens(db, 'authors:"williams"'),
+        williams: tokens(db, ${shieldedAuthor('williams')}),
+        william: tokens(db, ${shieldedAuthor('william')}),
+      };
+      db.close();
+      return state;
+    };
+    recordRenewals(v8, 2);
+    report.migratedV8 = { before: v8State() };
+    const interrupted8 = await rebuildLines(() => MirrorStore.open(v8).then(
+      (store) => { store.close(); return null; },
+      (err) => ({ code: err.code, reason: err.data?.reason, holderPid: err.data?.holderPid }),
+    ));
+    report.migratedV8.interrupted = {
+      failure: interrupted8.result, lines: interrupted8.lines, ...v8State(),
+    };
+    runOn(v8, "UPDATE migration_lease SET renewed_at = '2000-01-01T00:00:00.000Z'");
+    recordRenewals(v8, 0);
+    const resumed8 = await rebuildLines(async () => {
+      const store = await MirrorStore.open(v8);
+      try {
+        const reached = (matchExpr) => store.search({
+          matchExpr, limit: 1, offset: 0, sortBy: 'published', sortOrder: 'ascending',
+        }).total;
+        return {
+          integrity: store.integrityCheck(),
+          content: store.checkFtsContent(),
+          answers: Object.fromEntries(
+            ${JSON.stringify(STEMMING_MATCHES)}.map(([query, matchExpr]) => [query, reached(matchExpr)]),
+          ),
+        };
+      } finally {
+        store.close();
+      }
+    });
+    const reading8 = new Database(v8, { readonly: true });
+    const rowsKept8 = dump(reading8) === rows8;
+    reading8.close();
+    report.migratedV8.resumed = {
+      ...resumed8.result, lines: resumed8.lines, rowsKept: rowsKept8, ...v8State(),
     };
 
     console.log(JSON.stringify(report));
@@ -3174,8 +3809,8 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
 
   it('checks the FTS index against the rows it indexes, reading only SQLITE_CORRUPT_VTAB as drift (#108)', () => {
     const { ftsRewind, ...files } = report.contentCheck;
-    // The version before v8's rebuild, the last migration that rebuilds the index.
-    expect(ftsRewind).toEqual(['UPDATE schema_version SET version = 7']);
+    // The version before v9's rebuild, the last migration that rebuilds the index.
+    expect(ftsRewind).toEqual(['UPDATE schema_version SET version = 8']);
     const intact = { failedObjects: [], integrity: { ok: true, results: ['integrity_check: ok'] } };
     const differs = { status: 'differs', restore: ftsRewind };
     expect(files).toEqual({
@@ -3199,12 +3834,12 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
   });
 
-  it('migrates a v6 file to v8 in one rebuild of 5,000-row batches, every row as it was and the index folded (#100)', () => {
+  it('migrates a v6 file to v9 in one rebuild of 5,000-row batches, every row as it was and the index folded (#100)', () => {
     expect(report.migrated).toEqual({
       before: { unfolded: 1_500, atilgan: 0 },
       lines: [
-        'mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 6000/6000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 5000/6000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 6000/6000 rows\n',
       ],
       version: MIRROR_SCHEMA_VERSION,
       rowsKept: true,
@@ -3216,7 +3851,7 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
   });
 
-  it('migrates a v7 file to v8 under the migration lease, a renewal per 5,000-row window, and restarts the refill from the top after an interruption (#107)', () => {
+  it('migrates a v7 file to v9 under the migration lease, a renewal per 5,000-row window, and restarts the refill from the top after an interruption (#107)', () => {
     const { before, interrupted, resumed } = report.migratedV7;
     // The fixture as v7 indexes it: `Mueller` as written, `Reed-Muller` one word.
     expect(before).toEqual({
@@ -3230,11 +3865,11 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
     expect(interrupted).toEqual({
       failure: { code: JsonRpcErrorCode.Conflict, reason: 'migration_lease_lost', holderPid: 4242 },
-      lines: ['mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n'],
+      lines: ['mirror migration v8→v9 (fts rebuild): 5000/6000 rows\n'],
       version: 7,
       leases: ['another-writer'],
       renewals: [0, 5_000],
-      // Half an index, as v8 defines it: the first window's papers only.
+      // Half an index, as v9 defines it: the first window's papers only.
       mueller: 0,
       muller: 2_500,
       kjargard: 2_500,
@@ -3242,12 +3877,12 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
     });
     expect(resumed).toEqual({
       lines: [
-        'mirror migration v7→v8 (fts rebuild): 5000/6000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 6000/6000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 5000/6000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 6000/6000 rows\n',
       ],
       // The drop and recreate, then each window, commit under the lease: a renewal apiece.
       renewals: [0, 5_000, 6_000],
-      version: 8,
+      version: 9,
       leases: [],
       integrity: { ok: true, results: ['integrity_check: ok'] },
       content: { status: 'ok' },
@@ -3256,6 +3891,51 @@ describe('MirrorStore under Node (better-sqlite3)', () => {
       muller: 3_000,
       kjargard: 3_000,
       titleMuller: 1_000,
+    });
+  });
+
+  it('migrates a v8 file to v9 under the migration lease, a renewal per 5,000-row window, and restarts the refill from the top after an interruption (#112)', () => {
+    const { before, interrupted, resumed } = report.migratedV8;
+    // The fixture as v8 indexes it: every word as written, `Williams` unshielded.
+    expect(before).toEqual({
+      version: 8,
+      leases: [],
+      renewals: [],
+      twisting: 0,
+      unshielded: 3_000,
+      williams: 0,
+      william: 0,
+    });
+    expect(interrupted).toEqual({
+      failure: { code: JsonRpcErrorCode.Conflict, reason: 'migration_lease_lost', holderPid: 4242 },
+      lines: ['mirror migration v8→v9 (fts rebuild): 5000/6000 rows\n'],
+      version: 8,
+      leases: ['another-writer'],
+      renewals: [0, 5_000],
+      // Half an index, as v9 defines it: the first window's papers only.
+      twisting: 833,
+      unshielded: 0,
+      williams: 2_500,
+      william: 2_500,
+    });
+    expect(resumed).toEqual({
+      lines: [
+        'mirror migration v8→v9 (fts rebuild): 5000/6000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 6000/6000 rows\n',
+      ],
+      // The drop and recreate, then each window, commit under the lease: a renewal apiece.
+      renewals: [0, 5_000, 6_000],
+      version: 9,
+      leases: [],
+      integrity: { ok: true, results: ['integrity_check: ok'] },
+      content: { status: 'ok' },
+      rowsKept: true,
+      twisting: 1_000,
+      unshielded: 0,
+      williams: 3_000,
+      william: 3_000,
+      // Titles stemmed as arXiv stems them; author names kept apart as arXiv keeps them.
+      answers: { 'ti:twisting': 1_000, 'au:Williams': 3_000, 'au:William': 3_000 },
     });
   });
 
@@ -3337,11 +4017,19 @@ describe('rawToRow', () => {
         store
           .search({ matchExpr, limit: 10, offset: 0, sortBy: 'relevance', sortOrder: 'descending' })
           .papers.map((paper) => paper.id);
-      expect(ids('authors:barragan')).toEqual(['2504.01540']);
-      expect(ids('authors:"Barragán"')).toEqual(['2504.01540']);
+      /** The papers `au:<value>` reaches, its value folded as the translator folds it. */
+      const byAuthor = (value: string) => {
+        const translated = translateQuery(`au:${value}`);
+        if (translated.route === 'live' || translated.matchExpr === undefined) {
+          throw new Error(`au:${value} reaches no FTS expression`);
+        }
+        return ids(translated.matchExpr);
+      };
+      expect(byAuthor('barragan')).toEqual(['2504.01540']);
+      expect(byAuthor('Barragán')).toEqual(['2504.01540']);
       expect(ids('title:"Smør-re-brød"')).toEqual(['2504.01540']);
       // arXiv's own search matches no TeX spelling; neither does the index now.
-      expect(ids('authors:"barrag an"')).toEqual([]);
+      expect(ids(`authors:"${shielded('barrag an')}"`)).toEqual([]);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

@@ -109,6 +109,28 @@ const records: ArxivRawRecord[] = [
     categories: 'math.AP',
     versions: [{ version: 'v1', date: `${date}T00:00:00.000Z` }],
   })),
+  // Issue #112: two inflections of one title word, and two surnames one letter apart.
+  ...(
+    [
+      [
+        '2401.10013',
+        'Twisted Bilayers',
+        'Jane Williams',
+        'Exactly solvable lattices.',
+        '2024-01-23',
+      ],
+      ['2401.10014', 'Twisting Moduli', 'Karl William', 'An exact sequence.', '2024-01-24'],
+    ] as const
+  ).map(([paper_id, title, authors, abstract, date]) => ({
+    paper_id,
+    identifier: `oai:arXiv.org:${paper_id}`,
+    datestamp: date,
+    title,
+    authors,
+    abstract,
+    categories: 'cond-mat.str-el',
+    versions: [{ version: 'v1', date: `${date}T00:00:00.000Z` }],
+  })),
 ];
 
 /**
@@ -216,8 +238,8 @@ describe('mirror and live search contract parity', () => {
       max_results: 1,
     },
     { query: 'ti:transformer', expectedQuery: 'ti:transformer', ids: [0, 2], max_results: 1 },
-    // Past the per-call cap both paths serve 50 (#51).
-    { query: 'ti:transformer', expectedQuery: 'ti:transformer', ids: [0, 2], max_results: 200 },
+    // Past the per-call cap both paths serve 500 (#51, #120).
+    { query: 'ti:transformer', expectedQuery: 'ti:transformer', ids: [0, 2], max_results: 2_000 },
     // The deepest full page arXiv serves: start + max_results = 10,000 (#56).
     { query: 'ti:transformer', expectedQuery: 'ti:transformer', ids: [0, 2], start: 9_990 },
     { query: 'ti:unfindable', expectedQuery: 'ti:unfindable', ids: [] },
@@ -309,6 +331,19 @@ describe('mirror and live search contract parity', () => {
     // each part matches the hyphenated title, as arXiv's title search reads them.
     { query: 'ti:Sobolev-Poincaré', expectedQuery: 'ti:Sobolev-Poincaré', ids: [10, 11] },
     { query: 'ti:Poincaré', expectedQuery: 'ti:Poincaré', ids: [10, 11] },
+    // Issue #113: so is a value split at `/` or another in-word separator — the
+    // AND of its parts, not the phrase the tokenizer would make of it.
+    { query: 'ti:Sobolev/Poincaré', expectedQuery: 'ti:Sobolev/Poincaré', ids: [10, 11] },
+    // Issue #112: arXiv stems title and abstract words (Porter), and matches an
+    // author name as written.
+    { query: 'ti:twisting', expectedQuery: 'ti:twisting', ids: [12, 13] },
+    {
+      query: 'abs:exactly ANDNOT abs:exact',
+      expectedQuery: 'abs:exactly ANDNOT abs:exact',
+      ids: [12],
+    },
+    { query: 'au:Williams', expectedQuery: 'au:Williams', ids: [12] },
+    { query: 'au:William', expectedQuery: 'au:William', ids: [13] },
   ];
 
   // Issue #65: a filter the mirror cannot apply as arXiv does sends the query
@@ -430,7 +465,7 @@ describe('mirror and live search contract parity', () => {
       const { ids, expectedQuery, ...args } = example;
       const input = { ...args, sort_by: 'submitted' as const, sort_order: 'ascending' as const };
       const start = example.start ?? 0;
-      const limit = Math.min(example.max_results ?? 10, 50);
+      const limit = Math.min(example.max_results ?? 10, 500);
       const page = ids.slice(start, start + limit).map((index) => records[index]!);
       const fetch = vi.fn(async (request: string | URL | Request) => {
         const url = new URL(request instanceof Request ? request.url : String(request));

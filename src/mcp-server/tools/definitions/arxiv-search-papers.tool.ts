@@ -4,7 +4,9 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { createCounter } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import { MIRROR_SEARCH_MATCH_CAP } from '@/services/arxiv/mirror/store.js';
 import {
@@ -24,11 +26,79 @@ import {
 const MAX_START = 10_000;
 
 /**
- * Papers served per call — a response-size choice, not an upstream limit
- * (arXiv answers far larger pages). A larger `max_results` serves this many
- * and the truncation disclosure says how to reach the rest. See issue #51.
+ * Papers served per call. arXiv answers a page this size in one paced request
+ * (about 1 MB per response surface); its documented per-request maximum is
+ * 2,000. A larger `max_results` serves this many and the truncation disclosure
+ * says how to reach the rest. See issues #51, #120.
  */
-const PAGE_CAP = 50;
+const PAGE_CAP = 500;
+
+/** Calls whose `max_results` asked for more than {@link PAGE_CAP} and was served at it (#120). */
+const maxResultsClamped = createCounter(
+  'arxiv.search.max_results_clamped',
+  'arxiv_search_papers calls whose max_results was served at the per-call page cap',
+  '{calls}',
+);
+
+/** The `max_results` description, for the clamp (`ARXIV_CLAMP_LIMITS` on) or the strict limit. */
+function maxResultsDescription(clamp: boolean): string {
+  const limit = clamp
+    ? `At most ${PAGE_CAP} are returned per call: a larger value returns the first ${PAGE_CAP}, and when`
+    : `At most ${PAGE_CAP} per call. When`;
+  return `Maximum results to return. Default 10. ${limit} more matches exist the response says how to reach them — the start of the next page, or date windows once paging cannot reach them all. arXiv serves only the first ${ARXIV_API_RESULT_LIMIT} results of a query, so a page reaching past result ${ARXIV_API_RESULT_LIMIT} can come back cut short at it, and the response says so. Each result includes title, authors, abstract, and metadata — keep low to limit response size.`;
+}
+
+/**
+ * `max_results`: an integer from 1 up. With `ARXIV_CLAMP_LIMITS` on (the
+ * default) it advertises no maximum and the handler serves a larger value at
+ * {@link PAGE_CAP}; off, it advertises and enforces `maximum: PAGE_CAP`.
+ * `.int()` would advertise and enforce `Number.MAX_SAFE_INTEGER`, so the
+ * integer test is a `.check()` that `.meta()` advertises as `type: 'integer'`.
+ * The advertised `maximum` and description are getters, read each time
+ * tools/list is emitted, by which time `setup()` has parsed the config (#120).
+ */
+const MaxResultsSchema = z
+  .number()
+  .min(1)
+  .check((payload) => {
+    if (!Number.isInteger(payload.value)) {
+      payload.issues.push({
+        code: 'invalid_type',
+        expected: 'int',
+        format: 'safeint',
+        input: payload.value,
+      });
+    } else if (!getServerConfig().clampLimits && payload.value > PAGE_CAP) {
+      payload.issues.push({
+        code: 'too_big',
+        origin: 'number',
+        maximum: PAGE_CAP,
+        inclusive: true,
+        input: payload.value,
+      });
+    }
+  })
+  .meta({
+    type: 'integer',
+    get maximum() {
+      return getServerConfig().clampLimits ? undefined : PAGE_CAP;
+    },
+  })
+  .default(10)
+  .meta({
+    get description() {
+      return maxResultsDescription(getServerConfig().clampLimits);
+    },
+  });
+
+/**
+ * The `category` description. With `ARXIV_NORMALIZE_CATEGORY_CASE` on (the
+ * default) a code is read in any case; off, only its taxonomy spelling is (#118).
+ */
+function categoryDescription(foldCase: boolean): string {
+  const anyCase = foldCase ? ', its code read in any case ("cs.cl" as cs.CL)' : '';
+  return `Restrict results to an arXiv category${anyCase}. A leaf code ("cs.CL", "math.AG") matches exactly. An alias code matches the papers of the canonical code arXiv lists in its place: "cs.NA" matches math.NA, "cs.SY" eess.SY, "math.IT" cs.IT, "math.MP" math-ph, "stat.TH" math.ST, "q-fin.EC" econ.GN. A bare archive code ("astro-ph", "cond-mat", "cs", "math") matches the whole archive — its subject classes plus the legacy flat papers filed before the archive was subdivided — and the canonical codes of the aliases in it, so "cs" also matches math.NA and eess.SY. Note "physics" is the general-physics archive (physics.*), not the wider physics group: astro-ph, cond-mat, hep-*, quant-ph and the rest are separate archive codes. Use arxiv_list_categories to discover subject classes.`;
+}
 
 /** The mirror's count cap as the `totalFound` description spells it (issue #78). */
 const CAP_TEXT = MIRROR_SEARCH_MATCH_CAP.toLocaleString('en-US');
@@ -57,6 +127,131 @@ function canonicalSortBy(value: unknown): unknown {
   return SORT_BY_SPELLINGS.get(value.trim().toLowerCase()) ?? value;
 }
 
+/**
+ * The `query` description. Its `cat:` entry says a code is read in any case
+ * only while `ARXIV_NORMALIZE_CATEGORY_CASE` is on (the default); off, the
+ * description reads as it did before #118.
+ */
+function queryDescription(foldCase: boolean): string {
+  const anyCase = foldCase ? ', its code read in any case' : '';
+  return `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category${anyCase} — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. arXiv ignores common words such as of, the, and, for, in, so leave them out or keep them inside a quoted phrase. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+}
+
+/**
+ * `query` as a required field: 1 to 1,000 characters once trimmed, with no C0
+ * control character but tab, LF, and CR. `ARXIV_OPTIONAL_QUERY=false` keeps
+ * this schema, as every release before #121 had it. The description is a
+ * getter, read when tools/list is emitted, after `setup()` parsed the config.
+ */
+const RequiredQuerySchema = z
+  .string()
+  .trim()
+  .min(
+    1,
+    'Query cannot be empty. Provide a search term with optional field prefixes (ti:, au:, abs:, cat:).',
+  )
+  .max(
+    1000,
+    'Query is too long (max 1000 chars). Use arXiv field prefixes (ti:, au:, abs:, cat:) to narrow the search instead.',
+  )
+  // Reject C0 control characters except tab (\x09), LF (\x0A), CR (\x0D); arXiv tolerates those in query whitespace.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional — this regex filters them out.
+  .regex(/^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$/, 'Query contains control characters.')
+  .meta({
+    get description() {
+      return queryDescription(getServerConfig().normalizeCategoryCase);
+    },
+  });
+
+/** An empty or whitespace-only query reads as no query (#121). */
+function blankAsAbsent(value: unknown): unknown {
+  return typeof value === 'string' && value.trim() === '' ? undefined : value;
+}
+
+/**
+ * `query` while `ARXIV_OPTIONAL_QUERY` is on (the default): optional, with a
+ * blank value read as none and any other value checked as before (#121).
+ */
+const OptionalQuerySchema = z.preprocess(blankAsAbsent, RequiredQuerySchema.optional()).meta({
+  get description() {
+    return `${queryDescription(getServerConfig().normalizeCategoryCase)} Omit query, or leave it empty, to search by category, submitted_from, or submitted_to alone; a call needs a query or at least one of those three.`;
+  },
+});
+
+/**
+ * `ARXIV_OPTIONAL_QUERY` as this module reads it at import, before `setup()`
+ * parses the config. A malformed `ARXIV_*` variable fails that parse here as
+ * well; the error is left to `setup()`, which parses again, names the variable
+ * in its configuration banner, and stops startup before any schema serves.
+ */
+function optionalQueryAtLoad(): boolean {
+  try {
+    return getServerConfig().optionalQuery;
+  } catch (err) {
+    if (err instanceof McpError && err.code === JsonRpcErrorCode.ConfigurationError) return true;
+    throw err;
+  }
+}
+
+/**
+ * `query`, optional or required as `ARXIV_OPTIONAL_QUERY` says (#121), read
+ * when this module loads. Whether a key is required reaches tools/list only
+ * from the field's own schema, so a `.meta()` getter cannot switch it, and
+ * `tool()` emits the input schema as it defines the tool, so a `z.lazy` field
+ * would resolve at import all the same.
+ */
+const QuerySchema = optionalQueryAtLoad() ? OptionalQuerySchema : RequiredQuerySchema;
+
+/** The one-of-four rule's message, on `query` (#121). */
+const NO_QUERY_OR_FILTER =
+  'Provide query, or at least one of category, submitted_from, submitted_to.';
+
+/**
+ * Object-level check: with no query, a search runs on its filters, so at least
+ * one of category, submitted_from, or submitted_to must be set; a blank one
+ * counts as unset, as the handler reads it (#121). The issue sits on `query`,
+ * so the framework rejects the call with -32602. With `ARXIV_OPTIONAL_QUERY`
+ * off, a missing query already fails its own field, and Zod skips this check.
+ */
+function requireQueryOrFilter(
+  input: {
+    category?: string | undefined;
+    query: string | undefined;
+    submitted_from?: string | undefined;
+    submitted_to?: string | undefined;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (input.query !== undefined || input.category?.trim()) return;
+  if (input.submitted_from || input.submitted_to) return;
+  ctx.addIssue({ code: 'custom', path: ['query'], message: NO_QUERY_OR_FILTER });
+}
+
+/**
+ * The empty-result notice for a search with no query: it has no terms to
+ * broaden, so the guidance names the filters it ran on (#121).
+ */
+function noMatchesWithoutQuery(filters: {
+  category?: string;
+  submittedFrom?: string;
+  submittedTo?: string;
+}): string {
+  const steps = [
+    ...(filters.submittedFrom || filters.submittedTo
+      ? ['widen the submitted_from/submitted_to window']
+      : []),
+    ...(filters.category ? ['check the category code with arxiv_list_categories'] : []),
+  ];
+  return `No papers match these filters; ${steps.join(', or ')}.`;
+}
+
+/** Calls served with no query, on their category and submitted-date filters alone (#121). */
+const queryOmitted = createCounter(
+  'arxiv.search.query_omitted',
+  'arxiv_search_papers calls served with no query, on their filters alone',
+  '{calls}',
+);
+
 export const arxivSearchPapers = tool('arxiv_search_papers', {
   description:
     'Search arXiv papers by query with category and sort filters. Returns paper metadata including title, authors, abstract, categories, and links.',
@@ -82,9 +277,17 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     {
       reason: 'invalid_request',
       code: JsonRpcErrorCode.InvalidRequest,
-      when: 'arXiv rejected the request (HTTP 4xx other than 429), typically malformed query syntax.',
+      when: 'arXiv rejected the request (HTTP 4xx other than 403 and 429), typically malformed query syntax.',
       recovery:
         'Check query syntax — use field prefixes ti:, au:, abs:, cat: and boolean operators AND, OR, ANDNOT.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'access_denied',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: "arXiv refused this server's request (HTTP 403 Forbidden), whatever the query.",
+      recovery:
+        "arXiv is refusing this server's requests, so changing the query will not help; retry later.",
       thrownBy: 'service',
     },
     {
@@ -112,79 +315,60 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     },
   ],
 
-  input: z.object({
-    query: z
-      .string()
-      .trim()
-      .min(
-        1,
-        'Query cannot be empty. Provide a search term with optional field prefixes (ti:, au:, abs:, cat:).',
-      )
-      .max(
-        1000,
-        'Query is too long (max 1000 chars). Use arXiv field prefixes (ti:, au:, abs:, cat:) to narrow the search instead.',
-      )
-      // Reject C0 control characters except tab (\x09), LF (\x0A), CR (\x0D); arXiv tolerates those in query whitespace.
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional — this regex filters them out.
-      .regex(/^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$/, 'Query contains control characters.')
-      .describe(
-        `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. arXiv ignores common words such as of, the, and, for, in, so leave them out or keep them inside a quoted phrase. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`,
-      ),
-    category: z
-      .string()
-      .optional()
-      .describe(
-        'Restrict results to an arXiv category. A leaf code ("cs.CL", "math.AG") matches exactly. An alias code matches the papers of the canonical code arXiv lists in its place: "cs.NA" matches math.NA, "cs.SY" eess.SY, "math.IT" cs.IT, "math.MP" math-ph, "stat.TH" math.ST, "q-fin.EC" econ.GN. A bare archive code ("astro-ph", "cond-mat", "cs", "math") matches the whole archive — its subject classes plus the legacy flat papers filed before the archive was subdivided — and the canonical codes of the aliases in it, so "cs" also matches math.NA and eess.SY. Note "physics" is the general-physics archive (physics.*), not the wider physics group: astro-ph, cond-mat, hep-*, quant-ph and the rest are separate archive codes. Use arxiv_list_categories to discover subject classes.',
-      ),
-    max_results: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_START)
-      .default(10)
-      .describe(
-        `Maximum results to return. Default 10. At most ${PAGE_CAP} are returned per call: a larger value returns the first ${PAGE_CAP}, and when more matches exist the response says how to reach them — the start of the next page, or date windows once paging cannot reach them all. arXiv serves only the first ${ARXIV_API_RESULT_LIMIT} results of a query, so a page reaching past result ${ARXIV_API_RESULT_LIMIT} can come back cut short at it, and the response says so. Each result includes title, authors, abstract, and metadata — keep low to limit response size.`,
-      ),
-    // lint:mcp reads .describe() on the preprocess; tools/list drops a .default() outside it.
-    sort_by: z
-      .preprocess(
-        canonicalSortBy,
-        z.enum(['relevance', 'submitted', 'updated']).default('relevance'),
-      )
-      .describe(
-        'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
-      ),
-    sort_order: z
-      .enum(['ascending', 'descending'])
-      .default('descending')
-      .describe('Sort direction. "descending" returns newest/most relevant first.'),
-    start: z
-      .number()
-      .int()
-      .min(0)
-      .max(
-        MAX_START,
-        `Pagination offset too deep (max ${MAX_START}). arXiv returns 500s for very deep offsets.`,
-      )
-      .default(0)
-      .describe(
-        `Pagination offset (0-${MAX_START}). Use with max_results to page through results. E.g., start=10 with max_results=10 returns results 11-20. arXiv serves only the first ${ARXIV_API_RESULT_LIMIT} results of a query, so a page reaching past result ${ARXIV_API_RESULT_LIMIT} can come back cut short at it and a start of ${ARXIV_API_RESULT_LIMIT} can be refused. To reach later matches, carve the search into submitted_from/submitted_to windows and page within each.`,
-      ),
-    submitted_from: z
-      .string()
-      .regex(OPTIONAL_DATE, 'Use a UTC calendar date in YYYY-MM-DD form, e.g. "2024-01-01".')
-      .optional()
-      .describe(
-        'Earliest submission date to include, inclusive, as a UTC YYYY-MM-DD date. Omit for no lower bound.',
-      ),
-    submitted_to: z
-      .string()
-      .regex(OPTIONAL_DATE, 'Use a UTC calendar date in YYYY-MM-DD form, e.g. "2024-01-31".')
-      .optional()
-      .describe(
-        'Latest submission date to include, inclusive, as a UTC YYYY-MM-DD date. Omit for no upper bound. Both bounds are inclusive, so consecutive windows ("2024-01-01".."2024-01-15" then "2024-01-16".."2024-01-31") cover the matches with no gap; a paper submitted at exactly the midnight seam between two windows appears in both, so de-duplicate collected results by paper id. That is the way to reach matches past the start ceiling: split the date range, then page within each window.',
-      ),
-  }),
+  input: z
+    .object({
+      query: QuerySchema,
+      // A getter, so the description reads the config tools/list sees, parsed by setup() (#118).
+      category: z
+        .string()
+        .optional()
+        .meta({
+          get description() {
+            return categoryDescription(getServerConfig().normalizeCategoryCase);
+          },
+        }),
+      max_results: MaxResultsSchema,
+      // lint:mcp reads .describe() on the preprocess; tools/list drops a .default() outside it.
+      sort_by: z
+        .preprocess(
+          canonicalSortBy,
+          z.enum(['relevance', 'submitted', 'updated']).default('relevance'),
+        )
+        .describe(
+          'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
+        ),
+      sort_order: z
+        .enum(['ascending', 'descending'])
+        .default('descending')
+        .describe('Sort direction. "descending" returns newest/most relevant first.'),
+      start: z
+        .number()
+        .int()
+        .min(0)
+        .max(
+          MAX_START,
+          `Pagination offset too deep (max ${MAX_START}). arXiv returns 500s for very deep offsets.`,
+        )
+        .default(0)
+        .describe(
+          `Pagination offset (0-${MAX_START}). Use with max_results to page through results. E.g., start=10 with max_results=10 returns results 11-20. arXiv serves only the first ${ARXIV_API_RESULT_LIMIT} results of a query, so a page reaching past result ${ARXIV_API_RESULT_LIMIT} can come back cut short at it and a start of ${ARXIV_API_RESULT_LIMIT} can be refused. To reach later matches, carve the search into submitted_from/submitted_to windows and page within each.`,
+        ),
+      submitted_from: z
+        .string()
+        .regex(OPTIONAL_DATE, 'Use a UTC calendar date in YYYY-MM-DD form, e.g. "2024-01-01".')
+        .optional()
+        .describe(
+          'Earliest submission date to include, inclusive, as a UTC YYYY-MM-DD date. Omit for no lower bound.',
+        ),
+      submitted_to: z
+        .string()
+        .regex(OPTIONAL_DATE, 'Use a UTC calendar date in YYYY-MM-DD form, e.g. "2024-01-31".')
+        .optional()
+        .describe(
+          'Latest submission date to include, inclusive, as a UTC YYYY-MM-DD date. Omit for no upper bound. Both bounds are inclusive, so consecutive windows ("2024-01-01".."2024-01-15" then "2024-01-16".."2024-01-31") cover the matches with no gap; a paper submitted at exactly the midnight seam between two windows appears in both, so de-duplicate collected results by paper id. That is the way to reach matches past the start ceiling: split the date range, then page within each window.',
+        ),
+    })
+    .superRefine(requireQueryOrFilter),
 
   output: z.object({
     papers: z.array(PaperMetadataSchema).describe('Matching papers with full metadata.'),
@@ -223,7 +407,7 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       .number()
       .optional()
       .describe(
-        `The page size applied: max_results, or ${PAGE_CAP} when max_results asks for more — fewer when the page was cut short at result ${ARXIV_API_RESULT_LIMIT}, the last one arXiv serves.`,
+        `The page size applied: max_results, capped at ${PAGE_CAP} — fewer when the page was cut short at result ${ARXIV_API_RESULT_LIMIT}, the last one arXiv serves.`,
       ),
     notice: z
       .string()
@@ -243,14 +427,22 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
   async handler(input, ctx) {
     const service = getArxivService();
     const pageSize = Math.min(input.max_results, PAGE_CAP);
+    if (input.max_results > PAGE_CAP) maxResultsClamped.add(1);
     // Empty strings arrive from form-based clients that submit the whole schema
     // shape; treat them as unset rather than as a window nobody asked for.
+    const filters = {
+      ...(input.category && { category: input.category }),
+      ...(input.submitted_from && { submittedFrom: input.submitted_from }),
+      ...(input.submitted_to && { submittedTo: input.submitted_to }),
+    };
+    if (input.query === undefined) {
+      ctx.log.info('Search has no query; filtering by category and submitted date alone', filters);
+      queryOmitted.add(1);
+    }
     const result = await service.search(
       input.query,
       {
-        ...(input.category && { category: input.category }),
-        ...(input.submitted_from && { submittedFrom: input.submitted_from }),
-        ...(input.submitted_to && { submittedTo: input.submitted_to }),
+        ...filters,
         maxResults: pageSize,
         sortBy: input.sort_by,
         sortOrder: input.sort_order,
@@ -263,6 +455,8 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       effectiveQuery: result.effective_query,
       total: result.total_results,
       returned: result.papers.length,
+      maxResults: input.max_results,
+      pageSize,
     });
 
     // The service builds the query that every filter dimension folds into, so
@@ -309,6 +503,8 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
         ctx.enrich.notice(
           `Offset ${result.start} exceeds total results (${result.total_results}). Last valid page starts at ${lastValidStart}.`,
         );
+      } else if (input.query === undefined) {
+        ctx.enrich.notice(noMatchesWithoutQuery(filters));
       } else {
         ctx.enrich.notice(
           'No papers found. Try broader search terms, remove field prefixes (ti:, au:), or check category codes with arxiv_list_categories.',

@@ -3,27 +3,32 @@
  * Scripts run outside the MCP request pipeline; they don't have a real Context.
  * This helper exposes the `log` + `signal` surface that the harvest runner
  * consumes, wired to console output and a SIGINT-driven AbortController, and
- * the exit every mirror script takes when another writer is migrating the file.
+ * the exit every mirror script takes when another writer is migrating the file
+ * or harvesting into it.
  * @module scripts/_mirror-context
  */
 
-import { isMigrationConflict } from '@/services/arxiv/mirror/index.js';
+import { isWriterConflict } from '@/services/arxiv/mirror/index.js';
 
 /**
  * Exit status of a mirror script that found another writer migrating the
- * mirror file (sysexits `EX_TEMPFAIL`): the run changed nothing, and the same
- * command succeeds once that migration finishes (issue #71).
+ * mirror file (issue #71) or harvesting into it (issue #111) (sysexits
+ * `EX_TEMPFAIL`): the run changed nothing, or, for a harvest another writer
+ * took over, stopped before its next write, and the same command succeeds
+ * once that writer finishes.
  */
 export const EXIT_MIRROR_BUSY = 75;
 
 /**
  * Exit with {@link EXIT_MIRROR_BUSY} and the store's explanation — which writer
- * holds the migration, since when, and when its claim lapses — when `err` says
- * another writer owns the file's migration. Returns for any other error.
+ * holds the migration or the harvest, since when, and when its claim lapses —
+ * when `err` says another writer owns the file's migration or harvest. Returns
+ * for any other error.
  */
 export function exitIfMirrorBusy(label: string, err: unknown): void {
-  if (!isMigrationConflict(err)) return;
-  console.error(`\n${label} did not run: ${err.message}`);
+  if (!isWriterConflict(err)) return;
+  const outcome = err.data.reason === 'harvest_lease_lost' ? 'stopped' : 'did not run';
+  console.error(`\n${label} ${outcome}: ${err.message}`);
   process.exit(EXIT_MIRROR_BUSY);
 }
 

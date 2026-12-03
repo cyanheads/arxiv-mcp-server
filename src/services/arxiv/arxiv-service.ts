@@ -18,6 +18,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
+  createCounter,
   defaultIsTransient,
   httpErrorFromResponse,
   type RequestContext,
@@ -29,6 +30,7 @@ import {
   canonicalCategory,
   categorySearchTerm,
   categorySubtree,
+  foldCategoryCase,
   SEARCHABLE_CATEGORY_CODES,
   suggestCategories,
 } from './categories.js';
@@ -41,6 +43,7 @@ import {
 import { newArxivEntityDecoder } from './mirror/harvester.js';
 import {
   expandCategoryOperands,
+  foldCategoryOperands,
   isDriverError,
   MIRROR_SEARCH_MATCH_CAP,
   type MirrorNotReady,
@@ -149,6 +152,11 @@ function parseRetryAfter(value: string): number | null {
  *   connection, doubling caller-visible latency and upstream load. Treat
  *   timeouts the same as explicit rate-limits — surface immediately.
  *
+ * It also excludes the `ServiceUnavailable` reason `access_denied`, arXiv's
+ * HTTP 403 refusing this server: a replay within the call meets the same
+ * refusal. The error carries no `data.retryable: false`, since a later call can
+ * succeed (the framework's own `pacer_shed` is excluded the same way). See #124.
+ *
  * Only `ServiceUnavailable` (5xx and raw network blips) and unknown non-McpError
  * throws stay retryable. Everything else defers to `defaultIsTransient` rather
  * than mirroring the framework's code set, so a change there — including its
@@ -157,7 +165,9 @@ function parseRetryAfter(value: string): number | null {
 function isArxivTransient(err: unknown): boolean {
   if (
     err instanceof McpError &&
-    (err.code === JsonRpcErrorCode.RateLimited || err.code === JsonRpcErrorCode.Timeout)
+    (err.code === JsonRpcErrorCode.RateLimited ||
+      err.code === JsonRpcErrorCode.Timeout ||
+      err.data?.reason === 'access_denied')
   ) {
     return false;
   }
@@ -441,8 +451,10 @@ const LATEXML_STRUCTURAL_CLASS =
  *   2. `alttext="…"` attribute on the `<math>` element
  * If neither is present, the math element is dropped entirely.
  *
- * HTML entities (`&lt;`, `&gt;`, `&amp;`) in the LaTeX source are decoded so the
- * downstream consumer sees the raw TeX literally.
+ * References in the LaTeX source are decoded so the downstream consumer sees the
+ * raw TeX literally: `&lt;`, `&gt;`, and `&amp;` in an annotation, the only ones
+ * LaTeXML writes there, and every reference `decodeCharacterReferences` knows in
+ * an alttext, whose value can also hold `&quot;` and numeric references (#119).
  *
  * A single forward pass: an element runs from `<math` to the first `>` and on to
  * the first `</math>` after it, and the scan resumes past that closer. An opener
@@ -476,13 +488,27 @@ export function collapseMathML(html: string): string {
   return parts.join('');
 }
 
+/**
+ * A `<math>` element's `alttext` value, inside the quote that opened it: a
+ * double-quoted value can hold `'` (`f'(x)`), a single-quoted one `"`. The scan
+ * stops at the closing quote, so it stays linear.
+ */
+const ALTTEXT = /\balttext=(?:"([^"]*)"|'([^']*)')/;
+
 /** The TeX one `<math>` element collapses to, from its attributes and inner markup. */
 function mathToTex(attrs: string, inner: string): string {
   const block = /\bdisplay=["']block["']/i.test(attrs);
-  const tex = texAnnotation(inner) ?? attrs.match(/\balttext=["']([^"']*)["']/)?.[1];
+  const annotation = texAnnotation(inner);
+  let tex: string | undefined;
+  if (annotation !== undefined) {
+    tex = annotation.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  } else {
+    const alttext = ALTTEXT.exec(attrs);
+    const value = alttext?.[1] ?? alttext?.[2];
+    tex = value === undefined ? undefined : decodeCharacterReferences(value);
+  }
   if (!tex) return '';
-  const decoded = tex.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  return block ? `$$${decoded}$$` : `$${decoded}$`;
+  return block ? `$$${tex}$$` : `$${tex}$`;
 }
 
 const TEX_ENCODING = /encoding=["']application\/x-tex["']/;
@@ -701,20 +727,22 @@ const HEADING_SOURCE_MAX = 4000;
  */
 const HEADING_OPENER = /<h([1-6])(\s[^<>]*)?>/y;
 
-const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
-  amp: '&',
-  apos: "'",
-  gt: '>',
-  lt: '<',
-  nbsp: '\u00a0',
-  quot: '"',
-};
+/** A `Map`, since the name comes from upstream text: `&constructor;` is no reference. */
+const NAMED_CHARACTER_REFERENCES = new Map([
+  ['amp', '&'],
+  ['apos', "'"],
+  ['gt', '>'],
+  ['lt', '<'],
+  ['nbsp', '\u00a0'],
+  ['quot', '"'],
+]);
 
+/** Decode numeric references and the six named ones above in one left-to-right pass; any other stays as written. */
 function decodeCharacterReferences(text: string): string {
   return text.replace(
     /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([a-zA-Z]+));/g,
     (ref, dec?: string, hex?: string, name?: string) => {
-      if (name) return NAMED_CHARACTER_REFERENCES[name] ?? ref;
+      if (name) return NAMED_CHARACTER_REFERENCES.get(name) ?? ref;
       const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex ?? '', 16);
       return code <= 0x10ffff ? String.fromCodePoint(code) : ref;
     },
@@ -722,10 +750,14 @@ function decodeCharacterReferences(text: string): string {
 }
 
 /**
- * An HTML tag: a name, then attributes after whitespace. Collapsed TeX keeps its
- * `<` and `>` raw (`$0<h<1$`, `$a<b$ and $c>d$`), and none of it reads as a tag.
+ * An HTML tag as LaTeXML writes one: a name, then every attribute
+ * `name="value"`. Collapsed TeX keeps its `<` and `>` raw (`$0<h<1$`,
+ * `$p<q + 1$ when $r>0$`), and none of it reads as a tag: HTML's own
+ * attribute-name rules would take `+` and `$r` as names, LaTeXML's form does
+ * not. A bare `<name>` inside TeX (`$a<b>c$`) still reads as one. The scan stops
+ * at the next `<` or `>`, so it stays linear. See issue #119.
  */
-const HTML_TAG = /<\/?[a-zA-Z][\w-]*(?:\s[^<>]*)?\/?>/g;
+const HTML_TAG = /<\/?[a-zA-Z][\w-]*(?:\s+[a-zA-Z_:][-\w:.]*="[^"<>]*")*\s*\/?>/g;
 /** A heading opener tag, `<h1`–`<h6` then whitespace or `>`. */
 const HEADING_TAG = /<h[1-6][\s>]/g;
 
@@ -962,8 +994,9 @@ function describeLookupMiss(id: string, rows: readonly PaperRow[]): PaperLookupM
 
 /**
  * Whether a failed live patch-up is an outage a later call can get past: arXiv
- * unavailable (a 5xx after its retry, a network error), timed out, or
- * throttled. A lookup arXiv rejected outright would fail the same way again.
+ * unavailable (a 5xx after its retry, a network error, an HTTP 403 refusing
+ * this server), timed out, or throttled. A lookup arXiv rejected outright would
+ * fail the same way again.
  */
 function isLiveOutage(err: unknown): err is McpError {
   return (
@@ -1107,15 +1140,27 @@ async function tryReadyMirror(
  * carries the meaning the mirror has always given it and the tool's `query`
  * description has always advertised (issue #36). Everything else in the query
  * reaches arXiv exactly as written.
+ *
+ * With no query, the string is the filter clauses alone, joined with `AND`
+ * (issue #121).
  */
-function buildSearchQuery(query: string, options: SearchOptions): string {
-  const expanded = expandCategoryOperands(query);
+function buildSearchQuery(query: string | undefined, options: SearchOptions): string {
   const clauses = [
     options.category ? categorySearchTerm(options.category) : undefined,
     submittedDateClause(options.submittedFrom, options.submittedTo),
   ].filter((clause): clause is string => clause !== undefined);
+  if (query === undefined) return clauses.join(' AND ');
+  const expanded = expandCategoryOperands(query);
   return clauses.length === 0 ? expanded : `(${expanded}) AND ${clauses.join(' AND ')}`;
 }
+
+/**
+ * The mirror query for a search with no query: no term and no query-side
+ * filter, so `searchMirror` applies the category and window options once and a
+ * single code keeps its exact count (issue #121). Translating the joined
+ * clauses instead would lift their `cat:` as a second category group.
+ */
+const NO_QUERY: MirrorQuery = { route: 'mirror', categoryGroups: [], published: {} };
 
 /**
  * Detect queries that should bypass the mirror to cover the nightly-update
@@ -1125,6 +1170,45 @@ function shouldBypassForRecency(options: SearchOptions, recentDaysLive: number):
   if (recentDaysLive <= 0) return false;
   if (options.sortBy !== 'submitted') return false;
   return (options.sortOrder ?? 'descending') === 'descending';
+}
+
+/** Category codes a search read as their taxonomy spelling, by input (#118). */
+const categoryCodesFolded = createCounter(
+  'arxiv.category_code.folded',
+  'Category codes written in another case or padded with whitespace, searched as their taxonomy spelling',
+  '{codes}',
+);
+
+/**
+ * The `category` option and every `cat:` operand in `query`, respelled in the
+ * taxonomy's case so the `unknown_category` check, {@link buildSearchQuery},
+ * and {@link translateQuery} read canonical codes on both paths: `cs.cl` →
+ * `cs.CL`, `CS` → `cs`, `CS.*` → `cs.*`. The `category` option folds only to a
+ * searchable code, so a wildcard or unknown code still fails as written. Each
+ * respelled code writes one info line and adds 1 to
+ * `arxiv.category_code.folded`. A search with no query (#121) folds its
+ * `category` option alone. See issue #118.
+ */
+function foldCategoryCodes(
+  query: string | undefined,
+  options: SearchOptions,
+  ctx: Context,
+): { options: SearchOptions; query: string | undefined } {
+  const folded = query === undefined ? { query, folds: [] } : foldCategoryOperands(query);
+  const folds = folded.folds.map((fold) => ({ input: 'query', ...fold }));
+  const written = options.category;
+  const category = written === undefined ? undefined : foldCategoryCase(written);
+  const foldsCategory =
+    written !== undefined &&
+    category !== undefined &&
+    category !== written &&
+    SEARCHABLE_CATEGORY_CODES.has(category);
+  if (foldsCategory) folds.unshift({ input: 'category', written, searched: category });
+  for (const fold of folds) {
+    ctx.log.info('Category code read as its taxonomy spelling', fold);
+    categoryCodesFolded.add(1, { input: fold.input });
+  }
+  return { query: folded.query, options: foldsCategory ? { ...options, category } : options };
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,9 +1277,17 @@ export class ArxivService {
     });
   }
 
-  /** Search arXiv papers by query with optional category filter, sorting, and pagination. */
-  async search(query: string, options: SearchOptions, ctx: Context): Promise<SearchResult> {
+  /**
+   * Search arXiv papers by query, or with no query by the category and
+   * submitted-date filters alone, with sorting and pagination.
+   */
+  async search(
+    query: string | undefined,
+    options: SearchOptions,
+    ctx: Context,
+  ): Promise<SearchResult> {
     const config = getServerConfig();
+    if (config.normalizeCategoryCase) ({ query, options } = foldCategoryCodes(query, options, ctx));
 
     if (options.category && !SEARCHABLE_CATEGORY_CODES.has(options.category)) {
       const suggestions = suggestCategories(options.category);
@@ -1215,7 +1307,7 @@ export class ArxivService {
     // Built before the path split so the mirror echoes the same string the live
     // API would have received — one definition of "what was actually searched".
     const searchQuery = buildSearchQuery(query, options);
-    const translated = translateQuery(query);
+    const translated = query === undefined ? NO_QUERY : translateQuery(query);
     // The mirror's answer, or `undefined` when it is not ready, the query's
     // free-text term is over its match cap, or the query is one the mirror
     // cannot answer as arXiv does (#65) — such a query never falls back to it,
@@ -1385,7 +1477,7 @@ export class ArxivService {
   private async searchMirror(
     mirror: ReadyMirror,
     translated: MirrorQuery,
-    query: string,
+    query: string | undefined,
     effectiveQuery: string,
     options: SearchOptions,
     ctx: Context,
@@ -1410,6 +1502,9 @@ export class ArxivService {
         mirror,
         {
           ...(translated.matchExpr !== undefined && { matchExpr: translated.matchExpr }),
+          ...(translated.titleLengthBound !== undefined && {
+            titleLengthBound: translated.titleLengthBound,
+          }),
           categoryGroups,
           ...(published.from !== undefined && { publishedFrom: published.from }),
           ...(published.to !== undefined && { publishedTo: published.to }),
@@ -1930,17 +2025,19 @@ export class ArxivService {
       // 502 HTML, an edge 429 served as plain text — is classified by what the
       // status says it is instead of falling into the content-type branch below
       // and being surfaced as a non-retryable serialization failure. See #30.
+      // No error carries arXiv's response body: error data reaches the client.
       if (!response.ok) {
         // 5xx: arXiv treats 500/501 like service degradation, so we map all 5xx
         // to ServiceUnavailable for retry consistency (httpStatusToErrorCode
         // splits 500/501 → InternalError vs 502+ → ServiceUnavailable).
         // 429: RateLimited.
+        // 403: arXiv refusing this server, whatever the input — ServiceUnavailable
+        // `access_denied`, never replayed within the call (#124).
         // Other 4xx: InvalidRequest — permanent client error, no retry.
         if (response.status >= 500 && response.status < 600) {
           throw serviceUnavailable(`arXiv API returned HTTP ${response.status}`, {
             url,
             status: response.status,
-            body: text.slice(0, 500),
           });
         }
         if (response.status === 429) {
@@ -1950,7 +2047,6 @@ export class ArxivService {
           throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
             url,
             status: response.status,
-            body: text.slice(0, 500),
             ...(retryAfter !== null && { retryAfter }),
             cooldownAppliedMs,
             consecutiveRateLimits: this.consecutiveRateLimits,
@@ -1958,10 +2054,15 @@ export class ArxivService {
             retryable: true,
           });
         }
+        if (response.status === 403) {
+          throw serviceUnavailable(
+            "arXiv refused this server's request (HTTP 403 Forbidden); the input was not the cause",
+            { url, status: response.status, reason: 'access_denied' },
+          );
+        }
         throw invalidRequest(`arXiv API returned HTTP ${response.status}`, {
           url,
           status: response.status,
-          body: text.slice(0, 500),
           reason: 'invalid_request',
         });
       }
@@ -1991,7 +2092,6 @@ export class ArxivService {
           throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
             url,
             status: response.status,
-            body: text.slice(0, 500),
             cooldownAppliedMs,
             consecutiveRateLimits: this.consecutiveRateLimits,
             reason: 'rate_limited',
@@ -2004,7 +2104,6 @@ export class ArxivService {
         throw serializationError(`arXiv API returned unexpected content-type: ${contentType}`, {
           url,
           contentType,
-          body: text.slice(0, 500),
         });
       }
 
@@ -2231,11 +2330,12 @@ export class ArxivService {
    * `PdfTextExtractor` (the framework's `pdfParser`, lazy-loaded `unpdf`, in a
    * worker thread by default). Reports what it found as a `PdfRungOutcome`, so
    * the caller can tell "no artifact at all" (`absent`: arXiv answered a 4xx
-   * other than 429) from "a PDF with no text this tool can read" and report the
-   * one that happened. A 429 is not an absent artifact — it is the same throttle
-   * `fetchApi` classifies, so it is raised as `rate_limited` rather than
-   * collapsing into a `content_unavailable` that would tell the caller the
-   * paper has no full text.
+   * other than 403 and 429) from "a PDF with no text this tool can read" and
+   * report the one that happened. A 429 is not an absent artifact — it is the
+   * same throttle `fetchApi` classifies, so it is raised as `rate_limited` rather
+   * than collapsing into a `content_unavailable` that would tell the caller the
+   * paper has no full text. A 403 is arXiv refusing this server, so it is
+   * raised as `access_denied`, as `fetchApi` raises it (#124).
    *
    * A PDF the parser rejects (`data.reason` `pdf_text_extract_failed`: a damaged
    * or truncated file, an empty body, an HTML page in its place) is `unparseable`
@@ -2296,6 +2396,17 @@ export class ArxivService {
           reason: 'rate_limited',
           retryable: true,
         });
+      }
+      if (response.status === 403) {
+        throw serviceUnavailable(
+          `arXiv refused this server's PDF download for '${paper.id}' (HTTP 403 Forbidden); the paper ID was not the cause`,
+          {
+            paperId: paper.id,
+            url: paper.pdf_url,
+            status: response.status,
+            reason: 'access_denied',
+          },
+        );
       }
       return { kind: 'absent' };
     }

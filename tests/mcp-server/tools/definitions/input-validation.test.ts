@@ -16,12 +16,37 @@ import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-p
 // ---------------------------------------------------------------------------
 
 describe('arxivSearchPapers input validation', () => {
-  it('rejects empty query', () => {
-    expect(() => arxivSearchPapers.input.parse({ query: '' })).toThrow(/cannot be empty/i);
+  /** The one-of-four rejection a call with no query and no filter gets (#121). */
+  const NO_QUERY_OR_FILTER =
+    /Provide query, or at least one of category, submitted_from, submitted_to\./;
+
+  // Issue #121: a blank query reads as no query, which needs a filter beside it.
+  it('rejects an empty query with no filter', () => {
+    expect(() => arxivSearchPapers.input.parse({ query: '' })).toThrow(NO_QUERY_OR_FILTER);
   });
 
-  it('rejects whitespace-only query (trimmed to empty)', () => {
-    expect(() => arxivSearchPapers.input.parse({ query: '   ' })).toThrow(/cannot be empty/i);
+  it('rejects a whitespace-only query with no filter', () => {
+    expect(() => arxivSearchPapers.input.parse({ query: '   ' })).toThrow(NO_QUERY_OR_FILTER);
+  });
+
+  it('reads a blank query beside a filter as no query', () => {
+    for (const query of ['', '   ']) {
+      const input = arxivSearchPapers.input.parse({ query, category: 'cs.CL' });
+      expect(input.query, JSON.stringify(query)).toBeUndefined();
+      expect(input.category).toBe('cs.CL');
+    }
+  });
+
+  it('accepts a category or a submitted-date bound with no query', () => {
+    for (const filter of [
+      { category: 'q-bio.GN' },
+      { submitted_from: '2026-11-01' },
+      { submitted_to: '2026-11-30' },
+    ]) {
+      const input = arxivSearchPapers.input.parse(filter);
+      expect(input.query, JSON.stringify(filter)).toBeUndefined();
+      expect(input).toMatchObject(filter);
+    }
   });
 
   it('rejects query exceeding 1000 characters', () => {
@@ -46,19 +71,27 @@ describe('arxivSearchPapers input validation', () => {
     expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 0 })).toThrow();
   });
 
-  // Issue #51: a larger max_results serves 50 and names the next start instead
-  // of rejecting; the schema ceiling is the paging ceiling, 10,000.
-  it('accepts max_results up to 10000 and rejects 10001', () => {
-    expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 51 })).not.toThrow();
-    expect(() =>
-      arxivSearchPapers.input.parse({ query: 'test', max_results: 10_000 }),
-    ).not.toThrow();
-    expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 10_001 })).toThrow();
+  // Issues #51, #120: a larger max_results serves the 500-per-call cap and names
+  // the next start instead of rejecting, so the schema sets no ceiling.
+  it('accepts any integer max_results past the cap, 1e20 included', () => {
+    for (const max_results of [501, 10_000, 10_001, 1e20]) {
+      expect(
+        arxivSearchPapers.input.parse({ query: 'test', max_results }).max_results,
+        String(max_results),
+      ).toBe(max_results);
+    }
   });
 
-  it('accepts boundary max_results of 1 and 50', () => {
+  it('rejects a fractional max_results', () => {
+    expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 10.5 })).toThrow(
+      /expected int/,
+    );
+  });
+
+  it('accepts boundary max_results of 1, 50, and 500', () => {
     expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 1 })).not.toThrow();
     expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 50 })).not.toThrow();
+    expect(() => arxivSearchPapers.input.parse({ query: 'test', max_results: 500 })).not.toThrow();
   });
 
   it('rejects start exceeding 10000', () => {
@@ -121,8 +154,11 @@ describe('arxivSearchPapers input validation', () => {
     ).toThrow();
   });
 
-  it('rejects missing query field entirely', () => {
-    expect(() => arxivSearchPapers.input.parse({})).toThrow();
+  it('rejects a call with no query and no filter', () => {
+    expect(() => arxivSearchPapers.input.parse({})).toThrow(NO_QUERY_OR_FILTER);
+    expect(() =>
+      arxivSearchPapers.input.parse({ category: '', submitted_from: '', submitted_to: '' }),
+    ).toThrow(NO_QUERY_OR_FILTER);
   });
 
   it('accepts valid optional fields', () => {
@@ -235,8 +271,8 @@ describe('arxivGetMetadata input validation', () => {
     expect(() => arxivGetMetadata.input.parse({ paper_ids: [] })).toThrow();
   });
 
-  // Issue #51: past the 10-ID lookup cap the rest come back in remaining_ids;
-  // the schema ceiling is 100.
+  // Issues #51, #120: the schema ceiling is 100, and every ID under it is
+  // looked up in one call.
   it('accepts up to 100 IDs and rejects 101', () => {
     const ids = Array.from({ length: 101 }, (_, i) => `2401.${String(i).padStart(5, '0')}`);
     expect(() => arxivGetMetadata.input.parse({ paper_ids: ids.slice(0, 100) })).not.toThrow();

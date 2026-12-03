@@ -3,8 +3,11 @@
  * @module services/arxiv/paper-id.test
  */
 
-import { describe, expect, it } from 'vitest';
-import { normalizePaperId } from '@/services/arxiv/paper-id.js';
+import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
+import { normalizePaperId, paperIdForms, paperIdFromInput } from '@/services/arxiv/paper-id.js';
+import { type RecordedMetrics, recordMetrics } from '../../helpers/recorded-metrics.js';
 
 describe('normalizePaperId', () => {
   it('returns canonical IDs unchanged', () => {
@@ -141,6 +144,197 @@ describe('normalizePaperId', () => {
       expect(normalizePaperId(raw), JSON.stringify(raw)).toBeUndefined();
     }
   });
+
+  // A 100-ID id_list request carries every version suffix whole (#120).
+  it('takes a version of up to three digits and rejects a longer one', () => {
+    for (const id of ['1706.03762v999', 'hep-th/9901001v999', '1706.03762v10']) {
+      expect(normalizePaperId(id), id).toBe(id);
+    }
+    for (const raw of [
+      '1706.03762v1000',
+      'hep-th/9901001v1000',
+      `1706.03762v${'7'.repeat(1_000)}`,
+      `https://arxiv.org/abs/1706.03762v${'7'.repeat(1_000)}`,
+    ]) {
+      expect(normalizePaperId(raw), raw.slice(0, 40)).toBeUndefined();
+    }
+  });
+});
+
+describe('normalizePaperId — arXiv DOIs and ar5iv URLs (#122)', () => {
+  it('reads an arXiv DOI, bare, prefixed doi:, or as a doi.org link, in any case', () => {
+    for (const [raw, id] of [
+      ['10.48550/arXiv.1706.03762', '1706.03762'],
+      ['10.48550/ARXIV.1706.03762', '1706.03762'],
+      ['10.48550/arxiv.1706.03762', '1706.03762'],
+      ['doi:10.48550/arXiv.1706.03762', '1706.03762'],
+      ['DOI: 10.48550/arxiv.1706.03762', '1706.03762'],
+      ['https://doi.org/10.48550/arXiv.1706.03762', '1706.03762'],
+      ['http://dx.doi.org/10.48550/arXiv.1706.03762', '1706.03762'],
+      ['doi.org/10.48550/arXiv.1706.03762', '1706.03762'],
+      [' https://doi.org/10.48550/arXiv.2401.12345\n', '2401.12345'],
+      ['https://doi.org/10.48550/arXiv.hep-th/9901001', 'hep-th/9901001'],
+      ['HTTPS://DX.DOI.ORG/10.48550/ARXIV.HEP-TH/9901001', 'hep-th/9901001'],
+    ]) {
+      expect(normalizePaperId(raw as string), raw).toBe(id);
+    }
+  });
+
+  // DataCite registers unversioned IDs only: doi.org answers 404 for a version.
+  it('rejects a versioned DOI, a DOI holding no arXiv ID, and any other DOI', () => {
+    for (const raw of [
+      '10.48550/arXiv.1706.03762v7',
+      '10.48550/arXiv.1706.03762V7',
+      'https://doi.org/10.48550/arXiv.hep-th/9901001v1',
+      '10.48550/arXiv.2400.00001',
+      '10.48550/arXiv.1706.0376',
+      '10.48550/arXiv.hepth/9901001',
+      '10.48550/arXiv.',
+      '10.48550/1706.03762',
+      '10.5281/zenodo.123',
+      'doi:',
+      'https://doi.org/10.48550/arXiv.1706.03762?x=1',
+      'https://doi.org/10.48550/arXiv.1706.03762#x',
+      'https://example.org/10.48550/arXiv.1706.03762',
+      'arXiv:10.48550/arXiv.1706.03762',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
+  });
+
+  it('reads an ar5iv html or abs URL past a trailing slash, query, or fragment, keeping a version', () => {
+    for (const [raw, id] of [
+      ['https://ar5iv.labs.arxiv.org/html/1706.03762', '1706.03762'],
+      ['ar5iv.labs.arxiv.org/html/hep-th/9901001/', 'hep-th/9901001'],
+      ['ar5iv.org/abs/1706.03762', '1706.03762'],
+      ['https://ar5iv.org/html/1706.03762#S3', '1706.03762'],
+      ['http://ar5iv.labs.arxiv.org/abs/1706.03762?context=cs', '1706.03762'],
+      ['ar5iv.labs.arxiv.org/html/1706.03762v5', '1706.03762v5'],
+      ['HTTPS://AR5IV.LABS.ARXIV.ORG/HTML/1706.03762V5', '1706.03762v5'],
+      ['https://ar5iv.labs.arxiv.org/html/math.GT/0309136', 'math/0309136'],
+    ]) {
+      expect(normalizePaperId(raw as string), raw).toBe(id);
+    }
+  });
+
+  it('rejects another ar5iv path or host, and an ar5iv URL holding no arXiv ID', () => {
+    for (const raw of [
+      'https://ar5iv.labs.arxiv.org/pdf/1706.03762',
+      'https://ar5iv.labs.arxiv.org/1706.03762',
+      'https://www.ar5iv.org/html/1706.03762',
+      'https://example.org/html/1706.03762',
+      'https://ar5iv.labs.arxiv.org/html/1706.03762//',
+      'https://ar5iv.labs.arxiv.org/html/1706.03762.pdf',
+      'ar5iv.org/html/2400.00001',
+      'arXiv:ar5iv.org/html/1706.03762',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
+  });
+});
+
+describe('paperIdFromInput — the ARXIV_ACCEPT_DOI_AND_AR5IV_IDS switch (#122)', () => {
+  /** The counter every DOI or ar5iv input adds 1 to. */
+  const COUNTER = 'arxiv.paper_id.doi_or_ar5iv';
+  let metrics: RecordedMetrics;
+
+  beforeEach(() => {
+    metrics = recordMetrics();
+  });
+
+  afterEach(() => {
+    metrics.restore();
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  /** Read `raw` through the helper; return the ID and the info lines it logged. */
+  function read(raw: string) {
+    const ctx = createMockContext();
+    const id = paperIdFromInput(raw, ctx);
+    return { id, logged: (ctx.log as MockContextLogger).calls };
+  }
+
+  it('reads each DOI or ar5iv input with one info line and one count of its form', () => {
+    expect(read('https://doi.org/10.48550/arXiv.1706.03762')).toEqual({
+      id: '1706.03762',
+      logged: [
+        {
+          level: 'info',
+          msg: 'Paper ID read from an arXiv DOI or ar5iv URL',
+          data: {
+            form: 'doi',
+            input: 'https://doi.org/10.48550/arXiv.1706.03762',
+            paperId: '1706.03762',
+          },
+        },
+      ],
+    });
+    expect(read('ar5iv.org/abs/hep-th/9901001v2')).toEqual({
+      id: 'hep-th/9901001v2',
+      logged: [
+        {
+          level: 'info',
+          msg: 'Paper ID read from an arXiv DOI or ar5iv URL',
+          data: {
+            form: 'ar5iv',
+            input: 'ar5iv.org/abs/hep-th/9901001v2',
+            paperId: 'hep-th/9901001v2',
+          },
+        },
+      ],
+    });
+    expect(read('10.48550/arXiv.1706.03762').id).toBe('1706.03762');
+    expect(metrics.adds(COUNTER)).toEqual([
+      { value: 1, attributes: { form: 'doi' } },
+      { value: 1, attributes: { form: 'ar5iv' } },
+      { value: 1, attributes: { form: 'doi' } },
+    ]);
+  });
+
+  it('neither logs nor counts a bare ID, an arXiv: prefix, an arxiv.org URL, or a non-ID', () => {
+    expect(read('https://doi.org/10.48550/arXiv.1706.03762').logged).toHaveLength(1);
+    expect(metrics.adds(COUNTER)).toHaveLength(1);
+    for (const [raw, id] of [
+      ['1706.03762v7', '1706.03762v7'],
+      ['arXiv:1706.03762', '1706.03762'],
+      ['https://arxiv.org/abs/1706.03762', '1706.03762'],
+      ['10.48550/arXiv.1706.03762v7', undefined],
+      ['not an id', undefined],
+    ] as const) {
+      expect(read(raw), raw).toEqual({ id, logged: [] });
+    }
+    expect(metrics.adds(COUNTER)).toHaveLength(1);
+  });
+
+  it('names the DOI and ar5iv forms in the form list while on', () => {
+    const forms = paperIdForms();
+    expect(forms).toContain('"10.48550/arXiv.2401.12345"');
+    expect(forms).toContain('ar5iv.labs.arxiv.org');
+    expect(forms).toContain('"hep-th/9901001"');
+  });
+
+  it('reads neither form, logs and counts nothing, and lists neither form when off', () => {
+    expect(read('10.48550/arXiv.1706.03762').id).toBe('1706.03762');
+    expect(metrics.adds(COUNTER)).toHaveLength(1);
+    vi.stubEnv('ARXIV_ACCEPT_DOI_AND_AR5IV_IDS', 'false');
+    resetServerConfig();
+    expect(read('1706.03762')).toEqual({ id: '1706.03762', logged: [] });
+    for (const raw of [
+      '10.48550/arXiv.1706.03762',
+      'https://doi.org/10.48550/arXiv.hep-th/9901001',
+      'https://ar5iv.labs.arxiv.org/html/1706.03762',
+      'ar5iv.org/abs/1706.03762',
+    ]) {
+      expect(read(raw), raw).toEqual({ id: undefined, logged: [] });
+    }
+    expect(metrics.adds(COUNTER)).toHaveLength(1);
+    const forms = paperIdForms();
+    expect(forms).toContain('"hep-th/9901001"');
+    expect(forms).not.toContain('10.48550');
+    expect(forms).not.toContain('ar5iv');
+    expect(forms).not.toContain('DOI');
+  });
 });
 
 /**
@@ -198,5 +392,22 @@ describe('normalizePaperId cost on caller-sized input', { timeout: 30_000 }, () 
 
   it('keeps the trim and arXiv: prefix strip linear in input length', () => {
     expectLinear((size) => `arxiv:${' '.repeat(size)}x`);
+  });
+
+  // #122: the doi: prefix, the DOI's ID part, and the ar5iv URL path, each as one
+  // long line ending in a break and with breaks throughout.
+  it('keeps the doi: prefix match linear in input length', () => {
+    expectLinear((size) => `doi:${' '.repeat(size)}x\ny`);
+    expectLinear((size) => `doi:${'  \r\n'.repeat(size / 4)}x`);
+  });
+
+  it('keeps the arXiv DOI match linear in the length of its ID part', () => {
+    expectLinear((size) => `10.48550/arxiv.${'a'.repeat(size)}\ny`);
+    expectLinear((size) => `https://doi.org/10.48550/arxiv.${'  \r\n'.repeat(size / 4)}x`);
+  });
+
+  it('keeps the ar5iv URL match linear in the length of its path', () => {
+    expectLinear((size) => `https://ar5iv.labs.arxiv.org/html/${'a'.repeat(size)}\ny`);
+    expectLinear((size) => `ar5iv.org/abs/${'a/  \r\n'.repeat(size / 6)}x`);
   });
 });

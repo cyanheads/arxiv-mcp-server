@@ -1,7 +1,7 @@
 /**
  * @fileoverview Static arXiv category taxonomy (~155 categories), arXiv's
- * category equivalences (alias and subsumed-archive codes), and the subtree
- * expansions both search paths read.
+ * category equivalences (alias and subsumed-archive codes), and the case fold
+ * and subtree expansions both search paths read.
  * Source: arxiv.org taxonomy, last major addition: econ group (2017).
  * @module services/arxiv/categories
  */
@@ -319,6 +319,40 @@ export const SEARCHABLE_CATEGORY_CODES: ReadonlySet<string> = new Set([
   ...VALID_CATEGORY_CODES,
   ...SUBDIVIDED_ARCHIVES,
 ]);
+
+/**
+ * The taxonomy spelling of every searchable code and every prefix of one, keyed
+ * by its lowercase form. No two of them differ only in case, so each key has one
+ * spelling (issue #118).
+ */
+const CATEGORY_SPELLINGS: ReadonlyMap<string, string> = new Map(
+  [...SEARCHABLE_CATEGORY_CODES].flatMap((code) =>
+    Array.from({ length: code.length }, (_, n) => {
+      const prefix = code.slice(0, n + 1);
+      return [prefix.toLowerCase(), prefix] as const;
+    }),
+  ),
+);
+
+/**
+ * The taxonomy spelling of a category code written in any case, with surrounding
+ * whitespace trimmed: `cs.cl` → `cs.CL`, `CS` → `cs`, `cs.na` → `cs.NA`. A
+ * wildcard folds the part before its trailing `*` when that part begins some
+ * searchable code: `CS.*` → `cs.*`, `cs.n*` → `cs.N*`. `undefined` when no
+ * searchable code matches in any case (`zz.unknown`, a subsumed archive such as
+ * `CHAO-DYN`, `cs CL`), so the caller keeps the code as written. arXiv's own
+ * `cat:` matching ignores case, which is what lets both search paths read the
+ * folded code. See issue #118.
+ */
+export function foldCategoryCase(code: string): string | undefined {
+  const trimmed = code.trim();
+  if (trimmed.endsWith('*')) {
+    const spelled = CATEGORY_SPELLINGS.get(trimmed.slice(0, -1).toLowerCase());
+    return spelled === undefined ? undefined : `${spelled}*`;
+  }
+  const spelled = CATEGORY_SPELLINGS.get(trimmed.toLowerCase());
+  return spelled !== undefined && SEARCHABLE_CATEGORY_CODES.has(spelled) ? spelled : undefined;
+}
 
 /**
  * Concrete category codes a filter covers, as the mirror matches them. A leaf or

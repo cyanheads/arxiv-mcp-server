@@ -7,7 +7,11 @@
 import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { pdfParser } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
@@ -23,7 +27,11 @@ import {
   stripLatexmlNoise,
 } from '@/services/arxiv/arxiv-service.js';
 import { extractInThread, extractInWorker } from '@/services/arxiv/pdf-text.js';
-import { PaperMetadataSchema } from '@/services/arxiv/types.js';
+import { PaperMetadataSchema, type SearchOptions } from '@/services/arxiv/types.js';
+import { type RecordedMetrics, recordMetrics } from '../../helpers/recorded-metrics.js';
+
+/** `ARXIV_NORMALIZE_CATEGORY_CASE`, on as shipped; a test turns it off to pin the old behavior (#118). */
+const categoryCase = vi.hoisted(() => ({ normalize: true }));
 
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
@@ -32,6 +40,8 @@ vi.mock('@/config/server-config.js', () => ({
     contentTimeoutMs: 5000,
     apiTimeoutMs: 5000,
     readTimeoutMs: 50_000,
+    normalizeCategoryCase: categoryCase.normalize,
+    optionalQuery: true,
   }),
 }));
 
@@ -848,6 +858,86 @@ describe('ArxivService.search', () => {
     );
   });
 
+  // Issue #121: a search with no query sends its filter clauses alone, joined
+  // with AND and wrapped in nothing, and echoes that string.
+  it('sends the filter clauses alone, AND-joined, for a search with no query', async () => {
+    // Fresh Response per call — a shared one throws ERR_BODY_ALREADY_USED.
+    mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+    const ctx = createMockContext();
+    const service = getArxivService();
+    const window = 'submittedDate:[202611010000 TO 300001010000]';
+    const cases: [SearchOptions, string][] = [
+      [{ category: 'q-bio.GN' }, 'cat:q-bio.GN'],
+      [{ submittedFrom: '2026-11-01' }, window],
+      [{ category: 'q-bio.GN', submittedFrom: '2026-11-01' }, `cat:q-bio.GN AND ${window}`],
+      [{ category: 'cs' }, '(cat:cs* OR cat:math.NA OR cat:eess.SY)'],
+    ];
+
+    const echoes: string[] = [];
+    for (const [options] of cases) {
+      echoes.push((await service.search(undefined, options, ctx)).effective_query);
+    }
+
+    const sent = mockFetch.mock.calls.map(([url]) => new URL(String(url)));
+    expect(sent.map((url) => url.hostname)).toEqual(cases.map(() => 'export.arxiv.org'));
+    expect(sent.map((url) => url.searchParams.get('search_query'))).toEqual(
+      cases.map(([, wire]) => wire),
+    );
+    expect(echoes).toEqual(cases.map(([, wire]) => wire));
+  });
+
+  it('replays a no-query effective_query to the identical wire query', async () => {
+    mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+    const ctx = createMockContext();
+    const service = getArxivService();
+
+    const first = await service.search(
+      undefined,
+      { category: 'q-bio.GN', submittedFrom: '2026-11-01' },
+      ctx,
+    );
+    await service.search(first.effective_query, {}, ctx);
+
+    const [original, replayed] = mockFetch.mock.calls.map(([url]) =>
+      new URL(String(url)).searchParams.get('search_query'),
+    );
+    expect(original).toBe('cat:q-bio.GN AND submittedDate:[202611010000 TO 300001010000]');
+    expect(replayed).toBe(original);
+  });
+
+  it('serves arxiv_search_papers on a category and date window alone, on both surfaces', async () => {
+    mockFetch.mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+    const result = await runToolContract(arxivSearchPapers, {
+      category: 'q-bio.GN',
+      submitted_from: '2026-11-01',
+      sort_by: 'submitted',
+      max_results: 10,
+    } as never);
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+    expect(url.hostname).toBe('export.arxiv.org');
+    const effective = 'cat:q-bio.GN AND submittedDate:[202611010000 TO 300001010000]';
+    expect(Object.fromEntries(url.searchParams)).toStrictEqual({
+      search_query: effective,
+      start: '0',
+      max_results: '10',
+      sortBy: 'submittedDate',
+      sortOrder: 'descending',
+    });
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: effective,
+      totalFound: 1,
+      papers: [expect.objectContaining({ id: '2401.12345v1' })],
+    });
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain(`**Query:** \`${effective}\``);
+    expect(text).toContain('2401.12345v1');
+  });
+
   // Issue #32: a bare archive code has to reach the whole subtree. `cat:astro-ph`
   // alone is only the 105,380 legacy flat papers, not the 388,854-paper archive.
   it('wildcards a bare archive code to its subtree', async () => {
@@ -987,6 +1077,198 @@ describe('ArxivService.search', () => {
       /Unknown arXiv category 'foo\.BAR'/,
     );
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  // Issue #118: arXiv's cat: ignores case (cat:cs.cl, cat:CS.CL, and cat:cs.CL
+  // total 127,055 each), so a code in another case is read as its taxonomy
+  // spelling before the category check and the query build, and takes the
+  // archive and alias expansion the canonical code gets.
+  describe('category codes in another case (#118)', () => {
+    const COUNTER = 'arxiv.category_code.folded';
+    const LOG_LINE = 'Category code read as its taxonomy spelling';
+    let metrics: RecordedMetrics;
+
+    beforeEach(() => {
+      metrics = recordMetrics();
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+    });
+
+    afterEach(() => {
+      metrics.restore();
+      categoryCase.normalize = true;
+    });
+
+    /** Search on the live path: the `search_query` sent, the echo, and the info lines logged. */
+    async function searched(query: string | undefined, options: SearchOptions = {}) {
+      const ctx = createMockContext();
+      const result = await getArxivService().search(query, options, ctx);
+      const sent = new URL(String(mockFetch.mock.calls.at(-1)?.[0])).searchParams.get(
+        'search_query',
+      );
+      const logged = (ctx.log as MockContextLogger).calls.filter((c) => c.level === 'info');
+      return { echo: result.effective_query, logged, sent };
+    }
+
+    it.each([
+      ['cat:cs.cl', 'cat:cs.CL'],
+      ['cat:CS.CL', 'cat:cs.CL'],
+      ['cat:"cs.cl"', 'cat:cs.CL'],
+      ['CAT:Cs.Cl', 'cat:cs.CL'],
+      ['cat:CS', '(cat:cs* OR cat:math.NA OR cat:eess.SY)'],
+      ['cat:ASTRO-PH', 'cat:astro-ph*'],
+      ['cat:cs.na', 'cat:math.NA'],
+      ['cat:CS.*', '(cat:cs.* OR cat:math.NA OR cat:eess.SY)'],
+      ['cat:cs.n*', '(cat:cs.N* OR cat:math.NA)'],
+      [
+        'ti:attention AND (cat:cs.lg OR cat:STAT.ml)',
+        'ti:attention AND (cat:cs.LG OR cat:stat.ML)',
+      ],
+    ])('sends %s to arXiv as %s and echoes it', async (query, wire) => {
+      const { echo, sent } = await searched(query);
+      expect(sent).toBe(wire);
+      expect(echo).toBe(wire);
+    });
+
+    it.each([
+      ['cs.cl', '(transformer) AND cat:cs.CL'],
+      [' cs.CL ', '(transformer) AND cat:cs.CL'],
+      ['CS', '(transformer) AND (cat:cs* OR cat:math.NA OR cat:eess.SY)'],
+      ['CS.NA', '(transformer) AND cat:math.NA'],
+    ])('accepts category %j as its taxonomy spelling', async (category, wire) => {
+      const { echo, sent } = await searched('transformer', { category });
+      expect(sent).toBe(wire);
+      expect(echo).toBe(wire);
+    });
+
+    // A search with no query (#121) folds its category option alone.
+    it.each([
+      ['CS.CL', 'cat:cs.CL', 'cs.CL'],
+      ['CS', '(cat:cs* OR cat:math.NA OR cat:eess.SY)', 'cs'],
+    ])(
+      'serves category %j with no query as %s, logging and counting the fold once',
+      async (category, wire, searchedCode) => {
+        const { echo, logged, sent } = await searched(undefined, { category });
+        expect(sent).toBe(wire);
+        expect(echo).toBe(wire);
+        expect(logged).toEqual([
+          {
+            level: 'info',
+            msg: LOG_LINE,
+            data: { input: 'category', written: category, searched: searchedCode },
+          },
+        ]);
+        expect(metrics.adds(COUNTER)).toEqual([{ value: 1, attributes: { input: 'category' } }]);
+      },
+    );
+
+    it('carries the folded category to both tool surfaces', async () => {
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'transformer',
+        category: 'CS.cl',
+      } as never);
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: '(transformer) AND cat:cs.CL',
+      });
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      expect(text).toContain('(transformer) AND cat:cs.CL');
+      expect(text).not.toContain('CS.cl');
+    });
+
+    it('still rejects a category no searchable code matches in any case, naming it as written', async () => {
+      for (const category of ['zz.unknown', 'cs.', 'CS.*', '__proto__', 'constructor']) {
+        await expect(
+          getArxivService().search('transformer', { category }, createMockContext()),
+        ).rejects.toMatchObject({ data: { reason: 'unknown_category', category } });
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(metrics.adds(COUNTER)).toEqual([]);
+    });
+
+    it('sends a cat: operand naming no searchable code as written', async () => {
+      for (const [query, wire] of [
+        ['cat:zz.unknown', 'cat:zz.unknown'],
+        // A subsumed archive keeps its literal meaning (#99).
+        ['cat:CHAO-DYN', 'cat:CHAO-DYN'],
+        ['cat:zz*', 'cat:zz*'],
+      ] as const) {
+        expect((await searched(query)).sent).toBe(wire);
+      }
+      expect(metrics.adds(COUNTER)).toEqual([]);
+    });
+
+    it('keeps the echo of a query already in taxonomy spelling byte for byte', async () => {
+      for (const [query, wire] of [
+        ['cat:cs.CL', 'cat:cs.CL'],
+        ['CAT:cs.CL', 'cat:cs.CL'],
+        ['cat:cs', '(cat:cs* OR cat:math.NA OR cat:eess.SY)'],
+        ['cat:cs.N*', '(cat:cs.N* OR cat:math.NA)'],
+        // A cat: inside a quoted phrase is a term, not an operand.
+        ['ti:"cat:cs.cl is a term"', 'ti:"cat:cs.cl is a term"'],
+      ] as const) {
+        const { echo, logged, sent } = await searched(query);
+        expect(sent).toBe(wire);
+        expect(echo).toBe(wire);
+        expect(logged).toEqual([]);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(5);
+      expect(metrics.adds(COUNTER)).toEqual([]);
+    });
+
+    it('logs and counts each respelled code once, and nothing for a code already canonical', async () => {
+      const { logged } = await searched('cat:cs.cl OR cat:CS.* OR cat:math.AG', {
+        category: 'Q-BIO',
+      });
+      expect(logged).toEqual([
+        {
+          level: 'info',
+          msg: LOG_LINE,
+          data: { input: 'category', written: 'Q-BIO', searched: 'q-bio' },
+        },
+        {
+          level: 'info',
+          msg: LOG_LINE,
+          data: { input: 'query', written: 'cs.cl', searched: 'cs.CL' },
+        },
+        {
+          level: 'info',
+          msg: LOG_LINE,
+          data: { input: 'query', written: 'CS.*', searched: 'cs.*' },
+        },
+      ]);
+      expect(metrics.adds(COUNTER)).toEqual([
+        { value: 1, attributes: { input: 'category' } },
+        { value: 1, attributes: { input: 'query' } },
+        { value: 1, attributes: { input: 'query' } },
+      ]);
+    });
+
+    it('with ARXIV_NORMALIZE_CATEGORY_CASE=false, reads every code as written', async () => {
+      categoryCase.normalize = false;
+      for (const [query, wire] of [
+        ['cat:cs.cl', 'cat:cs.cl'],
+        ['cat:"cs.cl"', 'cat:cs.cl'],
+        ['cat:CS', 'cat:CS'],
+        ['cat:ASTRO-PH', 'cat:ASTRO-PH'],
+        ['cat:cs.na', 'cat:cs.na'],
+        ['cat:CS.*', 'cat:CS.*'],
+        ['cat:cs.n*', 'cat:cs.n*'],
+      ] as const) {
+        const { echo, logged, sent } = await searched(query);
+        expect(sent).toBe(wire);
+        expect(echo).toBe(wire);
+        expect(logged).toEqual([]);
+      }
+      for (const category of ['cs.cl', ' cs.CL ', 'CS']) {
+        await expect(
+          getArxivService().search('transformer', { category }, createMockContext()),
+        ).rejects.toMatchObject({ data: { reason: 'unknown_category', category } });
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(7);
+      expect(metrics.adds(COUNTER)).toEqual([]);
+    });
   });
 
   it('fails fast on "Rate exceeded" plain-text response without retrying', async () => {
@@ -1215,10 +1497,10 @@ describe('ArxivService.search', () => {
     // a single shape. Pre-fix, the 200 path emitted only {url}. The recovery
     // hint is filled at the tool/resource boundary from the declared errors[]
     // contract, not in the service, so this check covers service-level parity only.
+    // Neither carries arXiv's response body: error data reaches the client.
     const expectedKeys = new Set([
       'url',
       'status',
-      'body',
       'cooldownAppliedMs',
       'consecutiveRateLimits',
       'reason',
@@ -1242,6 +1524,7 @@ describe('ArxivService.search', () => {
     for (const key of expectedKeys) {
       expect(data200, `200 path missing ${key}`).toHaveProperty(key);
     }
+    expect(data200).not.toHaveProperty('body');
     expect(data200.status).toBe(200);
 
     // Reset service so the counter starts fresh
@@ -1267,6 +1550,7 @@ describe('ArxivService.search', () => {
     for (const key of expectedKeys) {
       expect(data429, `429 path missing ${key}`).toHaveProperty(key);
     }
+    expect(data429).not.toHaveProperty('body');
     expect(data429.status).toBe(429);
     expect(data429.retryAfter).toBe('4');
   });
@@ -3931,6 +4215,51 @@ describe('HTML cleaning passes', { timeout: 30_000 }, () => {
     expectLinear('alttext=x ', (s) => collapseMathML(`<math ${s}></math>`));
     expectLinear('alttext="x ', (s) => collapseMathML(`<math ${s}></math>`));
   });
+
+  it('reads an alttext fallback inside the quote that opened it, every reference decoded (#119)', () => {
+    const alt = (attribute: string) => collapseMathML(`<math ${attribute}><mrow></mrow></math>`);
+
+    expect(alt(`alttext="f'(x) = 0"`)).toBe("$f'(x) = 0$");
+    expect(alt('alttext="x = &quot;a&quot;"')).toBe('$x = "a"$');
+    expect(alt(`alttext='say "hi"'`)).toBe('$say "hi"$');
+    expect(alt('alttext="a&lt;b&amp;c"')).toBe('$a<b&c$');
+    expect(alt('alttext="&#39;&#x3bb;" display="block"')).toBe("$$'λ$$");
+    // One pass: a reference spelled out as text stays a reference.
+    expect(alt('alttext="&amp;lt;"')).toBe('$&lt;$');
+    expect(alt('alttext="a&constructor;b"')).toBe('$a&constructor;b$');
+  });
+
+  it('prefers an x-tex annotation, even an empty one, over the alttext (#119)', () => {
+    const math = (inner: string) => collapseMathML(`<math alttext="alt">${inner}</math>`);
+
+    expect(math('<annotation encoding="application/x-tex">ann</annotation>')).toBe('$ann$');
+    expect(math('<annotation encoding="application/x-tex"></annotation>')).toBe('');
+  });
+
+  it('keeps the alttext read linear on a quote left open before a run of the other quote (#119)', () => {
+    expectLinear("'", (s) => collapseMathML(`<math alttext="${s}><mrow></mrow></math>`));
+    expectLinear('"', (s) => collapseMathML(`<math alttext='${s}><mrow></mrow></math>`));
+    expectLinear(`<math alttext="'''>x</math>`, collapseMathML);
+  }, 0);
+
+  it('keeps the outline title tag scan linear over headings holding tag-like runs (#119)', () => {
+    /** Headings back to back, each holding `run` repeated to just under the source cap. */
+    const headings = (run: string) =>
+      `<h2 class="ltx_title ltx_title_section">${run.repeat(Math.floor(3_900 / run.length))}</h2>`;
+    expectLinear(headings('<a '), buildOutline);
+    expectLinear(headings('<a b="'), buildOutline);
+    expectLinear(headings('$p<q + 1$ when $r>0$ '), buildOutline);
+    expectLinear(
+      `<h2 class="ltx_title ltx_title_section"><a${' b="c"'.repeat(640)}</h2>`,
+      buildOutline,
+    );
+    // One long line ending in a break, and breaks throughout.
+    expectLinear(
+      `<h2 class="ltx_title ltx_title_section"><a b="${'x'.repeat(3_850)}\ny</h2>`,
+      buildOutline,
+    );
+    expectLinear(headings('<a  \r\n'), buildOutline);
+  }, 0);
 });
 
 describe('isConversionFailurePage', { timeout: 30_000 }, () => {
@@ -4237,6 +4566,36 @@ describe('buildOutline', () => {
     expect(buildOutline(body).entries.map((e) => e.title)).toEqual([
       '2 The regime $0<h<1$',
       '3 Bounds with $a<b$ and $c>d$',
+    ]);
+  });
+
+  it('keeps TeX between a < and a later > whose span is no tag LaTeXML writes (#119)', () => {
+    const body =
+      heading(2, 'Bounds for $p<q + 1$ when $r>0$') + heading(2, 'Order $a<b c>d$ and $x<y=z>w$');
+
+    expect(buildOutline(body).entries.map((e) => e.title)).toEqual([
+      'Bounds for $p<q + 1$ when $r>0$',
+      'Order $a<b c>d$ and $x<y=z>w$',
+    ]);
+  });
+
+  it('still drops the tags LaTeXML writes in a heading, every attribute name="value" (#119)', () => {
+    const body = heading(
+      2,
+      '<span class="ltx_tag ltx_tag_section">2 </span>Results <a href="#bib.bib1">[1]</a><br class="ltx_break"/>',
+    );
+
+    expect(buildOutline(body).entries.map((e) => e.title)).toEqual(['2 Results [1]']);
+  });
+
+  it('decodes only the six named references it knows, never an object property (#119)', () => {
+    const body =
+      heading(2, 'A &constructor; B &toString; C') +
+      heading(2, 'D &hasOwnProperty; &__proto__; &amp;');
+
+    expect(buildOutline(body).entries.map((e) => e.title)).toEqual([
+      'A &constructor; B &toString; C',
+      'D &hasOwnProperty; &__proto__; &',
     ]);
   });
 });

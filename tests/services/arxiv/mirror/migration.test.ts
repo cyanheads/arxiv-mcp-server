@@ -5,8 +5,8 @@
  * the v3→v4 junction backfill and date-index rebuild (issue #78), the v4→v5
  * repair of the quote references a pre-v5 harvester stored (issue #88) and its
  * redefinition of the junction's paper_id index (issue #85), the v5→v6
- * conversion of the TeX a pre-v6 harvester stored (issue #89), the v7→v8 FTS
- * rebuild a v3–v7 file runs once (issues #100, #106, #107),
+ * conversion of the TeX a pre-v6 harvester stored (issue #89), the v8→v9 FTS
+ * rebuild a v3–v8 file runs once (issues #100, #106, #107, #112),
  * the one-writer guard on migrating and creating a file (issue #71),
  * sort-order correctness (issue #18), and index-backed category COUNT
  * (issue #19).
@@ -23,6 +23,7 @@ import { gunzipSync } from 'node:zlib';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseListRecords } from '@/services/arxiv/mirror/harvester.js';
+import { translateQuery } from '@/services/arxiv/mirror/query.js';
 import {
   MIRROR_PAPER_ID_INDEX,
   MIRROR_PRAGMA_STATEMENTS,
@@ -33,11 +34,25 @@ import {
 } from '@/services/arxiv/mirror/schema.js';
 import { MirrorStore, normalizeDateToIso, rawToRow } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
+import { shielded } from '../../../helpers/author-shield.js';
 import { PRE_V7_FTS_STATEMENTS } from '../../../helpers/pre-v7-fts-statements.js';
 import { V7_FTS_STATEMENTS } from '../../../helpers/v7-fts-statements.js';
+import { V8_FTS_STATEMENTS } from '../../../helpers/v8-fts-statements.js';
 
 /** What the author fold writes for `-` (U+E000, invisible), so a hyphenated name is one word (#106). */
 const PUA_HYPHEN = String.fromCharCode(0xe000);
+
+/** `authors:"<value>"` as v9 indexes `value`, already folded: the stem shield after each letter Porter strips (#112). */
+const shieldedAuthor = (folded: string): string => `authors:"${shielded(folded)}"`;
+
+/** The FTS expression `query` translates to on the mirror; throws when it goes live. */
+const matchExprOf = (query: string): string => {
+  const translated = translateQuery(query);
+  if (translated.route === 'live' || translated.matchExpr === undefined) {
+    throw new Error(`${query} reaches no FTS expression`);
+  }
+  return translated.matchExpr;
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2101,16 +2116,16 @@ describe('v5→v6 migration (#89)', () => {
       version: MIRROR_SCHEMA_VERSION,
     });
 
-    // The index holds the converted text: diacritic folding meets both spellings.
-    expect(await ftsCount('authors:barragan')).toBe(2_400);
-    expect(await ftsCount('authors:"Barragán"')).toBe(2_400);
+    // The index holds the converted text: the author fold meets both spellings.
+    expect(await ftsCount(matchExprOf('au:barragan'))).toBe(2_400);
+    expect(await ftsCount(matchExprOf('au:Barragán'))).toBe(2_400);
     expect(await ftsCount('title:"Smør-re-brød"')).toBe(4_000);
     expect(await ftsCount('abstract:"3300-9700 Å"')).toBe(1_714);
     const opened = await MirrorStore.openReader(dbPath);
     if (opened.status !== 'open') throw new Error(`expected an open store, got ${opened.status}`);
     expect(
       opened.store.search({
-        matchExpr: 'authors:barragan',
+        matchExpr: shieldedAuthor('barragan'),
         limit: 1,
         offset: 0,
         sortBy: 'published',
@@ -2303,13 +2318,14 @@ describe('v5→v6 migration (#89)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// v7 → v8 migration (issues #106, #107) — the FTS index splits every column at
-// `-` and folds `authors` as arXiv's author search reads it, a hyphenated name
-// kept one word. A v3–v6 file, whose index v7 never rebuilt (issue #100), runs
-// the same one rebuild.
+// v8 → v9 migration (issue #112) — the FTS index stems words with Porter, as
+// arXiv's title, abstract, and all-fields search does, and shields each author
+// token from it. A v3–v7 file, whose index v8 rebuilt to split every column at
+// `-` and fold `authors` as arXiv's author search reads it (issues #100, #106,
+// #107), runs the same one rebuild.
 // ---------------------------------------------------------------------------
 
-describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file runs', () => {
+describe('v8→v9 migration (#106, #107, #112), the one FTS rebuild a v3–v8 file runs', () => {
   let dir: string;
   let dbPath: string;
 
@@ -2324,14 +2340,20 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
 
   type Row = Record<string, string | number | null>;
   /** The version of the writer a fixture file comes from: v6 stands for v3–v6. */
-  type FixtureVersion = 6 | 7;
+  type FixtureVersion = 6 | 7 | 8;
+  const FIXTURE_VERSIONS = [6, 7, 8] as const;
   const LAPSED = '2000-01-01T00:00:00.000Z';
   const PAPERS = 12_000;
 
-  /** The FTS index each fixture's writer defines: v3–v6 index `authors` as stored, v7 folds #100's letters. */
+  /**
+   * The FTS index each fixture's writer defines: v3–v6 index `authors` as
+   * stored, v7 folds #100's letters, v8 folds arXiv's author spellings and
+   * splits every column at `-`, stemming nothing.
+   */
   const FTS_STATEMENTS_OF: Record<FixtureVersion, readonly string[]> = {
     6: PRE_V7_FTS_STATEMENTS,
     7: V7_FTS_STATEMENTS,
+    8: V8_FTS_STATEMENTS,
   };
 
   /**
@@ -2339,9 +2361,10 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
    * through v5, that version's FTS index, rows written with raw SQL through its
    * triggers, one junction row each, and its schema_version. Of every four
    * papers, the authors of one hold `Tworzydło` and `Atılgan`, of the next
-   * `Tworzydlo`, of the next `Mueller` and `Kjærgaard`, and of the last
-   * `Jarillo-Herrero`; every 6th title holds `Łojasiewicz`, and the third of
-   * every six `Reed-Muller`.
+   * `Tworzydlo` and `Williams`, of the next `Mueller` and `Kjærgaard`, and of
+   * the last `Jarillo-Herrero` and `William`; every 6th title holds
+   * `Łojasiewicz`, the first of every six `twisted`, and the third
+   * `Reed-Muller`.
    */
   async function buildDb(version: FixtureVersion, count: number): Promise<void> {
     const { Database } = await import('bun:sqlite');
@@ -2364,10 +2387,12 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
                           published, updated, latest_version, comment, journal_ref, doi)
        SELECT printf('2401.%05d', i), '1',
               'Paper ' || i || CASE i % 6 WHEN 0 THEN ' on Łojasiewicz gradients'
+                                          WHEN 1 THEN ' on twisted bilayers'
                                           WHEN 3 THEN ' on Reed-Muller codes' ELSE '' END,
-              CASE i % 4 WHEN 0 THEN 'J. Tworzydło and Y. C. Atılgan' WHEN 1 THEN 'J. Tworzydlo'
+              CASE i % 4 WHEN 0 THEN 'J. Tworzydło and Y. C. Atılgan'
+                         WHEN 1 THEN 'J. Tworzydlo and R. Williams'
                          WHEN 2 THEN 'Hans Mueller and Morten Kjærgaard'
-                         ELSE 'P. Jarillo-Herrero' END,
+                         ELSE 'P. Jarillo-Herrero and A. William' END,
               'Abstract ' || i, 'cs.LG', 'cs.LG',
               '2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000Z',
               CASE WHEN i % 2 = 0 THEN '12 pages' END, NULL, NULL
@@ -2385,21 +2410,34 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
    * papers of a {@link PAPERS}-paper fixture each version's index answers it
    * with: v3–v6 index `authors` as stored, v7 folds #100's letters, and v8
    * also folds arXiv's German and Scandinavian pairs and splits every column at
-   * `-`, but keeps a hyphenated author name one token (`-` as U+E000).
+   * `-`, but keeps a hyphenated author name one token (`-` as U+E000). v9 stems
+   * every column with Porter, the probe as well, and writes U+E001 after each
+   * author letter Porter can strip, so only a shielded probe meets an author.
    */
-  const PROBES: Record<string, Record<FixtureVersion | 8, number>> = {
-    'authors:"Tworzydło"': { 6: 3_000, 7: 0, 8: 0 },
-    'authors:"Tworzydlo"': { 6: 3_000, 7: 6_000, 8: 6_000 },
-    'authors:"Atilgan"': { 6: 0, 7: 3_000, 8: 3_000 },
-    'authors:"Mueller"': { 6: 3_000, 7: 3_000, 8: 0 },
-    'authors:"Muller"': { 6: 0, 7: 0, 8: 3_000 },
-    'authors:"Kjargard"': { 6: 0, 7: 0, 8: 3_000 },
-    'authors:"Jarillo-Herrero"': { 6: 3_000, 7: 3_000, 8: 0 },
-    [`authors:"jarillo${PUA_HYPHEN}herrero"`]: { 6: 0, 7: 0, 8: 3_000 },
-    'title:"Muller"': { 6: 0, 7: 0, 8: 2_000 },
+  const PROBES: Record<string, Record<FixtureVersion | 9, number>> = {
+    'authors:"Tworzydło"': { 6: 3_000, 7: 0, 8: 0, 9: 0 },
+    'authors:"Tworzydlo"': { 6: 3_000, 7: 6_000, 8: 6_000, 9: 0 },
+    [shieldedAuthor('tworzydlo')]: { 6: 0, 7: 0, 8: 0, 9: 6_000 },
+    'authors:"Atilgan"': { 6: 0, 7: 3_000, 8: 3_000, 9: 0 },
+    [shieldedAuthor('atilgan')]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
+    'authors:"Mueller"': { 6: 3_000, 7: 3_000, 8: 0, 9: 0 },
+    'authors:"Muller"': { 6: 0, 7: 0, 8: 3_000, 9: 0 },
+    [shieldedAuthor('muller')]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
+    'authors:"Kjargard"': { 6: 0, 7: 0, 8: 3_000, 9: 0 },
+    [shieldedAuthor('kjargard')]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
+    'authors:"Jarillo-Herrero"': { 6: 3_000, 7: 3_000, 8: 0, 9: 0 },
+    [`authors:"jarillo${PUA_HYPHEN}herrero"`]: { 6: 0, 7: 0, 8: 3_000, 9: 0 },
+    [shieldedAuthor(`jarillo${PUA_HYPHEN}herrero`)]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
+    'title:"Muller"': { 6: 0, 7: 0, 8: 2_000, 9: 2_000 },
     // Titles keep their letters, as arXiv's title search does.
-    'title:"Łojasiewicz"': { 6: 2_000, 7: 2_000, 8: 2_000 },
-    'title:"Lojasiewicz"': { 6: 0, 7: 0, 8: 0 },
+    'title:"Łojasiewicz"': { 6: 2_000, 7: 2_000, 8: 2_000, 9: 2_000 },
+    'title:"Lojasiewicz"': { 6: 0, 7: 0, 8: 0, 9: 0 },
+    // #112: a title word meets its other inflections from v9, as arXiv's title search does.
+    'title:twisting': { 6: 0, 7: 0, 8: 0, 9: 2_000 },
+    // An author name never does: `Williams` and `William` stay apart.
+    'authors:"Williams"': { 6: 3_000, 7: 3_000, 8: 3_000, 9: 0 },
+    [shieldedAuthor('williams')]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
+    [shieldedAuthor('william')]: { 6: 0, 7: 0, 8: 0, 9: 3_000 },
   };
 
   /** What each of {@link PROBES} answers on the file now. */
@@ -2410,7 +2448,7 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
   }
 
   /** What each of {@link PROBES} answers on a full-size fixture with `version`'s index. */
-  const probesOf = (version: FixtureVersion | 8) =>
+  const probesOf = (version: FixtureVersion | 9) =>
     Object.fromEntries(Object.entries(PROBES).map(([matchExpr, n]) => [matchExpr, n[version]]));
 
   async function rows(): Promise<{ junction: Row[]; papers: Row[] }> {
@@ -2551,7 +2589,7 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
     content: { status: 'ok' },
   };
 
-  it.each([6, 7] as const)(
+  it.each(FIXTURE_VERSIONS)(
     'starts from a v%i file whose index holds each name as that version spells it',
     async (version) => {
       await buildDb(version, PAPERS);
@@ -2560,8 +2598,8 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
     },
   );
 
-  it.each([6, 7] as const)(
-    'refills a v%i file’s index as v8 defines it, one 5,000-row window per lease renewal, and leaves every row byte for byte',
+  it.each(FIXTURE_VERSIONS)(
+    'refills a v%i file’s index as v9 defines it, one 5,000-row window per lease renewal, and leaves every row byte for byte',
     async (version) => {
       await buildDb(version, PAPERS);
       await recordRenewals();
@@ -2574,9 +2612,9 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
 
       // One rebuild, whichever version the file records.
       expect(lines).toEqual([
-        'mirror migration v7→v8 (fts rebuild): 5000/12000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 10000/12000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 12000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 5000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 10000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 12000/12000 rows\n',
       ]);
       // The drop and recreate, then each window, commit under the lease: a renewal apiece.
       expect(await renewals()).toEqual([0, 5_000, 10_000, 12_000]);
@@ -2586,9 +2624,9 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
         ftsIntegrity: 'ok',
         integrity: [{ integrity_check: 'ok' }],
         leases: [],
-        version: 8,
+        version: 9,
       });
-      expect(await probed()).toEqual(probesOf(8));
+      expect(await probed()).toEqual(probesOf(9));
 
       const freshPath = join(dir, 'fresh.db');
       (await MirrorStore.open(freshPath)).close();
@@ -2605,10 +2643,14 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
           sortOrder: 'ascending',
         }).total;
       expect(
-        ['authors:"Atilgan"', 'authors:"Tworzydlo"', 'authors:"Kjargard"', 'title:"Muller"'].map(
-          search,
+        ['au:Atilgan', 'au:Tworzydlo', 'au:Kjargard', 'ti:Muller'].map((q) =>
+          search(matchExprOf(q)),
         ),
       ).toEqual([3_000, 6_000, 3_000, 2_000]);
+      // #112: `ti:twisting` meets the `twisted` titles; `au:Williams` and `au:William` stay apart.
+      expect(
+        ['ti:twisting', 'au:Williams', 'au:William'].map((q) => search(matchExprOf(q))),
+      ).toEqual([2_000, 3_000, 3_000]);
       opened.store.close();
     },
   );
@@ -2618,10 +2660,10 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
       (await MirrorStore.open(dbPath)).close();
     });
     expect(lines).toEqual([]);
-    expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', leases: [], version: 8 });
+    expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', leases: [], version: 9 });
   });
 
-  it('rebuilds the index once, as v8 defines it, on a file below v3', async () => {
+  it('rebuilds the index once, as v9 defines it, on a file below v3', async () => {
     const store = await MirrorStore.open(dbPath);
     store.applyBatch(
       [
@@ -2655,16 +2697,16 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
       (await MirrorStore.open(dbPath)).close();
     });
 
-    // The v3 step builds the index as v8 defines it, so the v8 step does not run.
+    // The v3 step builds the index as v9 defines it, so the v9 step does not run.
     expect(lines).toEqual(['mirror migration v2→v3 (fts rebuild): 2/2 rows\n']);
-    expect(await indexed('authors:"Tworzydlo"')).toBe(2);
-    expect(await indexed('authors:"Muller"')).toBe(1);
+    expect(await indexed(shieldedAuthor('tworzydlo'))).toBe(2);
+    expect(await indexed(shieldedAuthor('muller'))).toBe(1);
     expect(await indexed('title:"Muller"')).toBe(1);
     expect(await indexed('comment:"ICML"')).toBe(1);
-    expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', leases: [], version: 8 });
+    expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', leases: [], version: 9 });
   });
 
-  it.each([6, 7] as const)(
+  it.each(FIXTURE_VERSIONS)(
     'restarts the refill of a v%i file from the top after an interruption',
     async (version) => {
       await buildDb(version, PAPERS);
@@ -2681,13 +2723,14 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
         code: JsonRpcErrorCode.Conflict,
         data: { reason: 'migration_lease_lost', holderPid: 4242 },
       });
-      expect(stopped).toEqual(['mirror migration v7→v8 (fts rebuild): 5000/12000 rows\n']);
+      expect(stopped).toEqual(['mirror migration v8→v9 (fts rebuild): 5000/12000 rows\n']);
       expect(await renewals()).toEqual([0, 5_000]);
       // The version the file records stays its own, so the next writer open repeats the step.
       expect(await fileState()).toMatchObject({ leases: ['another-writer'], version });
-      // Half an index, as v8 defines it: the first window's papers only.
-      expect(await indexed('authors:"Tworzydlo"')).toBe(2_500);
-      expect(await indexed('authors:"Muller"')).toBe(1_250);
+      // Half an index, as v9 defines it: the first window's papers only.
+      expect(await indexed(shieldedAuthor('tworzydlo'))).toBe(2_500);
+      expect(await indexed(shieldedAuthor('muller'))).toBe(1_250);
+      expect(await indexed('title:twisting')).toBe(834);
 
       await recordRenewals();
       await setLease(LAPSED);
@@ -2697,25 +2740,25 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
       });
 
       expect(resumed).toEqual([
-        'mirror migration v7→v8 (fts rebuild): 5000/12000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 10000/12000 rows\n',
-        'mirror migration v7→v8 (fts rebuild): 12000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 5000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 10000/12000 rows\n',
+        'mirror migration v8→v9 (fts rebuild): 12000/12000 rows\n',
       ]);
       // The half index is dropped and refilled from an empty one.
       expect(await renewals()).toEqual([0, 5_000, 10_000, 12_000]);
       expect(checks).toEqual(PASSED_CHECKS);
       expect(await rows()).toEqual(before);
-      expect(await probed()).toEqual(probesOf(8));
+      expect(await probed()).toEqual(probesOf(9));
       expect(await fileState()).toEqual({
         ftsIntegrity: 'ok',
         integrity: [{ integrity_check: 'ok' }],
         leases: [],
-        version: 8,
+        version: 9,
       });
     },
   );
 
-  it.each([6, 7] as const)(
+  it.each(FIXTURE_VERSIONS)(
     'changes nothing on a v%i file and names the holder when another writer holds a live lease',
     async (version) => {
       await buildDb(version, 10);
@@ -2731,13 +2774,15 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
         data: { reason: 'migration_in_progress', holderPid: 4242, schemaVersion: version },
       });
       expect((failure as McpError).message).toContain(
-        `from schema v${version} to v8 by another writer`,
+        `from schema v${version} to v9 by another writer`,
       );
       expect(await rows()).toEqual(before);
-      // The index is still the fixture's: `Mueller` as written (papers 2, 6, 10), no hyphen split.
+      // The index is still the fixture's, no word stemmed (papers 1 and 7 hold `twisted`); below
+      // v8, `Mueller` as written (papers 2, 6, 10) and no hyphen split (papers 3 and 9).
       expect(await ftsSchemaOf(dbPath)).toEqual(ftsBefore);
-      expect(await indexed('authors:"Mueller"')).toBe(3);
-      expect(await indexed('title:"Muller"')).toBe(0);
+      expect(await indexed('title:twisting')).toBe(0);
+      expect(await indexed('authors:"Mueller"')).toBe(version === 8 ? 0 : 3);
+      expect(await indexed('title:"Muller"')).toBe(version === 8 ? 2 : 0);
       expect(await fileState()).toMatchObject({ leases: ['another-writer'], version });
     },
   );
@@ -2755,14 +2800,20 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
       // Its schema pass runs no FTS statement on a file it did not create.
       schemaPass: [],
     },
+    {
+      version: 8,
+      writer: 'a v8 writer',
+      // Its schema pass runs no FTS statement on a file it did not create.
+      schemaPass: [],
+    },
   ] as const)(
-    'keeps the index as v8 defines it when $writer writes to the migrated file',
+    'keeps the index as v9 defines it when $writer writes to the migrated file',
     async ({ version, schemaPass }) => {
       await buildDb(version, 10);
       (await MirrorStore.open(dbPath)).close();
       const migrated = await ftsSchemaOf(dbPath);
 
-      // Raw SQL, as a writer built before v8 writes: through the triggers the file holds.
+      // Raw SQL, as a writer built before v9 writes: through the triggers the file holds.
       const { Database } = await import('bun:sqlite');
       const raw = new Database(dbPath);
       raw.run('PRAGMA foreign_keys = ON');
@@ -2782,17 +2833,19 @@ describe('v7→v8 migration (#106, #107), the one FTS rebuild a v3–v7 file run
 
       expect(await ftsSchemaOf(dbPath)).toEqual(migrated);
       // Papers 4 and 8, and the rewritten paper 1.
-      expect(await indexed('authors:"Atilgan"')).toBe(3);
+      expect(await indexed(shieldedAuthor('atilgan'))).toBe(3);
       // Papers 6 and 10, and the inserted paper; paper 2 is gone.
-      expect(await indexed('authors:"Muller"')).toBe(3);
+      expect(await indexed(shieldedAuthor('muller'))).toBe(3);
       // Papers 6 and 10, and the rewritten paper 1.
-      expect(await indexed('authors:"Kjargard"')).toBe(3);
+      expect(await indexed(shieldedAuthor('kjargard'))).toBe(3);
       // Papers 3 and 9, and the inserted paper.
       expect(await indexed('title:"Muller"')).toBe(3);
+      // The inserted paper's `decoding`, stemmed.
+      expect(await indexed('title:decode')).toBe(1);
       expect(
         await Promise.all([indexed('authors:"Tworzydło"'), indexed('authors:"Mueller"')]),
       ).toEqual([0, 0]);
-      expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', version: 8 });
+      expect(await fileState()).toMatchObject({ ftsIntegrity: 'ok', version: 9 });
     },
   );
 });

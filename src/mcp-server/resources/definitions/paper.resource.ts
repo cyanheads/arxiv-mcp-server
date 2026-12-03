@@ -5,12 +5,13 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import {
-  normalizePaperId,
   noSuchPaperMessage,
-  PAPER_ID_FORMS,
   PAPER_SEARCH_HINT,
+  paperIdForms,
+  paperIdFromInput,
 } from '@/services/arxiv/paper-id.js';
 
 /**
@@ -38,9 +39,15 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       .string()
       .trim()
       .min(1, 'Paper ID cannot be empty. Provide an arXiv ID (e.g., "2401.12345").')
-      .describe(
-        'arXiv paper ID: "2401.12345", "2401.12345v2", or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it) with its slash percent-encoded, optionally prefixed "arXiv:".',
-      ),
+      // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
+      .meta({
+        get description() {
+          const doiAndAr5iv = getServerConfig().acceptDoiAndAr5ivIds
+            ? '; also an ar5iv.labs.arxiv.org or ar5iv.org html or abs URL, or an unversioned arXiv DOI such as "10.48550/arXiv.2401.12345"'
+            : '';
+          return `arXiv paper ID, every slash in it percent-encoded: "2401.12345", "2401.12345v2", or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL${doiAndAr5iv}.`;
+        },
+      }),
   }),
 
   errors: [
@@ -89,8 +96,16 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
     {
       reason: 'invalid_request',
       code: JsonRpcErrorCode.InvalidRequest,
-      when: 'arXiv rejected the request (HTTP 4xx other than 429).',
+      when: 'arXiv rejected the request (HTTP 4xx other than 403 and 429).',
       recovery: 'Verify the paper ID format (e.g., "2401.12345") and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'access_denied',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: "arXiv refused this server's lookup (HTTP 403 Forbidden), whatever the ID.",
+      recovery:
+        "arXiv is refusing this server's requests, so changing the ID will not help; read the URI again later.",
       thrownBy: 'service',
     },
   ],
@@ -107,9 +122,9 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
         paperId: params.paperId,
       });
     }
-    const paperId = normalizePaperId(decoded);
+    const paperId = paperIdFromInput(decoded, ctx);
     if (!paperId) {
-      throw ctx.fail('invalid_id', `'${decoded}' is not an arXiv ID. Use ${PAPER_ID_FORMS}.`, {
+      throw ctx.fail('invalid_id', `'${decoded}' is not an arXiv ID. Use ${paperIdForms()}.`, {
         paperId: decoded,
       });
     }

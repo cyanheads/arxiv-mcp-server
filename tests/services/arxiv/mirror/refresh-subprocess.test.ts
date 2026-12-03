@@ -31,6 +31,7 @@ import {
   schemaUpgradeTrigger,
 } from '@/services/arxiv/mirror/refresh-subprocess.js';
 import { runHarvest } from '@/services/arxiv/mirror/runner.js';
+import { MIRROR_SCHEMA_VERSION } from '@/services/arxiv/mirror/schema.js';
 import { MirrorStore } from '@/services/arxiv/mirror/store.js';
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
@@ -326,6 +327,34 @@ describe('runRefreshSubprocess', () => {
     await again;
   });
 
+  it.each(['harvest_in_progress', 'harvest_lease_lost'])(
+    'resolves skipped with %s, logging a running harvest rather than a migration (#111)',
+    async (reason) => {
+      const child = makeFakeChild();
+      spawnMock.mockReturnValue(child as unknown as ChildProcess);
+      const log = makeLog();
+
+      const done = runRefreshSubprocess({ timeoutMs: 1000, log });
+      child.stdout.emit(
+        'data',
+        `${JSON.stringify({ level: 'info', msg: 'Mirror refresh outcome', outcome: 'skipped', reason })}\n`,
+      );
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+
+      await expect(done).resolves.toEqual({ outcome: 'skipped', reason });
+      expect(log.info).toHaveBeenCalledWith(
+        'Mirror refresh skipped: another writer is harvesting into the mirror file',
+        { reason },
+      );
+      expect(log.info).not.toHaveBeenCalledWith(
+        'Mirror refresh skipped: another writer is migrating the mirror file',
+        expect.anything(),
+      );
+      expect(log.error).not.toHaveBeenCalled();
+    },
+  );
+
   it('escalates SIGTERM then SIGKILL when the child overruns the timeout', async () => {
     vi.useFakeTimers();
     const child = makeFakeChild();
@@ -390,36 +419,166 @@ describe('runRefreshSubprocess', () => {
 });
 
 // Issue #55 — the server's reader never migrates; where the cron runs, an
-// older schema starts one refresh child at once instead.
+// older schema starts a refresh child at once instead. Issue #116 — the trigger
+// re-arms once a run leaves the file current, so a later rewind starts another.
 describe('schemaUpgradeTrigger', () => {
-  beforeEach(() => {
+  const STILL_OLDER =
+    'Mirror refresh finished, yet the mirror file still records an older schema; no further upgrade refresh starts in this process';
+  const CURRENT = MIRROR_SCHEMA_VERSION;
+  const OLDER = MIRROR_SCHEMA_VERSION - 1;
+  let dir: string;
+  let path: string;
+
+  beforeEach(async () => {
     spawnMock.mockReset();
+    dir = await mkdtemp(join(tmpdir(), 'arxiv-upgrade-trigger-test-'));
+    path = join(dir, 'mirror.db');
+    // A current file, then rewound: as a file a refresh child has yet to migrate.
+    (await MirrorStore.open(path)).close();
+    recordVersion(OLDER);
   });
-  afterEach(() => {
+  afterEach(async () => {
     for (const child of fakeChildren.splice(0)) finish(child);
+    await rm(dir, { recursive: true, force: true });
   });
 
-  /** Let the supervisor's settle callbacks run. */
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  /** Record `version` in the scratch file, as a child's migration or an operator's rewind does. */
+  function recordVersion(version: number): void {
+    const db = new Database(path);
+    db.run('UPDATE schema_version SET version = ?', [version]);
+    db.close();
+  }
 
-  it('starts one refresh child, and none while it runs or after it has ended', async () => {
+  /** Another writer's live migration lease on the scratch file. */
+  function migratingElsewhere(): void {
+    const now = new Date().toISOString();
+    const db = new Database(path);
+    db.run(
+      `INSERT INTO migration_lease(id, holder, pid, started_at, renewed_at)
+       VALUES (1, 'another-writer', 4242, ?, ?)`,
+      [now, now],
+    );
+    db.close();
+  }
+
+  /** The trigger's next spawn returns a fresh fake child. */
+  function nextChild(): FakeChild {
     const child = makeFakeChild();
-    spawnMock.mockReturnValue(child as unknown as ChildProcess);
-    const log = makeLog();
-    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log });
+    spawnMock.mockReturnValueOnce(child as unknown as ChildProcess);
+    return child;
+  }
 
-    trigger();
-    trigger();
+  /** Call `trigger` `times` times; each must start nothing. */
+  function startsNone(trigger: () => Promise<void> | undefined, times: number): void {
+    const before = spawnMock.mock.calls.length;
+    for (let i = 0; i < times; i++) expect(trigger()).toBeUndefined();
+    expect(spawnMock).toHaveBeenCalledTimes(before);
+  }
+
+  it('starts one refresh child and none while it runs; once that child leaves the file current, a rewind starts one more (#116)', async () => {
+    const log = makeLog();
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
+
+    const first = nextChild();
+    const run = trigger();
+    startsNone(trigger, 2);
     expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(log.notice).toHaveBeenCalledWith(
       'Mirror file has an older schema; starting a refresh to migrate it',
     );
-
-    finish(child);
-    await settle();
-    trigger();
-    expect(spawnMock).toHaveBeenCalledTimes(1);
+    // The child's writer open migrates the file, then the list drains.
+    recordVersion(CURRENT);
+    finish(first);
+    await run;
     expect(log.info).toHaveBeenCalledWith('Mirror refresh drained', expect.any(Object));
+
+    // An operator's restore rewinds the file: the next call starts one more.
+    recordVersion(OLDER);
+    const second = nextChild();
+    const again = trigger();
+    startsNone(trigger, 2);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    recordVersion(CURRENT);
+    finish(second);
+    await again;
+
+    // A second rewind after that child settles starts one more, too.
+    recordVersion(OLDER);
+    nextChild();
+    expect(trigger()).toBeInstanceOf(Promise);
+    expect(spawnMock).toHaveBeenCalledTimes(3);
+    expect(log.warning).not.toHaveBeenCalled();
+  });
+
+  it('logs a warning naming the version and starts none on later calls when a child drains yet leaves the file older (#116)', async () => {
+    const log = makeLog();
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
+
+    const child = nextChild();
+    const run = trigger();
+    // A child older than the server: its open finds nothing to migrate.
+    finish(child);
+    await run;
+
+    expect(log.warning).toHaveBeenCalledWith(STILL_OLDER, {
+      status: 'older_schema',
+      schemaVersion: OLDER,
+      expectedVersion: CURRENT,
+    });
+    startsNone(trigger, 3);
+  });
+
+  it('logs a failed run that left the file older and leaves the retry to the cron', async () => {
+    const log = makeLog();
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
+
+    const child = nextChild();
+    const run = trigger();
+    child.emit('close', 1, null);
+    await run;
+
+    expect(log.error).toHaveBeenCalledWith('Mirror refresh subprocess exited non-zero', {
+      code: 1,
+      signal: null,
+    });
+    expect(log.warning).not.toHaveBeenCalled();
+    startsNone(trigger, 3);
+  });
+
+  it('starts none on later calls after a child skipped because another writer is migrating the file', async () => {
+    const log = makeLog();
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
+    migratingElsewhere();
+
+    const child = nextChild();
+    const run = trigger();
+    child.stdout.emit(
+      'data',
+      `${JSON.stringify({ level: 'info', msg: 'Mirror refresh outcome', outcome: 'skipped', reason: 'migration_in_progress' })}\n`,
+    );
+    child.exitCode = 0;
+    child.emit('close', 0, null);
+    await run;
+
+    expect(log.warning).not.toHaveBeenCalled();
+    startsNone(trigger, 3);
+  });
+
+  it('starts one more child after a run that failed having migrated the file, once a rewind makes it older (#116)', async () => {
+    const log = makeLog();
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
+
+    const child = nextChild();
+    const run = trigger();
+    // The writer open migrated the file; the harvest after it failed.
+    recordVersion(CURRENT);
+    child.emit('close', 1, null);
+    await run;
+
+    recordVersion(OLDER);
+    nextChild();
+    expect(trigger()).toBeInstanceOf(Promise);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
   });
 
   it('starts none while a cron refresh runs, then one once it has ended', async () => {
@@ -427,7 +586,7 @@ describe('schemaUpgradeTrigger', () => {
     spawnMock.mockReturnValue(cronChild as unknown as ChildProcess);
     const log = makeLog();
     const cronTick = runRefreshSubprocess({ timeoutMs: 1000, log });
-    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log });
+    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log, path });
 
     trigger();
     expect(spawnMock).toHaveBeenCalledTimes(1);
@@ -439,24 +598,6 @@ describe('schemaUpgradeTrigger', () => {
     spawnMock.mockReturnValue(upgradeChild as unknown as ChildProcess);
     trigger();
     expect(spawnMock).toHaveBeenCalledTimes(2);
-  });
-
-  it('logs a failed run and leaves the retry to the cron', async () => {
-    const child = makeFakeChild();
-    spawnMock.mockReturnValue(child as unknown as ChildProcess);
-    const log = makeLog();
-    const trigger = schemaUpgradeTrigger({ timeoutMs: 1000, log });
-
-    trigger();
-    child.emit('close', 1, null);
-    await settle();
-
-    expect(log.error).toHaveBeenCalledWith('Mirror refresh subprocess exited non-zero', {
-      code: 1,
-      signal: null,
-    });
-    trigger();
-    expect(spawnMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -500,12 +641,31 @@ describe('runRefreshChild', () => {
 
     const outcome = await runRefreshChild(log, new AbortController().signal, 0);
 
-    expect(outcome).toEqual({ outcome: 'skipped' });
+    expect(outcome).toEqual({ outcome: 'skipped', reason: 'migration_in_progress' });
     expect(log.notice).toHaveBeenCalledWith(
       'Mirror file is being migrated by pid 4242',
       expect.objectContaining(data),
     );
   });
+
+  it.each(['harvest_in_progress', 'harvest_lease_lost'])(
+    'reports skipped with %s, logging who holds the harvest, when another writer is harvesting into the file (#111)',
+    async (reason) => {
+      const data = { reason, holderPid: 4242 };
+      runHarvestMock.mockRejectedValue(
+        conflict('Mirror file is being harvested by pid 4242', data),
+      );
+      const log = makeLog();
+
+      const outcome = await runRefreshChild(log, new AbortController().signal, 0);
+
+      expect(outcome).toEqual({ outcome: 'skipped', reason });
+      expect(log.notice).toHaveBeenCalledWith(
+        'Mirror file is being harvested by pid 4242',
+        expect.objectContaining(data),
+      );
+    },
+  );
 
   it('still fails on any other conflict', async () => {
     runHarvestMock.mockRejectedValue(conflict('something else', { reason: 'other' }));
@@ -793,6 +953,7 @@ describe('refresh child process (real)', () => {
       level: 'info',
       msg: 'Mirror refresh outcome',
       outcome: 'skipped',
+      reason: 'migration_in_progress',
     });
     expect(lines.at(-2)).toMatchObject({
       level: 'notice',
@@ -807,9 +968,72 @@ describe('refresh child process (real)', () => {
     const log = makeLog();
     await expect(runRefreshSubprocess({ timeoutMs: 7_200_000, log })).resolves.toEqual({
       outcome: 'skipped',
+      reason: 'migration_in_progress',
     });
     expect(log.error).not.toHaveBeenCalled();
     expect(requests).toEqual([]);
+  }, 20_000);
+
+  it('exits 0 and reports skipped, sending no request and changing no row, on a file another writer is harvesting into (#111)', async () => {
+    vi.stubEnv('ARXIV_MIRROR_REFRESH_TIMEOUT_MS', '7200000');
+    respond = (n, res) => res.end(pageBody(n, true));
+    const store = await MirrorStore.open(dbPath);
+    store.writeHarvestState({
+      status: 'in_progress',
+      last_datestamp: '2026-06-03',
+    });
+    store.close();
+    const now = new Date().toISOString();
+    const db = new Database(dbPath);
+    db.run(
+      `INSERT INTO harvest_lease(id, holder, pid, started_at, renewed_at)
+       VALUES (1, 'another-harvester', 4242, ?, ?)`,
+      [now, now],
+    );
+    db.close();
+    const rows = () => {
+      const raw = new Database(dbPath, { readonly: true });
+      const all = {
+        state: raw.query('SELECT * FROM harvest_state').get(),
+        papers: raw.query('SELECT COUNT(*) AS n FROM papers').get(),
+        lease: raw.query('SELECT * FROM harvest_lease').all(),
+      };
+      raw.close();
+      return all;
+    };
+    const before = rows();
+
+    const { code, lines } = await runChild();
+
+    expect(code).toBe(0);
+    expect(lines.at(-1)).toEqual({
+      level: 'info',
+      msg: 'Mirror refresh outcome',
+      outcome: 'skipped',
+      reason: 'harvest_in_progress',
+    });
+    expect(lines.at(-2)).toMatchObject({
+      level: 'notice',
+      reason: 'harvest_in_progress',
+      holderPid: 4242,
+      msg: expect.stringMatching(/being harvested by another writer \(pid 4242,.*changed nothing/),
+    });
+    expect(requests).toEqual([]);
+    expect(rows()).toEqual(before);
+
+    // Through the supervisor the tick resolves skipped and its log names the harvest.
+    const log = makeLog();
+    await expect(runRefreshSubprocess({ timeoutMs: 7_200_000, log })).resolves.toEqual({
+      outcome: 'skipped',
+      reason: 'harvest_in_progress',
+    });
+    expect(log.info).toHaveBeenCalledWith(
+      'Mirror refresh skipped: another writer is harvesting into the mirror file',
+      { reason: 'harvest_in_progress' },
+    );
+    expect(log.error).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+    expect(rows()).toEqual(before);
   }, 20_000);
 
   it('rejects after SIGTERM at the budget when the child overruns it (#31, #39)', async () => {

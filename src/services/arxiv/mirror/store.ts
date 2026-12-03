@@ -35,6 +35,11 @@
  *     author search reads it, a hyphenated name kept one token; the migration
  *     rebuilds the index once, in place of v7's rebuild.
  *
+ * Schema v9 (issue #112):
+ *   - The tokenizer stems every column (`porter`), and the `authors` fold
+ *     shields each author word from the stemmer; the migration rebuilds the
+ *     index once, in place of v8's rebuild.
+ *
  * Writers own the file (issue #55). `MirrorStore.open` is the writers' open
  * (`runHarvest`, `mirror:verify`): it creates the file, applies the schema, and
  * runs the in-place migrations an existing DB still needs, in order, before
@@ -48,6 +53,11 @@
  * under the lock; a migration runs under a lease the writer claims in that
  * transaction and every batch checks and renews. A second writer that opens
  * meanwhile fails with a `conflict` and changes nothing.
+ *
+ * One harvest at a time (issue #111). A harvest claims a second lease once its
+ * writer open returns ({@link MirrorStore.claimHarvestLease}) and writes every
+ * page under it; a second harvest fails its claim with a `conflict` and changes
+ * nothing.
  * @module services/arxiv/mirror/store
  */
 
@@ -109,7 +119,54 @@ interface SearchOptions {
   publishedTo?: string;
   sortBy: 'relevance' | 'published' | 'updated';
   sortOrder: 'ascending' | 'descending';
+  /** The translator's `MirrorQuery.titleLengthBound`: under relevance, turns on {@link EXACT_TITLE}. */
+  titleLengthBound?: number;
 }
+
+/**
+ * The punctuation and space an exact title may carry around its matched
+ * instances (`Generative Adversarial Networks.`, `“…”`). `_` is a token
+ * character, so it is not one of them.
+ */
+const TITLE_EDGE = ' !"#$%&\'()*+,-./:;<=>?@[\\]^`{|}~“”‘’«»–—…';
+
+/**
+ * Relevance's first key (issue #123), 1 for a match whose title is made of the
+ * query's matched instances: `highlight()` of the title, trimmed of
+ * {@link TITLE_EDGE}, opens and closes on a marker. FTS5's BM25 divides by the
+ * token count of the whole row, so a long abstract or author list sinks a
+ * title that is exactly the phrase, and a column weight, which scales instance
+ * counts only, cannot lift it. Tested only for a title no longer than the
+ * bound it binds (`?`): `highlight()` reads the whole row through the content
+ * view, whose `authors` column runs the fold (`author-fold.ts`), and the length
+ * read keeps that to the few titles that could pass. A search applies the key
+ * only within {@link EXACT_TITLE_MATCHES} and {@link EXACT_TITLE_AUTHOR_CHARS}.
+ * Computed while the FTS cursor sits on the match: in a query whose window
+ * count moves each row into a sorter first, `highlight()` cannot run.
+ */
+const EXACT_TITLE = `CASE WHEN length(papers.title) <= ?
+  THEN trim(highlight(papers_fts, 0, char(1), char(2)), '${TITLE_EDGE.replaceAll("'", "''")}')
+    GLOB char(1) || '*' || char(2)
+  ELSE 0 END`;
+
+/**
+ * Most papers a query's text may match, filters aside, for a relevance page to
+ * apply {@link EXACT_TITLE}; past it the page is BM25's alone. The key folds
+ * the author list of every title it tests, about 30 µs a paper whose list holds
+ * a character outside ASCII, so this bounds how many it tests. It sits above
+ * the papers a short, common exact title matches once stemmed, such as
+ * `ti:"generative adversarial networks"` (issue #123).
+ */
+export const EXACT_TITLE_MATCHES = 3_000;
+
+/**
+ * Most author-list characters, in all, the papers whose titles a relevance page
+ * tests for an exact match may hold; past it the page is BM25's alone. The fold
+ * grows with the text, about 0.4 µs a character outside ASCII, so a handful of
+ * large-collaboration lists (15,000 characters each) cost what 2,000 typical
+ * ones do.
+ */
+export const EXACT_TITLE_AUTHOR_CHARS = 200_000;
 
 /** The `papers` columns a search returns, as `PaperRow` names them. */
 const PAPER_COLUMNS = `papers.id, papers.version, papers.title, papers.authors,
@@ -206,7 +263,7 @@ export interface SchemaObjectCheck {
   /**
    * The statements that restore it, in order: for an index or the fill trigger,
    * its drop and its create. For a part of the FTS index, the record of the
-   * version before v8's rebuild: an index whose trigger or view went missing or
+   * version before v9's rebuild: an index whose trigger or view went missing or
    * changed can have drifted from `papers`, which only a rebuild repairs, and
    * the next writer open repeats it, in rowid batches under the lease.
    */
@@ -238,15 +295,15 @@ const FILL_TRIGGER = createdObject(MIRROR_JUNCTION_PUBLISHED_TRIGGER_SQL).name;
 
 /**
  * The restore for the FTS index and for an index that has drifted from
- * `papers`: record the version a file holds before v8's FTS rebuild, the last
+ * `papers`: record the version a file holds before v9's FTS rebuild, the last
  * step `migrate` runs before it, so the next writer open repeats that rebuild
  * ({@link SchemaObjectCheck.restore}).
  */
-const REWIND_BEFORE_FTS_REBUILD: readonly string[] = ['UPDATE schema_version SET version = 7'];
+const REWIND_BEFORE_FTS_REBUILD: readonly string[] = ['UPDATE schema_version SET version = 8'];
 
 /**
  * The indexes and the trigger v4 and v5 define, and the FTS index, its content
- * view, and its triggers v8 defines, each with the statements that restore it:
+ * view, and its triggers v9 defines, each with the statements that restore it:
  * everything a migration redefines, which `IF NOT EXISTS` would never repair.
  */
 const SCHEMA_OBJECTS: readonly (Omit<SchemaObjectCheck, 'status'> & { create: string })[] = [
@@ -433,7 +490,7 @@ export class MirrorStore {
   /**
    * The writers' open (`runHarvest`, `mirror:verify`): open or create the store
    * at `path`, apply the schema, and run each migration the file still needs
-   * (v1→v2 through v7→v8) before returning. A failed open closes its
+   * (v1→v2 through v8→v9) before returning. A failed open closes its
    * connection.
    *
    * One writer migrates a file (issue #71). The schema is applied in one write
@@ -443,7 +500,7 @@ export class MirrorStore {
    * lease. While another writer holds a live lease the open changes nothing and
    * throws a `conflict` with `reason: 'migration_in_progress'`; a writer whose
    * lease was taken over mid-migration throws one with
-   * `reason: 'migration_lease_lost'` (see {@link isMigrationConflict}).
+   * `reason: 'migration_lease_lost'` (see {@link isWriterConflict}).
    */
   static async open(path: string): Promise<MirrorStore> {
     await mkdir(dirname(resolvePath(path)), { recursive: true });
@@ -456,7 +513,7 @@ export class MirrorStore {
       return new MirrorStore(db);
     } catch (err) {
       db?.close();
-      if (isMigrationConflict(err)) throw err;
+      if (isWriterConflict(err)) throw err;
       throw databaseError(`Failed to open mirror store at ${path}`, { path }, { cause: err });
     }
   }
@@ -552,6 +609,20 @@ export class MirrorStore {
         state.total_records ?? null,
         state.error_message ?? null,
       );
+  }
+
+  /**
+   * Claim the harvest lease for one run (issue #111), in one write transaction
+   * that replaces a lease left unrenewed for {@link HARVEST_LEASE_TTL_MS}. A
+   * run claims it before it reads its checkpoint and writes every page, and
+   * every `harvest_state` write, through {@link HarvestLeaseClaim.fenced}.
+   *
+   * @param path - The file's path, for the conflict's message.
+   * @throws `conflict` with `reason: 'harvest_in_progress'` while another
+   *   writer holds a live lease; nothing is written.
+   */
+  claimHarvestLease(path: string): HarvestLeaseClaim {
+    return claimHarvestLease(this.db, path);
   }
 
   // -------------------------------------------------------------------------
@@ -663,6 +734,35 @@ export class MirrorStore {
   }
 
   /**
+   * Whether a relevance page applies {@link EXACT_TITLE} under `bound` (issue
+   * #123): `matchExpr` matches at most {@link EXACT_TITLE_MATCHES} papers,
+   * `filters` aside, and the titles the key would test — those passing
+   * `filters` and no longer than `bound` — belong to papers whose author lists
+   * hold at most {@link EXACT_TITLE_AUTHOR_CHARS} characters in all. One
+   * statement reads `papers` for at most one match past the first limit and
+   * never the content view, so deciding costs no fold.
+   */
+  private affordsExactTitle(
+    matchExpr: string,
+    filters: readonly string[],
+    filterParams: readonly unknown[],
+    bound: number,
+  ): boolean {
+    const tested = ['length(papers.title) <= ?', ...filters].join(' AND ');
+    const row = this.db
+      .prepare<{ authors: number; matches: number }>(
+        `SELECT COUNT(*) AS matches, COALESCE(SUM(tested), 0) AS authors FROM (
+           SELECT CASE WHEN ${tested} THEN length(papers.authors) END AS tested
+           FROM papers_fts CROSS JOIN papers ON papers.rowid = papers_fts.rowid
+           WHERE papers_fts MATCH ? LIMIT ?)`,
+      )
+      .get(bound, ...filterParams, matchExpr, EXACT_TITLE_MATCHES + 1);
+    return (
+      (row?.matches ?? 0) <= EXACT_TITLE_MATCHES && (row?.authors ?? 0) <= EXACT_TITLE_AUTHOR_CHARS
+    );
+  }
+
+  /**
    * Execute a mirror search: one page of matches and their count. Callers
    * still wrap this in a SQLite-error catch for defense in depth — see
    * `ArxivService.searchMirror`.
@@ -675,8 +775,10 @@ export class MirrorStore {
    * bound that set first with {@link MirrorStore.matchReachesCap} (issue #49).
    * A category group is tested per match against the match's own `categories`,
    * never read from the junction (issue #84). The count is exact. Relevance
-   * order is BM25 (best first; `sortOrder` does not apply), with rowid breaking
-   * ties so pages never overlap.
+   * order is BM25 (best first; `sortOrder` does not apply), after
+   * {@link EXACT_TITLE} when `titleLengthBound` is set and the search affords
+   * the key ({@link MirrorStore.affordsExactTitle}, issue #123), with rowid
+   * breaking ties so pages never overlap.
    *
    * Without one, no statement reads a `papers` row it does not return or sorts
    * more than {@link MIRROR_SEARCH_MATCH_CAP} index entries (issue #78). A
@@ -743,30 +845,51 @@ export class MirrorStore {
     const from = `FROM papers_fts CROSS JOIN papers ON papers.rowid = papers_fts.rowid`;
     const where = `WHERE ${['papers_fts MATCH ?', ...papersWhere].join(' AND ')}`;
     const params = [options.matchExpr, ...papersParams];
+    // An exact-title bound under relevance (issue #123) pages from a select that
+    // scores each match beside its key, as the FTS cursor reaches it, when the
+    // search is small enough to afford the key.
+    const bound =
+      options.sortBy === 'relevance' &&
+      options.titleLengthBound !== undefined &&
+      this.affordsExactTitle(options.matchExpr, papersWhere, papersParams, options.titleLengthBound)
+        ? options.titleLengthBound
+        : undefined;
+    const matches =
+      bound === undefined
+        ? { sql: `${from} ${where}`, params, rowid: 'papers.rowid' }
+        : {
+            sql: `FROM (SELECT papers.rowid AS rid, ${EXACT_TITLE} AS exact,
+                    papers_fts.rank AS score ${from} ${where})`,
+            params: [bound, ...params],
+            rowid: 'rid',
+          };
     const orderBy =
       options.sortBy === 'published'
         ? `papers.published ${dir}`
         : options.sortBy === 'updated'
           ? `papers.updated ${dir}`
-          : 'papers_fts.rank';
+          : bound === undefined
+            ? 'papers_fts.rank'
+            : 'exact DESC, score';
     // Every page query sorts rowids only; columns are read for the page it keeps.
-    const pageOrder = `ORDER BY ${orderBy}, papers.rowid LIMIT ? OFFSET ?`;
+    const pageOrder = `ORDER BY ${orderBy}, ${matches.rowid} LIMIT ? OFFSET ?`;
 
     if (papersWhere.length === 0) {
       // Nothing to filter: the index alone gives the count and the BM25 order
       // — every indexed rowid is a `papers` row, kept so by the sync triggers —
-      // so neither reads a `papers` row per match.
+      // so neither reads a `papers` row per match. The exact-title key reads
+      // each match's title, so the page it orders does.
       const totalRow = this.db
         .prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?`)
         .get(options.matchExpr);
       const pageSql =
-        options.sortBy === 'relevance'
+        options.sortBy === 'relevance' && bound === undefined
           ? `SELECT rowid AS rid FROM papers_fts WHERE papers_fts MATCH ?
              ORDER BY rank, rowid LIMIT ? OFFSET ?`
-          : `SELECT papers.rowid AS rid ${from} ${where} ${pageOrder}`;
+          : `SELECT ${matches.rowid} AS rid ${matches.sql} ${pageOrder}`;
       const rowids = this.db
         .prepare<{ rid: number }>(pageSql)
-        .all(...params, options.limit, options.offset)
+        .all(...matches.params, options.limit, options.offset)
         .map((r) => r.rid);
       return {
         papers: this.getPapersByRowids(rowids),
@@ -779,9 +902,9 @@ export class MirrorStore {
     // one pass: the window counts every surviving row before LIMIT cuts the page.
     const page = this.db
       .prepare<{ n: number; rid: number }>(
-        `SELECT papers.rowid AS rid, COUNT(*) OVER () AS n ${from} ${where} ${pageOrder}`,
+        `SELECT ${matches.rowid} AS rid, COUNT(*) OVER () AS n ${matches.sql} ${pageOrder}`,
       )
-      .all(...params, options.limit, options.offset);
+      .all(...matches.params, options.limit, options.offset);
     // An offset past the end leaves no row to carry the count; count alone.
     const total =
       page[0]?.n ??
@@ -1060,7 +1183,7 @@ export class MirrorStore {
   }
 
   /**
-   * Each index and trigger v4 and v5 define, and each part of the FTS index v8
+   * Each index and trigger v4 and v5 define, and each part of the FTS index v9
    * defines, as this file holds it against the schema module's definition. A
    * file can record its version and still lack one an operator or another
    * build dropped or redefined — a search naming a missing index fails with a
@@ -1259,17 +1382,36 @@ interface ClaimedMigration {
 /** Runs a function in one write transaction. */
 type InTransaction = <T>(fn: () => T) => T;
 
+/** The `reason` of each `conflict` {@link isWriterConflict} recognizes. */
+const WRITER_CONFLICT_REASONS = [
+  'migration_in_progress',
+  'migration_lease_lost',
+  'harvest_in_progress',
+  'harvest_lease_lost',
+] as const;
+
+/** Why another writer owns the file: its migration (issue #71) or its harvest (issue #111). */
+export type WriterConflictReason = (typeof WRITER_CONFLICT_REASONS)[number];
+
+/** Whether `value` names a {@link WriterConflictReason}. */
+export function isWriterConflictReason(value: unknown): value is WriterConflictReason {
+  return WRITER_CONFLICT_REASONS.includes(value as WriterConflictReason);
+}
+
 /**
- * Whether `err` is the `conflict` a writer open throws when another writer owns
- * the file's migration: it holds a live lease (`migration_in_progress`, nothing
- * changed), or it took the lease over from this writer mid-migration
- * (`migration_lease_lost`). Either way that writer finishes the migration, and
- * running again once it has is the remedy.
+ * Whether `err` is the `conflict` a writer throws when another writer owns the
+ * file's migration or its harvest: that writer holds a live lease
+ * (`migration_in_progress` from the open, `harvest_in_progress` from the
+ * harvest claim; nothing changed), or it took the lease over from this writer
+ * (`migration_lease_lost`, `harvest_lease_lost`; this writer stopped before
+ * its next write). Either way that writer finishes the work, and running again
+ * once it has is the remedy.
  */
-export function isMigrationConflict(err: unknown): err is McpError {
+export function isWriterConflict(
+  err: unknown,
+): err is McpError & { data: { reason: WriterConflictReason } } {
   if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.Conflict) return false;
-  const reason = (err.data as { reason?: unknown } | undefined)?.reason;
-  return reason === 'migration_in_progress' || reason === 'migration_lease_lost';
+  return isWriterConflictReason((err.data as { reason?: unknown } | undefined)?.reason);
 }
 
 /**
@@ -1340,6 +1482,118 @@ function leaseLost(path: string, held: MigrationLease | undefined): McpError {
     `Another writer took over the schema migration of mirror file ${path}${held ? ` (pid ${held.pid})` : ''} after this one went ${MIGRATION_LEASE_TTL_MS / 60_000} min without committing; this writer stopped before its next batch. Run it again once that migration finishes.`,
     { reason: 'migration_lease_lost', path, ...(held && { holderPid: held.pid }) },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Harvest lease (issue #111)
+// ---------------------------------------------------------------------------
+
+/**
+ * How long a harvest lease holds without a renewal. Its holder renews it with
+ * every page write and every {@link HARVEST_LEASE_RENEW_MS} between them, outage
+ * waits of any length included, so a running harvest's lease ages by at most
+ * one interval plus the longest lock another writer holds meanwhile
+ * (`mirror:verify`'s FTS content check, about three minutes on a full-size
+ * mirror, issue #108). One left older belongs to a run that died or stalled,
+ * and the next run takes it over and resumes from the checkpoint the file
+ * records.
+ */
+const HARVEST_LEASE_TTL_MS = 5 * 60_000;
+
+/** How often a running harvest renews its lease between page writes. */
+export const HARVEST_LEASE_RENEW_MS = 60_000;
+
+/** The `harvest_lease` row: which writer is harvesting into the file, and since when. */
+interface HarvestLease {
+  /** Random per claim, so a run recognizes its own lease. */
+  holder: string;
+  pid: number;
+  /** ISO 8601. */
+  renewed_at: string;
+  /** ISO 8601. */
+  started_at: string;
+}
+
+/** The harvest lease a run holds, from {@link MirrorStore.claimHarvestLease}. */
+export interface HarvestLeaseClaim {
+  /**
+   * Run `fn` in one write transaction that first checks this run still holds
+   * the lease and renews it as it commits.
+   * @throws `conflict` with `reason: 'harvest_lease_lost'` when another writer
+   *   took the lease over; nothing is written.
+   */
+  fenced<T>(fn: () => T): T;
+  /** Drop the lease, when this run still holds it. */
+  release(): void;
+  /** Renew the lease; throws as {@link HarvestLeaseClaim.fenced} does. */
+  renew(): void;
+}
+
+function readHarvestLease(db: SqliteHandle): HarvestLease | undefined {
+  return db
+    .prepare<HarvestLease>(
+      `SELECT holder, pid, started_at, renewed_at FROM harvest_lease WHERE id = 1`,
+    )
+    .get();
+}
+
+const harvestLeaseLapsesAt = (lease: HarvestLease) =>
+  Date.parse(lease.renewed_at) + HARVEST_LEASE_TTL_MS;
+
+function harvestInProgress(path: string, held: HarvestLease): McpError {
+  const lapsesAt = new Date(harvestLeaseLapsesAt(held)).toISOString();
+  return conflict(
+    `Mirror file ${path} is being harvested by another writer (pid ${held.pid}, started ${held.started_at}); this run changed nothing. Run it again once that harvest finishes, or send pid ${held.pid} SIGTERM to stop it at a checkpoint. If pid ${held.pid} is no longer running, its claim lapses at ${lapsesAt}.`,
+    {
+      reason: 'harvest_in_progress',
+      path,
+      holderPid: held.pid,
+      startedAt: held.started_at,
+      renewedAt: held.renewed_at,
+      lapsesAt,
+    },
+  );
+}
+
+function harvestLeaseLost(path: string, held: HarvestLease | undefined): McpError {
+  return conflict(
+    `Another writer${held ? ` (pid ${held.pid})` : ''} took over the harvest of mirror file ${path} after this run went ${HARVEST_LEASE_TTL_MS / 60_000} min without renewing its lease; this run stopped before its next write, leaving the checkpoint to that writer.`,
+    { reason: 'harvest_lease_lost', path, ...(held && { holderPid: held.pid }) },
+  );
+}
+
+/** See {@link MirrorStore.claimHarvestLease}. */
+function claimHarvestLease(db: SqliteHandle, path: string): HarvestLeaseClaim {
+  const holder = randomUUID();
+  db.transaction(() => {
+    const held = readHarvestLease(db);
+    // One whose timestamp does not parse has lapsed.
+    if (held && Date.now() < harvestLeaseLapsesAt(held)) throw harvestInProgress(path, held);
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT OR REPLACE INTO harvest_lease(id, holder, pid, started_at, renewed_at)
+       VALUES (1, ?, ?, ?, ?)`,
+    ).run(holder, process.pid, now, now);
+  });
+  const fenced = <T>(fn: () => T): T =>
+    db.transaction(() => {
+      const held = readHarvestLease(db);
+      if (held?.holder !== holder) throw harvestLeaseLost(path, held);
+      const result = fn();
+      db.prepare(`UPDATE harvest_lease SET renewed_at = ? WHERE id = 1 AND holder = ?`).run(
+        new Date().toISOString(),
+        holder,
+      );
+      return result;
+    });
+  return {
+    fenced,
+    renew: () => fenced(() => undefined),
+    release: () =>
+      db.transaction(() =>
+        db.prepare(`DELETE FROM harvest_lease WHERE id = 1 AND holder = ?`).run(holder),
+      ),
+  };
 }
 
 /**
@@ -1443,16 +1697,16 @@ function migrate(db: SqliteHandle, path: string, { from, lease }: ClaimedMigrati
       convertTexText(db, fenced);
       fenced(() => writeSchemaVersion(db, 6));
     }
-    // The v3 step builds the index as v8 defines it, so a file it ran on is done;
-    // a v3–v7 file rebuilds once here, v7's own rebuild included.
-    if (from >= 3 && from < 8) rebuildFtsIndex(db, fenced, 'v7→v8');
+    // The v3 step builds the index as v9 defines it, so a file it ran on is done;
+    // a v3–v8 file rebuilds once here, in place of the rebuilds of v7 and v8.
+    if (from >= 3 && from < 9) rebuildFtsIndex(db, fenced, 'v8→v9');
     db.transaction(() => {
       assertHeld();
       writeSchemaVersion(db, MIRROR_SCHEMA_VERSION);
       release();
     });
   } catch (err) {
-    if (!isMigrationConflict(err)) {
+    if (!isWriterConflict(err)) {
       try {
         db.transaction(release);
       } catch {
@@ -1550,10 +1804,12 @@ function migrateToV2(db: SqliteHandle, inTransaction: InTransaction, batchSize =
  * Rebuild `papers_fts` as {@link MIRROR_FTS_STATEMENTS} defines it, in place:
  * the v2→v3 step, which adds the `comment` and `journal_ref` columns so the
  * documented `co:` and `jr:` field prefixes resolve on the mirror path (issue
- * #37), and the v7→v8 step, which splits every column at `-` and folds
- * `authors` as arXiv's author search reads it (issues #100, #106, #107); a
- * v3–v6 file runs that step once, in place of v7's. A file below v3 gets the
- * current definition from the v3 step and skips the v8 one.
+ * #37), and the v8→v9 step, which stems every column and shields `authors`
+ * from the stemmer (issue #112), beside v8's split of every column at `-` and
+ * fold of `authors` as arXiv's author search reads it (issues #100, #106,
+ * #107); a v3–v8 file runs that step once, whichever earlier rebuilds it ran.
+ * A file below v3 gets the current definition from the v3 step and skips the
+ * v9 one.
  *
  * FTS5 has no `ALTER TABLE`, so the index, its three sync triggers, and its
  * content view are dropped ({@link MIRROR_FTS_DROP_STATEMENTS}) and recreated
@@ -1577,7 +1833,7 @@ function migrateToV2(db: SqliteHandle, inTransaction: InTransaction, batchSize =
 function rebuildFtsIndex(
   db: SqliteHandle,
   inTransaction: InTransaction,
-  step: 'v2→v3' | 'v7→v8',
+  step: 'v2→v3' | 'v8→v9',
   batchSize = 5_000,
 ): void {
   inTransaction(() => {

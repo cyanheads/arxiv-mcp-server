@@ -7,7 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
-import { PAPER_ID_FORMS } from '@/services/arxiv/paper-id.js';
+import { paperIdForms } from '@/services/arxiv/paper-id.js';
 import type { PaperLookupResult, PaperMetadata } from '@/services/arxiv/types.js';
 import {
   COMMONMARK_PRESETS,
@@ -87,10 +87,12 @@ describe('arxivGetMetadata', () => {
     expect(result.papers).toEqual([MOCK_PAPER]);
   });
 
-  it('describes per-distinct-ID lookup on paper_ids', () => {
+  it('describes per-distinct-ID lookup of every ID on paper_ids (#120)', () => {
     const description = arxivGetMetadata.input.shape.paper_ids.description ?? '';
-    expect(description).toContain('The first 10 distinct well-formed IDs are looked up');
+    expect(description).toContain('Every distinct well-formed ID is looked up in one request.');
     expect(description).toContain('is looked up once');
+    expect(description).not.toContain('remaining_ids');
+    expect(arxivGetMetadata.description).not.toContain('remaining_ids');
   });
 
   it('passes array input directly', async () => {
@@ -291,15 +293,16 @@ describe('arxivGetMetadata', () => {
     expect(contract).not.toHaveProperty('retryable', true);
   });
 
-  it('carries remaining_ids and invalid_id entries on both surfaces (#41, #51)', async () => {
+  it('looks up 11 IDs in one call and carries invalid_id entries on both surfaces (#41, #120)', async () => {
     mockGetPapers.mockResolvedValue({ papers: [MOCK_PAPER] });
     const ids = Array.from({ length: 11 }, (_, i) => `2401.${String(i + 12345).padStart(5, '0')}`);
     const result = await runToolContract(arxivGetMetadata, {
       paper_ids: ['not an id', ...ids],
     });
 
+    expect(mockGetPapers).toHaveBeenCalledWith(ids, expect.anything());
     const output = arxivGetMetadata.output.parse(result.structuredContent);
-    expect(output.remaining_ids).toEqual(['2401.12355']);
+    expect(output.remaining_ids).toBeUndefined();
     expect(output.not_found).toEqual([
       expect.objectContaining({ id: 'not an id', reason: 'invalid_id' }),
     ]);
@@ -309,16 +312,36 @@ describe('arxivGetMetadata', () => {
       .join('\n');
     expect(text).toContain('Found 1 of 2 papers.');
     expect(text).toContain('- not an id (invalid_id): Not an arXiv ID.');
+    expect(text).not.toContain('Remaining');
+  });
+
+  // paper_ids takes at most 100 IDs, all of them looked up, so no call sets
+  // remaining_ids; the output schema keeps the field, and format() renders it.
+  it('renders remaining_ids on content[] as structuredContent would carry it', () => {
+    const blocks =
+      arxivGetMetadata.format?.({
+        papers: [],
+        totalSucceeded: 0,
+        not_found: [{ id: '2401.00001', reason: 'not_in_arxiv' }],
+        remaining_ids: ['2401.00002', '2401.00003'],
+      }) ?? [];
+    const text = (blocks[0] as { text: string }).text;
+    expect(text.split('\n')[0]).toBe(
+      'Found 0 of 1 papers. Looked up the first 100 distinct well-formed IDs; 2 more IDs are listed under Remaining IDs below.',
+    );
+    // One blank line between the summary and the not-found list, not two.
+    expect(text).toContain('below.\n\nNot found:\n');
+    expect(text).not.toContain('\n\n\n');
     expect(text).toContain(
-      'Remaining IDs (not looked up; pass as paper_ids in the next call): ["2401.12355"]',
+      'Remaining IDs (not looked up; pass as paper_ids in the next call): ["2401.00002","2401.00003"]',
     );
   });
 
   // formatPaper()'s encoding is tabled in security.test.ts; one TeX title in a
   // code span proves this tool routes papers through it. The not_found lines are
-  // this tool's own: an id and a detail, with and without the detail, and
-  // remaining_ids read back from content[] as structuredContent carries them.
-  it('reads back every paper, not_found entry, and remaining ID as structuredContent carries it (#87, #91)', async () => {
+  // this tool's own: an id and a detail, with and without the detail, read back
+  // from content[] as structuredContent carries them.
+  it('reads back every paper and not_found entry as structuredContent carries it (#87, #91)', async () => {
     const paper: PaperMetadata = {
       ...MOCK_PAPER,
       id: 'astro-ph/9705060v1',
@@ -343,14 +366,14 @@ describe('arxivGetMetadata', () => {
     expect(result.isError, JSON.stringify(result)).not.toBe(true);
     const output = arxivGetMetadata.output.parse(result.structuredContent);
     expect(output.papers).toEqual([paper]);
-    expect(output.remaining_ids).toEqual(['2401.00018']);
+    expect(output.remaining_ids).toBeUndefined();
     const [invalid] = output.not_found ?? [];
     expect(output.not_found).toEqual([
       {
         id: '*bad* [x](y) <b>',
         reason: 'invalid_id',
         // The accepted forms, then the route for a title or query sent as an ID (#104).
-        detail: `Not an arXiv ID. Use ${PAPER_ID_FORMS}. To find a paper by title, author, or topic, search with arxiv_search_papers.`,
+        detail: `Not an arXiv ID. Use ${paperIdForms()}. To find a paper by title, author, or topic, search with arxiv_search_papers.`,
       },
       {
         id: '2401.00002',
@@ -368,7 +391,7 @@ describe('arxivGetMetadata', () => {
       ]);
       expect(readCommonMarkText(text, preset), preset).toBe(
         [
-          'Found 1 of 4 papers. Looked up the first 10 distinct well-formed IDs; 1 more ID is listed under Remaining IDs below.',
+          'Found 1 of 4 papers.',
           `⟨strong⟩⟨code_inline:${paper.title}⟩⟨/strong⟩\narXiv:${paper.id} | cs.AI | 2024-01-22\n⟨code_inline:Alice⟩`,
           '⟨fence:text⟩',
           `Published: ${paper.published} | Updated: ${paper.updated}\nAbstract: ⟨a href=${paper.abstract_url}⟩${paper.abstract_url}⟨/a⟩\nPDF: ⟨a href=${paper.pdf_url}⟩${paper.pdf_url}⟨/a⟩`,
@@ -384,7 +407,6 @@ describe('arxivGetMetadata', () => {
           '2401.00010 (not_in_arxiv)',
           '⟨list_item_close⟩',
           '⟨bullet_list_close⟩',
-          'Remaining IDs (not looked up; pass as paper_ids in the next call): ["2401.00018"]',
         ].join('\n\n'),
       );
     }

@@ -18,8 +18,9 @@
  * rebuild repairs drift, not damaged pages.
  *
  * The content check runs as an `INSERT`, so it holds the database write lock
- * until it finishes, for a time linear in the rows indexed (about a minute on
- * a full-size mirror). A refresh, harvest, or second verify that opens the
+ * until it finishes, for a time linear in the rows indexed (about three
+ * minutes on a full-size mirror: it re-folds every author list and re-stems
+ * every column). A refresh, harvest, or second verify that opens the
  * file or commits a page meanwhile fails on SQLITE_BUSY after the writer's 5 s
  * busy timeout (a harvest's next run resumes from its last committed
  * checkpoint); the server's query-only reads never wait. Run verify outside a

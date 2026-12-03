@@ -11,7 +11,12 @@ import {
   partialResultSchema,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
-import { normalizePaperId, PAPER_ID_FORMS, PAPER_SEARCH_HINT } from '@/services/arxiv/paper-id.js';
+import {
+  doiAndAr5ivClause,
+  PAPER_SEARCH_HINT,
+  paperIdForms,
+  paperIdFromInput,
+} from '@/services/arxiv/paper-id.js';
 import {
   formatPaper,
   type PaperLookupMiss,
@@ -19,8 +24,13 @@ import {
   PaperNotFoundReasonSchema,
 } from '@/services/arxiv/types.js';
 
-/** Well-formed IDs looked up per call; the rest come back in `remaining_ids`. */
-const LOOKUP_CAP = 10;
+/**
+ * Well-formed IDs looked up per call, all in one `id_list` request (a live
+ * 100-ID lookup answers in one request); the rest would come back in
+ * `remaining_ids`. Equal to `paper_ids`' `maxItems`, so every call looks up
+ * every ID it names. See issues #51, #120.
+ */
+const LOOKUP_CAP = 100;
 
 /** What makes a lone string a possible joined list: a comma or any Unicode mandatory line break. */
 const LIST_SEPARATOR = /[,\n\v\f\r\x85\p{Zl}\p{Zp}]/u;
@@ -52,7 +62,7 @@ const OutputSchema = partialResultSchema({
   succeededKey: 'papers',
   succeededSchema: PaperMetadataSchema,
   succeededDescription:
-    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, a version arXiv will not serve, one whose live lookup failed behind the local mirror, or past the first 10 distinct well-formed IDs.',
+    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, a version arXiv will not serve, or one whose live lookup failed behind the local mirror.',
   failedKey: 'not_found',
   idKey: 'id',
   idDescription:
@@ -64,13 +74,13 @@ const OutputSchema = partialResultSchema({
     .array(z.string())
     .optional()
     .describe(
-      'Distinct well-formed IDs past the first 10, in canonical form and request order, that this call did not look up. Pass them as paper_ids in the next call. Absent when every well-formed ID was looked up.',
+      'Distinct well-formed IDs past the first 100, in canonical form and request order, that this call did not look up; pass them as paper_ids in the next call. paper_ids holds at most 100 IDs and every well-formed one is looked up, so this field is absent.',
     ),
 });
 
 export const arxivGetMetadata = tool('arxiv_get_metadata', {
   description:
-    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Looks up 10 IDs per call; any further IDs come back in remaining_ids for the next call.',
+    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory.',
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -115,8 +125,16 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
     {
       reason: 'invalid_request',
       code: JsonRpcErrorCode.InvalidRequest,
-      when: 'arXiv rejected the request (HTTP 4xx other than 429).',
+      when: 'arXiv rejected the request (HTTP 4xx other than 403 and 429).',
       recovery: 'Verify the ID format (e.g., "2401.12345" or "2401.12345v2") and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'access_denied',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: "arXiv refused this server's lookup (HTTP 403 Forbidden), whatever the IDs.",
+      recovery:
+        "arXiv is refusing this server's requests, so changing the IDs will not help; retry later.",
       thrownBy: 'service',
     },
   ],
@@ -135,9 +153,12 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
           .min(1)
           .max(100),
       )
-      .describe(
-        'arXiv paper IDs, up to 100. The first 10 distinct well-formed IDs are looked up; the rest come back in remaining_ids to pass to the next call. An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate lookups. Accepted forms: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), each optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment. An ID in any other form is reported in not_found with reason invalid_id and is not looked up.',
-      ),
+      // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
+      .meta({
+        get description() {
+          return `arXiv paper IDs, up to 100. Every distinct well-formed ID is looked up in one request. An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate lookups. Accepted forms: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), each optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}. An ID in any other form is reported in not_found with reason invalid_id and is not looked up.`;
+        },
+      }),
   }),
 
   // One input, so each key can only name the IDs; paper_id is arxiv_read_paper's spelling.
@@ -147,14 +168,14 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
 
   async handler(input, ctx) {
     const service = getArxivService();
-    const requested = input.paper_ids.map((raw) => ({ raw, id: normalizePaperId(raw) }));
+    const requested = input.paper_ids.map((raw) => ({ raw, id: paperIdFromInput(raw, ctx) }));
     // One lookup per canonical ID, version suffix included, at its first
     // occurrence: a repeat spends no slot of the cap (#92).
     const wellFormed = [...new Set(requested.flatMap((entry) => (entry.id ? [entry.id] : [])))];
     if (wellFormed.length === 0) {
       throw ctx.fail(
         'invalid_id',
-        `None of the requested IDs is an arXiv ID: ${input.paper_ids.map((id) => `'${id}'`).join(', ')}. Use ${PAPER_ID_FORMS}.`,
+        `None of the requested IDs is an arXiv ID: ${input.paper_ids.map((id) => `'${id}'`).join(', ')}. Use ${paperIdForms()}.`,
         { ids: input.paper_ids },
       );
     }
@@ -167,13 +188,14 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
     // Report not_found in request order: a malformed ID at every place it sat,
     // each lookup miss once, at its ID's first occurrence.
     const pending = new Map(lookupMisses.map((miss) => [miss.id, miss]));
+    const forms = paperIdForms();
     const notFound = requested.flatMap<PaperLookupMiss>((entry) => {
       if (!entry.id) {
         return [
           {
             id: entry.raw,
             reason: 'invalid_id',
-            detail: `Not an arXiv ID. Use ${PAPER_ID_FORMS}. ${PAPER_SEARCH_HINT}`,
+            detail: `Not an arXiv ID. Use ${forms}. ${PAPER_SEARCH_HINT}`,
           },
         ];
       }

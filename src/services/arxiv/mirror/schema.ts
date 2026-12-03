@@ -69,33 +69,48 @@
  *     and `-` to U+E000, which keeps a hyphenated name one token
  *     (`author-fold.ts`). The migration rebuilds the index once, replacing
  *     v7's (`rebuildFtsIndex` in `store.ts`). No `papers` row changes.
+ *
+ * v9 changes (issue #112):
+ *   - The tokenizer stems every column with Porter's (1980) stemmer (`porter`),
+ *     as arXiv's title, abstract, and all-fields search does: `ti:twisting`
+ *     matches `twisted`.
+ *   - The `authors` fold spells every accented letter of U+00C0–U+017F, and
+ *     every other letter the tokenizer folds to one the pairs or the shield
+ *     read (Romanian `ș`, Vietnamese `ả` and `ễ`), as its base letter, then
+ *     writes U+E001 after each letter a Porter rule can remove, so the stemmer
+ *     leaves author words as written, as arXiv's author search does
+ *     (`author-fold.ts`). A value with no character outside ASCII skips the
+ *     spelling, the steps that cost most. `comment` and `journal_ref` stem,
+ *     where arXiv matches them as written. The migration rebuilds the index
+ *     once, replacing v8's (`rebuildFtsIndex` in `store.ts`). No `papers` row
+ *     changes.
  * @module services/arxiv/mirror/schema
  */
 
 import { foldAuthorsSql } from './author-fold.js';
 
-export const MIRROR_SCHEMA_VERSION = 8;
+export const MIRROR_SCHEMA_VERSION = 9;
 
 /**
  * The FTS5 index, the view it reads as its external content, and its `papers`
- * sync triggers, as v8 defines them. A new file runs them in the transaction
+ * sync triggers, as v9 defines them. A new file runs them in the transaction
  * that creates it; an older one, after {@link MIRROR_FTS_DROP_STATEMENTS}, as
- * the index rebuild of its v3 or v8 migration. Kept out of
+ * the index rebuild of its v3 or v9 migration. Kept out of
  * {@link MIRROR_SCHEMA_STATEMENTS}: against an older file `IF NOT EXISTS`
  * would skip each redefinition.
  *
  * The tokenizer keeps `_` inside a token (arXiv's `ti:k_t` matches `$K_t$`, not
- * `k t`) and splits at `-` and every other character but letters, numbers, and
- * private-use characters. `authors` is folded in SQL, in the view and in every
+ * `k t`), splits at `-` and every other character but letters, numbers, and
+ * private-use characters, and stems each token (`porter` wraps `unicode61`), the
+ * query's tokens included. `authors` is folded in SQL, in the view and in every
  * trigger, so every writer and driver keeps the index in step with `papers`, a
- * pre-v8 writer included (its own schema pass finds these objects and keeps
- * them). The view
- * makes FTS5's `'rebuild'` and its content-reading `'integrity-check'` read
- * the folded text too; with `papers` as the content, both would compare the
- * index against the unfolded column. The triggers enumerate their columns
- * explicitly, so a column added here has to be added to the view and all three
- * triggers — a column missing from one leaves the index silently diverging
- * from `papers` on the next write.
+ * pre-v9 writer included (its own schema pass finds these objects and keeps
+ * them). The view makes FTS5's `'rebuild'` and its content-reading
+ * `'integrity-check'` read the folded text too; with `papers` as the content,
+ * both would compare the index against the unfolded column. The triggers
+ * enumerate their columns explicitly, so a column added here has to be added to
+ * the view and all three triggers — a column missing from one leaves the index
+ * silently diverging from `papers` on the next write.
  */
 export const MIRROR_FTS_STATEMENTS: readonly string[] = [
   `CREATE VIEW papers_fts_source AS
@@ -109,7 +124,7 @@ export const MIRROR_FTS_STATEMENTS: readonly string[] = [
   journal_ref,
   content='papers_fts_source',
   content_rowid='rid',
-  tokenize="unicode61 remove_diacritics 2 tokenchars '_'"
+  tokenize="porter unicode61 remove_diacritics 2 tokenchars '_'"
 )`,
   `CREATE TRIGGER papers_ai AFTER INSERT ON papers BEGIN
   INSERT INTO papers_fts(rowid, title, authors, abstract, comment, journal_ref)
@@ -155,7 +170,7 @@ export const MIRROR_PRAGMA_STATEMENTS: readonly string[] = [
 /**
  * The schema a writer applies on every open, in order, inside one write
  * transaction (issue #71). Each entry is idempotent. It holds the shape no
- * later version redefines; what v4, v5, and v8 add or redefine is
+ * later version redefines; what v4, v5, and v9 add or redefine is
  * {@link MIRROR_V4_STATEMENTS}, {@link MIRROR_V5_STATEMENTS}, and
  * {@link MIRROR_FTS_STATEMENTS}, which a new file runs in the same transaction
  * and an older one runs as its migration. Kept out of this list on purpose:
@@ -174,6 +189,18 @@ export const MIRROR_SCHEMA_STATEMENTS: readonly string[] = [
   // the transaction that records the new version. Outside the schema version:
   // a file without the table holds no claim.
   `CREATE TABLE IF NOT EXISTS migration_lease (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  holder TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  started_at TEXT NOT NULL,
+  renewed_at TEXT NOT NULL
+)`,
+  // The writer harvesting into the file (issue #111): one row while a harvest
+  // runs, none otherwise. `runHarvest` claims it before reading the checkpoint,
+  // checks and renews it with every page write and once a minute between them,
+  // and drops it when the run ends. Outside the schema version, as
+  // `migration_lease` is.
+  `CREATE TABLE IF NOT EXISTS harvest_lease (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   holder TEXT NOT NULL,
   pid INTEGER NOT NULL,

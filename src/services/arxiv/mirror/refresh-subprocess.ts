@@ -13,7 +13,7 @@
  * Dual role:
  *   - Imported by `src/index.ts` for {@link runRefreshSubprocess} — the parent
  *     spawn helper the in-process HTTP cron calls — and for
- *     {@link schemaUpgradeTrigger}, which starts one run at once when the
+ *     {@link schemaUpgradeTrigger}, which starts a run at once when the
  *     server's reader finds the mirror on an older schema.
  *   - Run directly (`<runtime> dist/services/arxiv/mirror/refresh-subprocess.js`)
  *     as the child entry point — the bottom guard runs one refresh and exits.
@@ -26,8 +26,9 @@
  * line, and exits 0. The next run resumes from that checkpoint. The parent's
  * SIGTERM at the budget, and SIGKILL after {@link SIGKILL_GRACE_MS}, remain
  * only as the backstop for a child that overruns its deadline. A child whose
- * writer open finds another writer migrating the file reports `skipped` and
- * exits 0 having changed nothing (issue #71).
+ * writer open finds another writer migrating the file (issue #71), or whose
+ * harvest claim finds another writer harvesting into it (issue #111), reports
+ * `skipped` with that conflict's reason and exits 0 having changed nothing.
  *
  * @module services/arxiv/mirror/refresh-subprocess
  */
@@ -37,7 +38,13 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getServerConfig } from '@/config/server-config.js';
 import { type HarvestResult, type MirrorLogger, runHarvest } from './runner.js';
-import { isMigrationConflict } from './store.js';
+import { MIRROR_SCHEMA_VERSION } from './schema.js';
+import {
+  isWriterConflict,
+  isWriterConflictReason,
+  MirrorStore,
+  type WriterConflictReason,
+} from './store.js';
 
 type LogLevel = 'debug' | 'info' | 'notice' | 'warning' | 'error';
 
@@ -50,11 +57,12 @@ export type RefreshCounts = Omit<HarvestResult, 'drained'>;
 /**
  * How one scheduled refresh ended without failing: the OAI list `drained`,
  * the run `partial`ly applied it and stopped at its deadline, or the tick was
- * `skipped` — a refresh was already running in this process, or the child
- * found another writer migrating the mirror file and changed nothing.
+ * `skipped` — a refresh was already running in this process (no `reason`), or
+ * the child found another writer migrating or harvesting into the mirror file
+ * (`reason`, the conflict's) and left the work to it.
  */
 export type RefreshOutcome =
-  | { outcome: 'skipped' }
+  | { outcome: 'skipped'; reason?: WriterConflictReason }
   | ({ outcome: 'drained' } & RefreshCounts)
   | ({ outcome: 'partial' } & RefreshCounts);
 
@@ -76,9 +84,10 @@ let activeChild: ChildProcess | undefined;
  * outcome once it exits 0: `drained` (logged at info) or `partial` — stopped at
  * its deadline with a checkpoint the next run resumes from (logged at notice).
  * Resolves `skipped`, with a warning and no spawn, when a refresh is already
- * running, and `skipped` (logged at info) when the child found another writer
- * migrating the mirror file: that writer finishes the upgrade, so the tick is
- * no failure (issue #71).
+ * running, and `skipped` (logged at info, naming the migration or the harvest)
+ * when the child found another writer migrating or harvesting into the mirror
+ * file: that writer finishes the work, so the tick is no failure (issues #71,
+ * #111).
  *
  * Rejects on spawn failure, a child `error` event, a non-zero exit, a timeout
  * kill, or an exit 0 that reported no outcome, so a harvest that never finished
@@ -197,31 +206,83 @@ export function runRefreshSubprocess(opts: {
 
 /**
  * A trigger for the server's reader to call when it finds the mirror on an
- * older schema version (issue #55). The first call made while no refresh is
- * running starts one refresh child, whose writer open migrates the file, so
- * the mirror serves again without waiting for the next cron tick. Every later
- * call does nothing: a run that fails is left to the cron, and a run skipped
- * because another writer is migrating the file leaves the upgrade to that
- * writer. The reader makes no call at all while a writer is migrating the file
- * (issue #71). The run's outcome is logged by {@link runRefreshSubprocess}.
+ * older schema version (issue #55). A call made while the trigger is armed and
+ * no refresh is running starts one refresh child, whose writer open migrates
+ * the file, so the mirror serves again without waiting for the next cron tick;
+ * any other call does nothing. The reader makes no call while a writer is
+ * migrating the file (issue #71). The run's outcome is logged by
+ * {@link runRefreshSubprocess}.
+ *
+ * Once the run settles, however it ended, the trigger re-reads the version at
+ * `path` through a fresh {@link MirrorStore.openReader} and re-arms only when
+ * the file reads current, so a file rewound after the run (`mirror:verify`'s
+ * full-text restore) starts another refresh (issue #116). Any other result
+ * leaves it spent for the process: a failed migration is left to the cron,
+ * another writer's migration to that writer, and a run that drained or
+ * stopped at its deadline with the file still older (a child older than this
+ * server) is logged as a warning. Re-arming takes a settle that reads current
+ * and each start a reader that reads older, so starts never outnumber the
+ * rewinds.
+ *
+ * @returns A promise that settles once the started run has and the trigger has
+ *   re-read the file (it never rejects), or `undefined` when the call started
+ *   nothing.
  */
-export function schemaUpgradeTrigger(opts: { timeoutMs: number; log: MirrorLogger }): () => void {
-  let started = false;
+export function schemaUpgradeTrigger(opts: {
+  log: MirrorLogger;
+  path: string;
+  timeoutMs: number;
+}): () => Promise<void> | undefined {
+  const { log, path } = opts;
+  let armed = true;
   return () => {
-    if (started || activeChild) return;
-    started = true;
-    opts.log.notice?.('Mirror file has an older schema; starting a refresh to migrate it');
-    runRefreshSubprocess(opts).catch(() => undefined);
+    if (!armed || activeChild) return;
+    armed = false;
+    log.notice?.('Mirror file has an older schema; starting a refresh to migrate it');
+    return runRefreshSubprocess(opts)
+      .catch(() => undefined)
+      .then(async (outcome) => {
+        const opened = await MirrorStore.openReader(path).catch((err: unknown) => {
+          log.warning?.('Mirror schema re-read after the upgrade refresh failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+        if (!opened) return;
+        if (opened.status === 'open') {
+          opened.store.close();
+          armed = true;
+          return;
+        }
+        if (outcome && outcome.outcome !== 'skipped') {
+          log.warning?.(
+            'Mirror refresh finished, yet the mirror file still records an older schema; no further upgrade refresh starts in this process',
+            {
+              status: opened.status,
+              ...('version' in opened && { schemaVersion: opened.version }),
+              expectedVersion: MIRROR_SCHEMA_VERSION,
+            },
+          );
+        }
+      });
   };
 }
 
 /**
  * Log a refresh the child reported: info when the list drained or another
- * writer's migration skipped it, notice when it stopped at its deadline.
+ * writer's migration or harvest skipped it, notice when it stopped at its
+ * deadline. A skip with no reason comes from a child older than issue #111,
+ * which skipped only for a migration.
  */
 function logOutcome(log: MirrorLogger, reported: RefreshOutcome): void {
   if (reported.outcome === 'skipped') {
-    log.info?.('Mirror refresh skipped: another writer is migrating the mirror file');
+    const { reason } = reported;
+    const work =
+      reason === 'harvest_in_progress' || reason === 'harvest_lease_lost'
+        ? 'harvesting into'
+        : 'migrating';
+    const message = `Mirror refresh skipped: another writer is ${work} the mirror file`;
+    if (reason) log.info?.(message, { reason });
+    else log.info?.(message);
     return;
   }
   const { outcome, ...counts } = reported;
@@ -240,7 +301,11 @@ function parseOutcomeLine(line: string): RefreshOutcome | undefined {
   if (typeof parsed !== 'object' || parsed === null) return;
   const { level: _level, msg, ...rest } = parsed as Record<string, unknown>;
   if (msg !== OUTCOME_MSG) return;
-  if (rest.outcome === 'skipped') return { outcome: 'skipped' };
+  if (rest.outcome === 'skipped') {
+    return isWriterConflictReason(rest.reason)
+      ? { outcome: 'skipped', reason: rest.reason }
+      : { outcome: 'skipped' };
+  }
   if (rest.outcome !== 'drained' && rest.outcome !== 'partial') return;
   return rest as RefreshOutcome;
 }
@@ -306,10 +371,11 @@ function isLogLevel(value: unknown): value is LogLevel {
 
 /**
  * Run one incremental refresh that stops by `deadline` (epoch ms) and report
- * how it ended. A writer open that finds another writer migrating the file
- * (`isMigrationConflict`) is logged at notice and reported `skipped`: the run
- * changed nothing, and that writer finishes the upgrade. Exported for tests;
- * the entry guard below wires signals and the deadline, then calls this.
+ * how it ended. A run that finds another writer migrating the file or
+ * harvesting into it (`isWriterConflict`) is logged at notice and reported
+ * `skipped` with the conflict's reason: that writer finishes the work. Exported
+ * for tests; the entry guard below wires signals and the deadline, then calls
+ * this.
  */
 export async function runRefreshChild(
   log: MirrorLogger,
@@ -320,9 +386,9 @@ export async function runRefreshChild(
     const { drained, ...counts } = await runHarvest({ log, signal }, { mode: 'refresh', deadline });
     return { outcome: drained ? 'drained' : 'partial', ...counts };
   } catch (err) {
-    if (!isMigrationConflict(err)) throw err;
+    if (!isWriterConflict(err)) throw err;
     log.notice?.(err.message, err.data);
-    return { outcome: 'skipped' };
+    return { outcome: 'skipped', reason: err.data.reason };
   }
 }
 

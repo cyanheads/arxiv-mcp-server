@@ -33,23 +33,29 @@ import { MirrorStore, resetStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
 import { readCommonMarkText } from '../../helpers/commonmark-text.js';
 
-const configOverrides: {
-  apiTimeoutMs: number;
-  mirrorEnabled: boolean;
-  mirrorFallbackLive: boolean;
-  mirrorPath: string;
-  mirrorRecentDaysLive: number;
-  readTimeoutMs: number;
-  requestDelayMs: number;
-} = {
-  apiTimeoutMs: 5000,
-  mirrorEnabled: true,
-  mirrorPath: '',
-  mirrorFallbackLive: true,
-  mirrorRecentDaysLive: 0,
-  readTimeoutMs: 50_000,
-  requestDelayMs: 0,
-};
+// Hoisted with the config mock: the search tool reads its config when it is
+// imported, before this file's own statements run (#121).
+const configOverrides = vi.hoisted(
+  (): {
+    apiTimeoutMs: number;
+    mirrorEnabled: boolean;
+    mirrorFallbackLive: boolean;
+    mirrorPath: string;
+    mirrorRecentDaysLive: number;
+    normalizeCategoryCase: boolean;
+    readTimeoutMs: number;
+    requestDelayMs: number;
+  } => ({
+    apiTimeoutMs: 5000,
+    mirrorEnabled: true,
+    mirrorPath: '',
+    mirrorFallbackLive: true,
+    mirrorRecentDaysLive: 0,
+    normalizeCategoryCase: true,
+    readTimeoutMs: 50_000,
+    requestDelayMs: 0,
+  }),
+);
 
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
@@ -64,6 +70,8 @@ vi.mock('@/config/server-config.js', () => ({
     mirrorRecentDaysLive: configOverrides.mirrorRecentDaysLive,
     mirrorOaiBaseUrl: 'https://oaipmh.arxiv.org/oai',
     mirrorOaiRequestDelayMs: 0,
+    normalizeCategoryCase: configOverrides.normalizeCategoryCase,
+    optionalQuery: true,
   }),
 }));
 
@@ -878,6 +886,108 @@ describe('ArxivService — mirror integration', () => {
   });
 
   // -------------------------------------------------------------------------
+  // Category codes in another case read as their taxonomy spelling (#118)
+  // -------------------------------------------------------------------------
+
+  describe('category codes in another case (#118)', () => {
+    beforeEach(async () => {
+      const store = await MirrorStore.open(configOverrides.mirrorPath);
+      store.applyBatch(
+        (
+          [
+            ['2401.40001', 'cs.CL'],
+            ['2401.40002', 'math.NA cs.NA'],
+            ['2401.40003', 'eess.SY cs.SY'],
+            // A legacy flat paper, filed against the archive before it was subdivided.
+            ['2401.40004', 'astro-ph'],
+            ['2401.40005', 'astro-ph.GA'],
+          ] as const
+        ).map(([paper_id, categories]) =>
+          mkRecord({ paper_id, identifier: `oai:arXiv.org:${paper_id}`, categories }),
+        ),
+        [],
+      );
+      store.close();
+    });
+
+    afterEach(() => {
+      configOverrides.normalizeCategoryCase = true;
+    });
+
+    const search = (query: string | undefined, options: { category?: string } = {}) =>
+      service.search(query, { maxResults: 50, ...options }, createMockContext());
+    const idsOf = (result: { papers: { id: string }[] }) => result.papers.map((p) => p.id).sort();
+
+    it.each([
+      ['cat:cs.cl', {}, ['2401.40001v1'], 'cat:cs.CL'],
+      ['cat:CS.CL', {}, ['2401.40001v1'], 'cat:cs.CL'],
+      ['cat:"cs.cl"', {}, ['2401.40001v1'], 'cat:cs.CL'],
+      [
+        'cat:CS',
+        {},
+        ['2401.10001v1', '2401.40001v1', '2401.40002v1', '2401.40003v1'],
+        '(cat:cs* OR cat:math.NA OR cat:eess.SY)',
+      ],
+      // The whole archive, its legacy flat paper included.
+      ['cat:ASTRO-PH', {}, ['2401.10002v3', '2401.40004v1', '2401.40005v1'], 'cat:astro-ph*'],
+      ['cat:cs.na', {}, ['2401.40002v1'], 'cat:math.NA'],
+      ['ti:default', { category: 'CS.NA' }, ['2401.40002v1'], '(ti:default) AND cat:math.NA'],
+      ['ti:default', { category: ' cs.CL ' }, ['2401.40001v1'], '(ti:default) AND cat:cs.CL'],
+      // With no query (#121) the category option folds alone.
+      [undefined, { category: 'CS.NA' }, ['2401.40002v1'], 'cat:math.NA'],
+      [
+        undefined,
+        { category: 'CS' },
+        ['2401.10001v1', '2401.40001v1', '2401.40002v1', '2401.40003v1'],
+        '(cat:cs* OR cat:math.NA OR cat:eess.SY)',
+      ],
+      // Answered on the mirror as cat:cs.* is: unfolded it named no code and went live.
+      [
+        'cat:CS.*',
+        {},
+        ['2401.10001v1', '2401.40001v1', '2401.40002v1', '2401.40003v1'],
+        '(cat:cs.* OR cat:math.NA OR cat:eess.SY)',
+      ],
+    ])(
+      'answers %s %j on the mirror as its taxonomy spelling',
+      async (query, options, ids, echo) => {
+        const result = await search(query, options);
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(idsOf(result)).toEqual(ids);
+        expect(result.total_results).toBe(ids.length);
+        expect(result.effective_query).toBe(echo);
+      },
+    );
+
+    it('replays each echo to the same set on the mirror', async () => {
+      for (const query of ['cat:cs.cl', 'cat:CS', 'cat:ASTRO-PH', 'cat:CS.*']) {
+        const first = await search(query);
+        const replayed = await search(first.effective_query);
+        expect(idsOf(replayed)).toEqual(idsOf(first));
+        expect(first.total_results).toBeGreaterThan(0);
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('with ARXIV_NORMALIZE_CATEGORY_CASE=false, reads every code as written', async () => {
+      configOverrides.normalizeCategoryCase = false;
+      for (const query of ['cat:cs.cl', 'cat:CS', 'cat:ASTRO-PH', 'cat:cs.na']) {
+        const result = await search(query);
+        expect(result.total_results, query).toBe(0);
+        expect(result.effective_query).toBe(query);
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+      // A wildcard naming no code goes live as written (`empty_category`).
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      expect((await search('cat:CS.*')).effective_query).toBe('cat:CS.*');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await expect(search('ti:default', { category: 'cs.cl' })).rejects.toMatchObject({
+        data: { reason: 'unknown_category', category: 'cs.cl' },
+      });
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // getPapers — a failed live patch-up keeps what the mirror served (#67)
   // -------------------------------------------------------------------------
 
@@ -923,6 +1033,18 @@ describe('ArxivService — mirror integration', () => {
             .mockRejectedValueOnce(new TypeError('fetch failed')),
         'arXiv API network error',
         2,
+      ],
+      [
+        'an HTTP 403 refusing this server, never retried (#124)',
+        () =>
+          mockFetch.mockResolvedValueOnce(
+            new Response('<html><head><title>403 Forbidden</title></head></html>', {
+              status: 403,
+              headers: { 'content-type': 'text/html' },
+            }),
+          ),
+        "arXiv refused this server's request (HTTP 403 Forbidden)",
+        1,
       ],
     ];
     for (const [failure, answer, named, requests] of failures) {
@@ -2224,6 +2346,53 @@ describe('ArxivService — mirror integration', () => {
       }
     });
 
+    // Issue #123: the translator's exact-title bound reaches the store, and a
+    // title that is exactly the phrase leads, though its long row sinks it in BM25.
+    it('ranks an exact ti: title first on the mirror (#123)', async () => {
+      const writer = await MirrorStore.open(configOverrides.mirrorPath);
+      writer.applyBatch(
+        [
+          mkRecord({
+            paper_id: '1706.03762',
+            title: 'Attention Is All You Need',
+            authors: Array.from({ length: 8 }, (_, i) => `First${i} Last${i}`).join(', '),
+            abstract: Array.from({ length: 150 }, (_, i) => `pad${i}`).join(' '),
+          }),
+          mkRecord({ paper_id: '2401.20001', title: 'Why Attention Is All You Need' }),
+        ],
+        [],
+      );
+      writer.close();
+      initArxivService({ mirrorSearcher: searchInThread });
+      const searchSpy = vi.spyOn(MirrorStore.prototype, 'search');
+      try {
+        const result = await runToolContract(arxivSearchPapers, {
+          query: 'ti:"attention is all you need"',
+        });
+        expect(result.isError, JSON.stringify(result)).toBeFalsy();
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(searchSpy.mock.calls[0]?.[0]).toMatchObject({
+          sortBy: 'relevance',
+          titleLengthBound: 50,
+        });
+        const ids = (result.structuredContent as { papers: { id: string }[] }).papers.map(
+          (p) => p.id,
+        );
+        expect(ids).toEqual(['1706.03762v1', '2401.20001v1']);
+        const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+        expect(text).toContain('2401.20001v1');
+        expect(text.indexOf('1706.03762v1')).toBeLessThan(text.indexOf('2401.20001v1'));
+
+        // A query no value of which reaches the title carries no bound.
+        searchSpy.mockClear();
+        await runToolContract(arxivSearchPapers, { query: 'abs:attention' });
+        expect(searchSpy).toHaveBeenCalledTimes(1);
+        expect(searchSpy.mock.calls[0]?.[0]).not.toHaveProperty('titleLengthBound');
+      } finally {
+        searchSpy.mockRestore();
+      }
+    });
+
     // -----------------------------------------------------------------------
     // Issue #13 — translator/FTS5 adjacency. These queries previously emitted
     // FTS5 expressions that SQLite rejected with a raw `fts5: syntax error`;
@@ -2455,10 +2624,15 @@ describe('ArxivService — mirror integration', () => {
       it.each([
         // A paper must carry both codes: each lifted cat: is its own group.
         ['cat:cs.LG AND cat:math.AG', ['2403.10001']],
-        ['transformer AND cat:cs.AI', ['2403.10004']],
+        // `transformer` stems as arXiv stems it, so it also meets the outer
+        // fixture's cs.AI "Mirror Paper One on Transformers" (#112).
+        ['transformer AND cat:cs.AI', ['2401.10001', '2403.10004']],
         // An OR-ed set of cat: operands is one group: both codes admit papers,
         // and together they keep out the stat.ML 2403.10005.
-        ['(cat:cs.LG OR cat:cs.AI) AND transformer', ['2403.10001', '2403.10002', '2403.10004']],
+        [
+          '(cat:cs.LG OR cat:cs.AI) AND transformer',
+          ['2401.10001', '2403.10001', '2403.10002', '2403.10004'],
+        ],
         // The cat: sits on the left of the ANDNOT, so it is a conjunct and the
         // ANDNOT keeps excluding the surveys.
         ['au:hinton AND cat:cs.LG ANDNOT ti:survey', ['2403.10002']],
@@ -3388,6 +3562,61 @@ describe('ArxivService — mirror integration', () => {
         }
         expect(mockFetch).toHaveBeenCalledTimes(1);
       }, 30_000);
+
+      // Issue #121: with no query the category filters once, so one code
+      // counts exactly, as the same code written into query does; a window
+      // alone stays a floor.
+      it('counts a category-only search with no query exactly, as its replayed echo does', async () => {
+        seedBulk(50_000, 'ubiquitous');
+        initArxivService();
+        // The input type keeps `query` required: the switch that makes it optional is read at runtime.
+        const run = (args: Record<string, unknown>) =>
+          runToolContract(arxivSearchPapers, { max_results: 2, ...args } as never);
+        const idsOf = (result: { structuredContent?: unknown }) =>
+          (result.structuredContent as { papers: { id: string }[] }).papers.map((p) => p.id);
+
+        const byCategory = await run({ category: 'cs.LG' });
+        const withWindow = await run({ category: 'cs.LG', submitted_from: '2023-01-01' });
+        const windowAlone = await run({ query: '', submitted_from: '2023-01-01' });
+
+        const window = 'submittedDate:[202301010000 TO 300001010000]';
+        expect(byCategory.structuredContent).toMatchObject({
+          effectiveQuery: 'cat:cs.LG',
+          totalFound: 50_001,
+          shown: 2,
+        });
+        expect(withWindow.structuredContent).toMatchObject({
+          effectiveQuery: `cat:cs.LG AND ${window}`,
+          totalFound: 50_001,
+        });
+        for (const result of [byCategory, withWindow]) {
+          expect(result.isError, JSON.stringify(result)).toBeFalsy();
+          expect(idsOf(result)).toHaveLength(2);
+          expect(result.structuredContent).not.toHaveProperty('totalFoundIsLowerBound');
+          expect(textOf(result)).not.toContain('Lower Bound');
+          expect(textOf(result)).not.toContain('or more');
+        }
+        expect(windowAlone.structuredContent).toMatchObject({
+          effectiveQuery: window,
+          totalFound: 50_000,
+          totalFoundIsLowerBound: true,
+        });
+
+        // Replaying each echo as query, with no other filter, gives the same page and total.
+        for (const original of [byCategory, withWindow, windowAlone]) {
+          const { effectiveQuery, totalFound } = original.structuredContent as {
+            effectiveQuery: string;
+            totalFound: number;
+          };
+          const replay = await run({ query: effectiveQuery });
+          expect(replay.structuredContent, effectiveQuery).toMatchObject({
+            effectiveQuery,
+            totalFound,
+          });
+          expect(idsOf(replay), effectiveQuery).toEqual(idsOf(original));
+        }
+        expect(mockFetch).not.toHaveBeenCalled();
+      }, 30_000);
     });
   });
 
@@ -3916,7 +4145,7 @@ describe('ArxivService — mirror integration', () => {
       await termLess();
 
       expect(mockFetch).not.toHaveBeenCalled();
-      expect(schemaShape(configOverrides.mirrorPath).version).toBe(8);
+      expect(schemaShape(configOverrides.mirrorPath).version).toBe(9);
     }, 30_000);
 
     it('answers a term search live from the rewind until the writer records the current version, on the worker and the request-thread store, then from the mirror again', async () => {

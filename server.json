@@ -57,6 +57,34 @@
           "default": "50000"
         },
         {
+          "name": "ARXIV_NORMALIZE_CATEGORY_CASE",
+          "description": "Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_ACCEPT_DOI_AND_AR5IV_IDS",
+          "description": "Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_CLAMP_LIMITS",
+          "description": "Serve a max_results above the page cap (500) at the cap. Set false to reject it.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_OPTIONAL_QUERY",
+          "description": "Let arxiv_search_papers run on its filters alone, with no query. Set false to require a query.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -115,6 +143,34 @@
           "format": "string",
           "isRequired": false,
           "default": "50000"
+        },
+        {
+          "name": "ARXIV_NORMALIZE_CATEGORY_CASE",
+          "description": "Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_ACCEPT_DOI_AND_AR5IV_IDS",
+          "description": "Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_CLAMP_LIMITS",
+          "description": "Serve a max_results above the page cap (500) at the cap. Set false to reject it.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_OPTIONAL_QUERY",
+          "description": "Let arxiv_search_papers run on its filters alone, with no query. Set false to require a query.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",

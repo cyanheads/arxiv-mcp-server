@@ -1,13 +1,16 @@
 /**
  * @fileoverview The spelling the mirror gives author names, as arXiv's author
- * search reads them (issues #100, #106, #107). arXiv folds an author name to
- * ASCII — `ł`, `ø`, `ß`, and the other letters below, and every accent —, then
- * applies German normalization (`ae` → `a`, `oe` → `o`, and `ue` → `u` unless
- * the `u` follows a vowel, `y`, or `q`) and Scandinavian folding (`aa`, `ae`,
- * `ao` → `a`; `oe`, `oo` → `o`), so `Müller`, `Mueller`, and `Muller` are one
- * name live, as are `Kjærgaard` and `Kjargard`, and `Gao` and `Ga`. It keeps a
- * hyphenated name one word (`au:jarillo` and `au:jarillo-herrero` share no
- * paper), while the FTS5 tokenizer splits at `-` in every column.
+ * search reads them (issues #100, #106, #107, #112). arXiv folds an author name
+ * to ASCII — `ł`, `ø`, `ß`, and the other letters below, and every accent —,
+ * then applies German normalization (`ae` → `a`, `oe` → `o`, and `ue` → `u`
+ * unless the `u` follows a vowel, `y`, or `q`) and Scandinavian folding (`aa`,
+ * `ae`, `ao` → `a`; `oe`, `oo` → `o`), so `Müller`, `Mueller`, and `Muller` are
+ * one name live, as are `Kjærgaard` and `Kjargard`, and `Gao` and `Ga`. It
+ * keeps a hyphenated name one word (`au:jarillo` and `au:jarillo-herrero` share
+ * no paper), while the FTS5 tokenizer splits at `-` in every column. It does
+ * not stem, while the tokenizer stems every column (`porter`), so the fold
+ * ends by shielding each author word from the stemmer: `au:Williams` never
+ * matches `William`.
  *
  * One ordered list of steps feeds both sides: {@link foldAuthorsSql} folds the
  * `authors` column in the schema's content view and sync triggers, and
@@ -55,23 +58,65 @@ const LETTER_FOLDS: readonly (readonly [letter: string, ascii: string])[] = [
 
 /**
  * Every precomposed letter of Latin-1 Supplement and Latin Extended-A
- * (U+00C0–U+017F) whose canonical decomposition is `a`, `e`, `o`, or `u` and a
- * mark, both cases, to that base letter: 72 letters. The tokenizer would strip
- * these accents itself, but only after the pair steps have run, so without
- * this step `Joël` would index as `joel` while `au:Joel` folds to `jol`, and
- * `Argüelles` would keep the `üe` arXiv folds. Canonical decompositions never
- * change, so the list is fixed.
+ * (U+00C0–U+017F) whose canonical decomposition is an ASCII letter and a mark,
+ * both cases, to that base letter: 161 letters. The tokenizer would strip these
+ * accents itself, but only after the fold has run, so without this step `Joël`
+ * would index as `joel` while `au:Joel` folds to `jol`, `Argüelles` would keep
+ * the `üe` arXiv folds, and `Novotný` would end in a `y` the shield never saw,
+ * which the stemmer then rewrites (`novotni`) while `au:Novotny` keeps it.
+ * Canonical decompositions never change, so the list is fixed.
  */
-const ACCENTED_VOWEL_FOLDS: readonly (readonly [letter: string, base: string])[] = Array.from(
+const ACCENTED_LETTER_FOLDS: readonly (readonly [letter: string, base: string])[] = Array.from(
   { length: 0x17f - 0xc0 + 1 },
   (_, i) => String.fromCharCode(0xc0 + i),
 ).flatMap((letter) => {
   const [base = '', ...marks] = letter.normalize('NFD');
-  return marks.length > 0 && 'aeouAEOU'.includes(base) ? [[letter, base] as const] : [];
+  return marks.length > 0 && /^[A-Za-z]$/.test(base) ? [[letter, base] as const] : [];
 });
 
-/** The first stage: each single letter to its ASCII spelling. No spelling holds a letter of the stage. */
-const SPELLING_STEPS = [...LETTER_FOLDS, ...ACCENTED_VOWEL_FOLDS];
+/**
+ * Every other letter of the Basic Multilingual Plane that the tokenizer itself
+ * folds to a letter a later step of the fold reads — `a`, `o`, or one of
+ * {@link SHIELDED_LETTERS} (the pairs read only these and `q`, which no letter
+ * folds to) — keyed by that letter: 269 letters of Latin Extended-B and Latin
+ * Extended Additional (Romanian `ș` and `ț`, Vietnamese `ả`, `ễ`, and `ỳ`,
+ * Pinyin `ǔ`), plus `ſ`, which folds by case, and the Ångström sign. Measured
+ * by tokenizing each code point with the index's tokenizer, which folds no
+ * letter outside the BMP to ASCII; NFD is not the test, since it gives `ſ` and
+ * `ẛ` no ASCII base while the tokenizer folds both to `s`. The tokenizer folds
+ * only after the fold has run, so without this step the shield would follow
+ * such a letter's ASCII spelling but not the letter (`Nguyễn` would index as
+ * `nguyen` with no shield after its `e` while `au:Nguyen` shields it, and
+ * `Pătraș` would end in an `s` the stemmer strips), and the pairs would miss it
+ * (`Thảo` would index as `thao` while `au:Thao` folds to `tha`, as arXiv
+ * does). Each letter is one UTF-16 code unit, spelled in lower case as the
+ * tokenizer spells it.
+ */
+const TOKENIZER_FOLDS: readonly (readonly [letter: string, base: string])[] = Object.entries({
+  a: 'ǍǎǞǟǺǻȀȁȂȃȦȧḀḁẠạẢảẤấẦầẨẩẪẫẬậẮắẰằẲẳẴẵẶặÅ',
+  o: 'ƠơǑǒǪǫǬǭȌȍȎȏȪȫȬȭȮȯȰȱṌṍṎṏṐṑṒṓỌọỎỏỐốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợ',
+  s: 'ſȘșṠṡṢṣṤṥṦṧṨṩẛ',
+  d: 'ḊḋḌḍḎḏḐḑḒḓ',
+  g: 'ǦǧǴǵḠḡ',
+  y: 'ȲȳẎẏẙỲỳỴỵỶỷỸỹ',
+  l: 'ḶḷḸḹḺḻḼḽ',
+  i: 'ǏǐȈȉȊȋḬḭḮḯỈỉỊị',
+  r: 'ȐȑȒȓṘṙṚṛṜṝṞṟ',
+  n: 'ǸǹṄṅṆṇṈṉṊṋ',
+  m: 'ḾḿṀṁṂṃ',
+  e: 'ȄȅȆȇȨȩḔḕḖḗḘḙḚḛḜḝẸẹẺẻẼẽẾếỀềỂểỄễỆệ',
+  c: 'Ḉḉ',
+  t: 'ȚțṪṫṬṭṮṯṰṱẗ',
+  u: 'ƯưǓǔǕǖǗǘǙǚǛǜȔȕȖȗṲṳṴṵṶṷṸṹṺṻỤụỦủỨứỪừỬửỮữỰự',
+}).flatMap(([base, letters]) => [...letters].map((letter) => [letter, base] as const));
+
+/**
+ * The first stage: each single letter to its ASCII spelling, so the pair steps
+ * and the shield see every letter as arXiv's author search spells it. No
+ * spelling holds a letter of the stage, and every letter of it is U+00C0 or
+ * above, which both folds rely on to pass ASCII by.
+ */
+const SPELLING_STEPS = [...LETTER_FOLDS, ...ACCENTED_LETTER_FOLDS, ...TOKENIZER_FOLDS];
 
 /** Holds the place of a `ue` the German step keeps, while every other `ue` folds. */
 const KEPT_UE = '\u0001';
@@ -103,12 +148,44 @@ const PAIR_STEPS: readonly (readonly [pair: string, spelling: string])[] = [
   ['-', HYPHEN_IN_WORD],
 ];
 
-/** `text` as an SQL string expression, {@link KEPT_UE} and {@link HYPHEN_IN_WORD} spelled `char(n)`. */
+/**
+ * What the fold writes after each letter of {@link SHIELDED_LETTERS}: U+E001, a
+ * private-use character the tokenizer keeps inside a token, as it keeps
+ * {@link HYPHEN_IN_WORD}.
+ */
+const STEM_SHIELD = String.fromCharCode(0xe001);
+
+/**
+ * The last letter of every suffix a step of Porter's (1980) stemmer removes or
+ * rewrites, which FTS5's `porter` implements (issue #112). With
+ * {@link STEM_SHIELD} after each, no author word ends in one, so the stemmer
+ * leaves every author word as written, as arXiv's author search reads it:
+ * `au:Williams` keeps `William` out, and `Lopez-Ramos` keeps its `s`. Every
+ * letter the tokenizer folds to one of these is spelled as it first
+ * ({@link TOKENIZER_FOLDS}), so the shield follows it too (`au:Patras` matches
+ * `Pătraș`).
+ */
+const SHIELDED_LETTERS = 'sdgylirnmectu';
+
+/** The last stage, after the pairs: each letter of {@link SHIELDED_LETTERS} gains {@link STEM_SHIELD}. */
+const SHIELD_STEPS: readonly (readonly [letter: string, shielded: string])[] = [
+  ...SHIELDED_LETTERS,
+].map((letter) => [letter, `${letter}${STEM_SHIELD}`] as const);
+
+/** The placeholders an SQL string spells as `char(n)`, since none is printable. */
+const SPELLED_BY_CODE: ReadonlySet<string> = new Set([KEPT_UE, HYPHEN_IN_WORD, STEM_SHIELD]);
+
+/**
+ * `text` as an SQL string expression, each of {@link SPELLED_BY_CODE} spelled
+ * `char(n)`, as is each character NFC rewrites (the Ångström sign U+212B), so
+ * a copy of the SQL that passes through an editor or tool that normalizes text
+ * (`schema.sql`) keeps every character the fold matches.
+ */
 function sqlText(text: string): string {
   const parts: string[] = [];
   let quoted = '';
   for (const ch of text) {
-    if (ch !== KEPT_UE && ch !== HYPHEN_IN_WORD) {
+    if (!SPELLED_BY_CODE.has(ch) && ch.normalize('NFC') === ch) {
       quoted += ch;
       continue;
     }
@@ -124,15 +201,33 @@ const sqlReplace = (expr: string, [from, to]: readonly [string, string]) =>
   `replace(${expr}, ${sqlText(from)}, ${sqlText(to)})`;
 
 /**
+ * `expr` through the first stage, whose `replace()` calls, one per letter, cost
+ * a row about nine tenths of the whole fold, run only on a value that can hold
+ * one of its letters. Every letter of the stage is outside ASCII, and in a
+ * UTF-8 file a value's bytes outnumber its characters exactly when it holds a
+ * character outside ASCII or a NUL (`length()` counts characters up to the
+ * first NUL), so a value whose two counts agree passes through unchanged, as
+ * the stage would leave it. `CAST(… AS TEXT)` reads a blob as its text, as
+ * `replace()` does; NULL takes the stage and stays NULL. In a UTF-16 file every
+ * non-empty value has more bytes than characters and takes the stage. Either
+ * branch gives `lower()` the same text, so the fold is byte-identical to the
+ * stage run on every value.
+ */
+const spellingSql = (expr: string) =>
+  `CASE WHEN length(CAST(${expr} AS BLOB)) = length(CAST(${expr} AS TEXT)) THEN ${expr} ELSE ${SPELLING_STEPS.reduce(sqlReplace, expr)} END`;
+
+/**
  * `expr` folded, as one SQL expression of nested `replace()` calls around one
- * `lower()`, so every writer and driver — the sqlite3 CLI and a writer built
- * before the fold included — computes it alike. SQLite's `replace()` matches
- * left to right without overlap and its built-in `lower()` folds ASCII only,
- * as {@link foldAuthorText} does. `expr` is trusted SQL (a column reference);
- * no step's text holds a quote.
+ * `lower()`, the first stage's behind a `CASE`, so every writer and driver —
+ * the sqlite3 CLI and a writer built before the fold included — computes it
+ * alike. SQLite's `replace()` matches left to right without overlap and its
+ * built-in `lower()` folds ASCII only, as {@link foldAuthorText} does. `expr`
+ * is trusted SQL naming a column, read four times (a `?` would be four
+ * parameters); no step's text holds a quote.
  */
 export function foldAuthorsSql(expr: string): string {
-  return PAIR_STEPS.reduce(sqlReplace, `lower(${SPELLING_STEPS.reduce(sqlReplace, expr)})`);
+  const paired = PAIR_STEPS.reduce(sqlReplace, `lower(${spellingSql(expr)})`);
+  return SHIELD_STEPS.reduce(sqlReplace, paired);
 }
 
 /** Each first-stage letter and its spelling lowered, as `lower()` leaves it. */
@@ -140,13 +235,18 @@ const LOWERED_SPELLING: ReadonlyMap<string, string> = new Map(
   SPELLING_STEPS.map(([letter, ascii]) => [letter, ascii.toLowerCase()]),
 );
 
+/** Each letter of {@link SHIELDED_LETTERS}, wherever it stands. */
+const SHIELDED_LETTER = new RegExp(`[${SHIELDED_LETTERS}]`, 'g');
+
 /**
  * `value` folded as {@link foldAuthorsSql} folds a column. The first stage and
  * `lower()` run as one pass, which gives what running them in turn gives:
  * every first-stage letter is one code unit and no spelling holds one, so
  * their order cannot matter, and an ASCII capital is no such letter. The pair
  * steps then run in order through `replaceAll`, left to right without
- * overlap, as `replace()` runs them. Linear in `value`.
+ * overlap, as `replace()` runs them. The shield runs as one pass too: each of
+ * its steps writes after its own letter a character no step matches, so their
+ * order cannot matter either. Linear in `value`.
  */
 export function foldAuthorText(value: string): string {
   let out = '';
@@ -165,5 +265,14 @@ export function foldAuthorText(value: string): string {
   }
   let folded = from === 0 ? value : out + value.slice(from);
   for (const [pair, spelling] of PAIR_STEPS) folded = folded.replaceAll(pair, spelling);
-  return folded;
+  return folded.replace(SHIELDED_LETTER, `$&${STEM_SHIELD}`);
+}
+
+/**
+ * Text {@link foldAuthorText} folded, without its {@link STEM_SHIELD}, so a
+ * folded word compares with plain text: `the` folds to `t`, U+E001, `he`,
+ * U+E001, which no plain word list holds. Linear in `folded`.
+ */
+export function withoutStemShield(folded: string): string {
+  return folded.replaceAll(STEM_SHIELD, '');
 }

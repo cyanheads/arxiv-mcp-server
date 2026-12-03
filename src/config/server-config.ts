@@ -39,6 +39,21 @@ const ServerConfigSchema = z.object({
   // SIGKILL, at the budget are only the backstop for a child that overruns.
   // Default 2h. See issues #22, #39.
   mirrorRefreshTimeoutMs: z.coerce.number().min(0).default(7_200_000),
+
+  /**
+   * Off switches for input forms the server accepts that earlier releases
+   * rejected. Each defaults on; `false` restores the earlier, stricter
+   * behavior.
+   */
+  // Fold category codes in another case to their taxonomy spelling (#118).
+  normalizeCategoryCase: z.stringbool().default(true),
+  // Accept arXiv DOIs and ar5iv URLs as paper IDs (#122).
+  acceptDoiAndAr5ivIds: z.stringbool().default(true),
+  // Serve an over-cap arxiv_search_papers max_results at the page cap instead
+  // of rejecting it (#120).
+  clampLimits: z.stringbool().default(true),
+  // Let arxiv_search_papers run on its filters alone, with no query (#121).
+  optionalQuery: z.stringbool().default(true),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
@@ -61,6 +76,10 @@ export function getServerConfig(): ServerConfig {
     mirrorOaiBaseUrl: 'ARXIV_MIRROR_OAI_BASE_URL',
     mirrorOaiRequestDelayMs: 'ARXIV_MIRROR_OAI_REQUEST_DELAY_MS',
     mirrorRefreshTimeoutMs: 'ARXIV_MIRROR_REFRESH_TIMEOUT_MS',
+    normalizeCategoryCase: 'ARXIV_NORMALIZE_CATEGORY_CASE',
+    acceptDoiAndAr5ivIds: 'ARXIV_ACCEPT_DOI_AND_AR5IV_IDS',
+    clampLimits: 'ARXIV_CLAMP_LIMITS',
+    optionalQuery: 'ARXIV_OPTIONAL_QUERY',
   });
   return _config;
 }

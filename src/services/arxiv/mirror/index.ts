@@ -6,7 +6,7 @@
 export type { HarvesterOptions } from './harvester.js';
 export { fetchListRecordsPage, harvestPages, parseListRecords } from './harvester.js';
 export type { MirrorQuery, TranslatedQuery } from './query.js';
-export { expandCategoryOperands, translateQuery } from './query.js';
+export { expandCategoryOperands, foldCategoryOperands, translateQuery } from './query.js';
 export type {
   MirrorNotReady,
   MirrorSearcher,
@@ -21,7 +21,7 @@ export { runHarvest } from './runner.js';
 export type { MirrorReaderOpen } from './store.js';
 export {
   isDriverError,
-  isMigrationConflict,
+  isWriterConflict,
   MIRROR_SEARCH_MATCH_CAP,
   MirrorStore,
   normalizeDateToIso,

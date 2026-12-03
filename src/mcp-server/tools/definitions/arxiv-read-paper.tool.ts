@@ -7,7 +7,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
-import { normalizePaperId, PAPER_ID_FORMS, PAPER_SEARCH_HINT } from '@/services/arxiv/paper-id.js';
+import {
+  doiAndAr5ivClause,
+  PAPER_SEARCH_HINT,
+  paperIdForms,
+  paperIdFromInput,
+} from '@/services/arxiv/paper-id.js';
 import {
   type OutlineEntry,
   OutlineEntrySchema,
@@ -130,8 +135,16 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     {
       reason: 'invalid_request',
       code: JsonRpcErrorCode.InvalidRequest,
-      when: 'arXiv rejected the metadata lookup (HTTP 4xx other than 429).',
+      when: 'arXiv rejected the metadata lookup (HTTP 4xx other than 403 and 429).',
       recovery: 'Verify the paper ID format (e.g., "2401.12345" or "2401.12345v2") and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'access_denied',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: "arXiv refused this server's metadata lookup or PDF download (HTTP 403 Forbidden), whatever the paper ID.",
+      recovery:
+        "arXiv is refusing this server's requests, so changing the paper ID will not help; retry later.",
       thrownBy: 'service',
     },
   ],
@@ -141,9 +154,12 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .string()
       .trim()
       .min(1, 'Paper ID cannot be empty. Provide an arXiv ID (e.g., "2401.12345").')
-      .describe(
-        'arXiv paper ID: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment.',
-      ),
+      // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
+      .meta({
+        get description() {
+          return `arXiv paper ID: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}.`;
+        },
+      }),
     max_characters: z
       .number()
       .int()
@@ -224,11 +240,11 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
   }),
 
   async handler(input, ctx) {
-    const paperId = normalizePaperId(input.paper_id);
+    const paperId = paperIdFromInput(input.paper_id, ctx);
     if (!paperId) {
       throw ctx.fail(
         'invalid_id',
-        `'${input.paper_id}' is not an arXiv ID. Use ${PAPER_ID_FORMS}.`,
+        `'${input.paper_id}' is not an arXiv ID. Use ${paperIdForms()}.`,
         { paperId: input.paper_id },
       );
     }

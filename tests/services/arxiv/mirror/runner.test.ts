@@ -29,7 +29,9 @@ import { worstCasePageFetchMs } from '@/services/arxiv/mirror/harvester.js';
 import { runHarvest } from '@/services/arxiv/mirror/runner.js';
 import { MIRROR_FTS_STATEMENTS, MIRROR_SCHEMA_VERSION } from '@/services/arxiv/mirror/schema.js';
 import { MirrorStore, openStore, resetStore } from '@/services/arxiv/mirror/store.js';
+import { shielded } from '../../../helpers/author-shield.js';
 import { V7_FTS_STATEMENTS } from '../../../helpers/v7-fts-statements.js';
+import { V8_FTS_STATEMENTS } from '../../../helpers/v8-fts-statements.js';
 
 const config = {
   apiTimeoutMs: 15_000,
@@ -1151,6 +1153,548 @@ describe('runHarvest', () => {
   });
 
   // -------------------------------------------------------------------------
+  // One harvest at a time (#111)
+  // -------------------------------------------------------------------------
+
+  describe('one harvest at a time (#111)', () => {
+    const TTL_MS = 5 * 60_000;
+    const RENEW_MS = 60_000;
+    const WAIT_MSG = 'arXiv OAI-PMH unavailable; waiting, then re-sending the same request';
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    interface LeaseRow {
+      holder: string;
+      pid: number;
+      renewed_at: string;
+      started_at: string;
+    }
+
+    /** The `harvest_lease` row, read through a connection of its own; `null` for none. */
+    function leaseRow(): LeaseRow | null {
+      const db = new Database(config.mirrorPath, { readonly: true });
+      const row = db
+        .query('SELECT holder, pid, started_at, renewed_at FROM harvest_lease WHERE id = 1')
+        .get() as LeaseRow | null;
+      db.close();
+      return row;
+    }
+
+    /** Leave another writer's lease on the file, last renewed `ageMs` before now. */
+    function plantLease(ageMs: number): void {
+      const db = new Database(config.mirrorPath);
+      db.run(
+        `INSERT OR REPLACE INTO harvest_lease(id, holder, pid, started_at, renewed_at)
+         VALUES (1, 'another-harvester', 4242, '2026-06-05T00:00:00.000Z', ?)`,
+        [new Date(Date.now() - ageMs).toISOString()],
+      );
+      db.close();
+    }
+
+    /** Another writer takes the lease over and checkpoints, as a run that found it lapsed would. */
+    function takeOver(): void {
+      const db = new Database(config.mirrorPath);
+      db.run(
+        `UPDATE harvest_lease SET holder = 'another-harvester', pid = 4242, renewed_at = ? WHERE id = 1`,
+        [new Date().toISOString()],
+      );
+      db.run(
+        `UPDATE harvest_state SET status = 'in_progress', last_datestamp = '2026-07-01',
+           resumption_token = NULL, error_message = NULL WHERE id = 1`,
+      );
+      db.close();
+    }
+
+    /** Every row a run writes: the checkpoint, the papers, and the lease. */
+    function fileRows() {
+      const db = new Database(config.mirrorPath, { readonly: true });
+      const rows = {
+        state: db.query('SELECT * FROM harvest_state').get(),
+        papers: db.query('SELECT id FROM papers ORDER BY id').all(),
+        lease: db.query('SELECT * FROM harvest_lease').all(),
+      };
+      db.close();
+      return rows;
+    }
+
+    /** What another writer's takeover leaves, which a run that lost its lease must not touch. */
+    const TAKEN_OVER = {
+      state: {
+        status: 'in_progress',
+        last_datestamp: '2026-07-01',
+        resumption_token: null,
+        error_message: null,
+      },
+      lease: [{ holder: 'another-harvester', pid: 4242 }],
+    };
+
+    it('fails a second run before any request while another run harvests, changing no row, and the first drains with its own checkpoint', async () => {
+      let reachedPage2!: () => void;
+      const atPage2 = new Promise<void>((r) => {
+        reachedPage2 = r;
+      });
+      let answerPage2!: (res: Response) => void;
+      mockFetch.mockImplementation(async (url) => {
+        const u = oaiUrl(url);
+        requests.push(u);
+        if (tokenOf(u) === 'tok-1') {
+          reachedPage2();
+          return new Promise<Response>((r) => {
+            answerPage2 = r;
+          });
+        }
+        // The first run's first page; a run starting from a checkpoint gets one of its own.
+        return new Response(
+          fromOf(u)
+            ? listRecords([record('2607.00001', '2026-07-01')])
+            : listRecords([record('2606.00001', '2026-06-01')], 'tok-1'),
+        );
+      });
+
+      const first = runHarvest(makeCtx(), { mode: 'init' });
+      await atPage2;
+      const before = fileRows();
+
+      await expect(runHarvest(makeCtx(), { mode: 'refresh' })).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'harvest_in_progress', holderPid: process.pid },
+      });
+      expect(requests.map(startOf)).toEqual([null, 'tok-1']);
+      expect(fileRows()).toEqual(before);
+
+      answerPage2(new Response(listRecords([record('2606.00002', '2026-06-02')])));
+      await expect(first).resolves.toMatchObject({ drained: true, lastDatestamp: '2026-06-02' });
+      expect(requests.map(startOf)).toEqual([null, 'tok-1']);
+      expect(fileRows()).toMatchObject({
+        state: { status: 'complete', last_datestamp: '2026-06-02' },
+        papers: [{ id: '2606.00001' }, { id: '2606.00002' }],
+        lease: [],
+      });
+    });
+
+    it('names the holder, its start, and when its claim lapses in the conflict', async () => {
+      await seed({ status: 'complete', last_datestamp: '2026-06-03', completed_at: 'c' });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-06-05T12:00:00.000Z'));
+      plantLease(60_000);
+      serve();
+
+      const err = await runHarvest(makeCtx(), { mode: 'refresh' }).catch((e: unknown) => e);
+
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        message: `Mirror file ${config.mirrorPath} is being harvested by another writer (pid 4242, started 2026-06-05T00:00:00.000Z); this run changed nothing. Run it again once that harvest finishes, or send pid 4242 SIGTERM to stop it at a checkpoint. If pid 4242 is no longer running, its claim lapses at 2026-06-05T12:04:00.000Z.`,
+        data: {
+          reason: 'harvest_in_progress',
+          path: config.mirrorPath,
+          holderPid: 4242,
+          startedAt: '2026-06-05T00:00:00.000Z',
+          renewedAt: '2026-06-05T11:59:00.000Z',
+          lapsesAt: '2026-06-05T12:04:00.000Z',
+        },
+      });
+      expect(requests).toEqual([]);
+    });
+
+    it.each([
+      ['refuses a lease renewed 1 ms inside the 5 min', TTL_MS - 1, true],
+      [
+        'takes over a lease unrenewed for 5 min, resuming from the stored checkpoint',
+        TTL_MS,
+        false,
+      ],
+    ])('%s', async (_label, ageMs, live) => {
+      await seed({ status: 'in_progress', last_datestamp: '2026-06-04' });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-06-05T12:00:00.000Z'));
+      plantLease(ageMs);
+      let holderPid: number | undefined;
+      mockFetch.mockImplementation(async (url) => {
+        requests.push(oaiUrl(url));
+        holderPid = leaseRow()?.pid;
+        return new Response(listRecords([record('2606.00005', '2026-06-05')]));
+      });
+
+      const run = runHarvest(makeCtx(), { mode: 'refresh' });
+
+      if (live) {
+        await expect(run).rejects.toMatchObject({ data: { reason: 'harvest_in_progress' } });
+        expect(requests).toEqual([]);
+        expect(leaseRow()).toMatchObject({ holder: 'another-harvester', pid: 4242 });
+        return;
+      }
+      await expect(run).resolves.toMatchObject({ drained: true, lastDatestamp: '2026-06-05' });
+      expect(requests.map(startOf)).toEqual(['2026-06-04']);
+      expect(holderPid).toBe(process.pid);
+      expect(leaseRow()).toBeNull();
+    });
+
+    it('stops before its next page write once another writer took the lease over, leaving harvest_state as that writer left it', async () => {
+      await seed({ status: 'complete', last_datestamp: '2026-06-01', completed_at: 'c' });
+      mockFetch.mockImplementation(async (url) => {
+        const u = oaiUrl(url);
+        requests.push(u);
+        if (!tokenOf(u)) {
+          return new Response(listRecords([record('2606.00001', '2026-06-01')], 'tok-1'));
+        }
+        // Taken over while this page is in flight.
+        takeOver();
+        return new Response(listRecords([record('2606.00002', '2026-06-02')]));
+      });
+
+      await expect(runHarvest(makeCtx(), { mode: 'refresh' })).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        message: expect.stringContaining('Another writer (pid 4242) took over the harvest'),
+        data: { reason: 'harvest_lease_lost', holderPid: 4242 },
+      });
+      expect(requests.map(startOf)).toEqual(['2026-06-01', 'tok-1']);
+      expect(fileRows()).toMatchObject({ ...TAKEN_OVER, papers: [{ id: '2606.00001' }] });
+    });
+
+    it('stops at the next renewal once its lease is taken over during an outage wait, sending nothing more', async () => {
+      // Opened before the clock is faked, so the run's open resolves at once.
+      await openStore(config.mirrorPath);
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      });
+      mockFetch.mockImplementation(async (url, init) => {
+        init?.signal?.throwIfAborted();
+        const u = oaiUrl(url);
+        requests.push(u);
+        if (!tokenOf(u)) {
+          return new Response(listRecords([record('2606.00001', '2026-06-01')], 'tok-1'));
+        }
+        return new Response('down', { status: 503, headers: { 'retry-after': '600' } });
+      });
+      const ctx = makeCtx();
+
+      const run = runHarvest(ctx, { mode: 'init' }).catch((e: unknown) => e);
+      await vi.waitFor(() =>
+        expect(ctx.log.warning).toHaveBeenCalledWith(
+          WAIT_MSG,
+          expect.objectContaining({ waitMs: 600_000 }),
+        ),
+      );
+      const clock = Date.now();
+      takeOver();
+      await vi.advanceTimersByTimeAsync(RENEW_MS);
+
+      expect(await run).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'harvest_lease_lost', holderPid: 4242 },
+      });
+      expect(Date.now() - clock).toBeLessThanOrEqual(RENEW_MS);
+      expect(requests.map(startOf)).toEqual([null, 'tok-1']);
+      expect(fileRows()).toMatchObject({ ...TAKEN_OVER, papers: [{ id: '2606.00001' }] });
+    });
+
+    it('holds a live lease at every point of an init outage wait, the 15 min waits included, and drops it once the list drains', async () => {
+      // Opened before the clock is faked, so the run's open resolves at once.
+      await openStore(config.mirrorPath);
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      });
+      // `tok-1` fails six page fetches: waits of 1, 2, 4, 8, 15, and 15 min.
+      let failures = 0;
+      mockFetch.mockImplementation(async (url) => {
+        const u = oaiUrl(url);
+        requests.push(u);
+        if (!tokenOf(u)) {
+          return new Response(listRecords([record('2606.00001', '2026-06-01')], 'tok-1'));
+        }
+        if (failures < 6 * 3) {
+          failures += 1;
+          return new Response('down', { status: 503 });
+        }
+        return new Response(listRecords([record('2606.00002', '2026-06-02')]));
+      });
+      const ctx = makeCtx();
+
+      let settled = false;
+      const run = runHarvest(ctx, { mode: 'init' }).finally(() => {
+        settled = true;
+      });
+      const ages: number[] = [];
+      const holders = new Set<string>();
+      while (!settled) {
+        await vi.advanceTimersByTimeAsync(10_000);
+        const lease = leaseRow();
+        if (!lease) break;
+        holders.add(`${lease.pid} ${lease.holder}`);
+        ages.push(Date.now() - Date.parse(lease.renewed_at));
+      }
+
+      await expect(run).resolves.toMatchObject({ drained: true, lastDatestamp: '2026-06-02' });
+      expect(
+        ctx.log.warning.mock.calls.filter(([m]) => m === WAIT_MSG).map(([, meta]) => meta.waitMs),
+      ).toEqual([60_000, 120_000, 240_000, 480_000, 900_000, 900_000]);
+      expect(ages.length).toBeGreaterThan(45 * 6);
+      expect(Math.max(...ages)).toBeLessThanOrEqual(RENEW_MS);
+      expect([...holders]).toHaveLength(1);
+      expect([...holders][0]).toMatch(new RegExp(`^${process.pid} `));
+      expect(leaseRow()).toBeNull();
+    });
+
+    it('logs a renewal that fails and renews at the next tick', async () => {
+      await openStore(config.mirrorPath);
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      });
+      mockFetch.mockImplementation(async (url) => {
+        const u = oaiUrl(url);
+        requests.push(u);
+        if (!tokenOf(u)) {
+          return new Response(listRecords([record('2606.00001', '2026-06-01')], 'tok-1'));
+        }
+        return new Response('down', { status: 503, headers: { 'retry-after': '600' } });
+      });
+      const ctx = makeCtx();
+      const controller = new AbortController();
+      const run = runHarvest({ ...ctx, signal: controller.signal }, { mode: 'init' }).catch(
+        (e: unknown) => e,
+      );
+      await vi.waitFor(() =>
+        expect(ctx.log.warning).toHaveBeenCalledWith(WAIT_MSG, expect.anything()),
+      );
+      // Every write to the lease fails until the trigger is dropped.
+      const db = new Database(config.mirrorPath);
+      db.run(`CREATE TRIGGER refuse_renewal BEFORE UPDATE ON harvest_lease BEGIN
+        SELECT RAISE(ABORT, 'renewal refused');
+      END`);
+      const renewedBefore = leaseRow()!.renewed_at;
+
+      await vi.advanceTimersByTimeAsync(RENEW_MS);
+      expect(ctx.log.warning).toHaveBeenCalledWith(
+        'Mirror harvest lease renewal failed; retrying at the next renewal',
+        { error: expect.stringContaining('renewal refused') },
+      );
+      expect(leaseRow()!.renewed_at).toBe(renewedBefore);
+
+      db.run('DROP TRIGGER refuse_renewal');
+      db.close();
+      await vi.advanceTimersByTimeAsync(RENEW_MS);
+      const renewed = Date.parse(leaseRow()!.renewed_at);
+      expect(renewed).toBeGreaterThan(Date.parse(renewedBefore));
+      expect(Date.now() - renewed).toBeLessThan(RENEW_MS);
+
+      controller.abort(new Error('Aborted by SIGINT'));
+      expect(await run).toMatchObject({ message: 'Aborted by SIGINT' });
+      expect(leaseRow()).toBeNull();
+    });
+
+    describe('releases its lease however the run ends', () => {
+      /** The holder pid the lease names while the run's first request is in flight. */
+      let heldBy: number | undefined;
+
+      it('drained', async () => {
+        mockFetch.mockImplementation(async (url) => {
+          requests.push(oaiUrl(url));
+          heldBy = leaseRow()?.pid;
+          return new Response(listRecords([record('2606.00001', '2026-06-01')]));
+        });
+        await expect(runHarvest(makeCtx(), { mode: 'init' })).resolves.toMatchObject({
+          drained: true,
+        });
+        expect(heldBy).toBe(process.pid);
+        expect(leaseRow()).toBeNull();
+      });
+
+      it('partial, stopped at its deadline', async () => {
+        mockFetch.mockImplementation(async (url) => {
+          requests.push(oaiUrl(url));
+          heldBy = leaseRow()?.pid;
+          return new Response(listRecords([record('2606.00001', '2026-06-01')], 'tok-1'));
+        });
+        await expect(
+          runHarvest(makeCtx(), { mode: 'init', deadline: Date.now() }),
+        ).resolves.toMatchObject({ drained: false });
+        expect(heldBy).toBe(process.pid);
+        expect(leaseRow()).toBeNull();
+      });
+
+      it('failed', async () => {
+        mockFetch.mockImplementation(async (url) => {
+          requests.push(oaiUrl(url));
+          heldBy = leaseRow()?.pid;
+          return new Response('Bad request', { status: 400 });
+        });
+        await expect(runHarvest(makeCtx(), { mode: 'init' })).rejects.toThrow(/HTTP 400/);
+        expect(heldBy).toBe(process.pid);
+        expect(leaseRow()).toBeNull();
+        expect(fileRows().state).toMatchObject({ status: 'error' });
+      });
+
+      it('cancelled', async () => {
+        const controller = new AbortController();
+        mockFetch.mockImplementation(async (url, init) => {
+          requests.push(oaiUrl(url));
+          heldBy = leaseRow()?.pid;
+          // Cancelled once the request is in flight.
+          controller.abort(new Error('Aborted by SIGTERM'));
+          init?.signal?.throwIfAborted();
+          return new Response(listRecords([record('2606.00001', '2026-06-01')]));
+        });
+        await expect(runHarvest(makeCtx(controller.signal), { mode: 'init' })).rejects.toThrow(
+          'Aborted by SIGTERM',
+        );
+        expect(heldBy).toBe(process.pid);
+        expect(leaseRow()).toBeNull();
+        expect(fileRows().state).toMatchObject({ status: 'error' });
+      });
+    });
+
+    describe('mirror scripts (real process)', () => {
+      let server: Server;
+      let served: URL[];
+      /** How the endpoint answers each request. */
+      let respond: (url: URL, res: ServerResponse) => void;
+      /** Children started in the current test, with a promise for each one's `close`. */
+      let started: { child: ChildProcess; closed: Promise<void> }[];
+
+      beforeEach(async () => {
+        served = [];
+        started = [];
+        server = createServer((req, res) => {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          served.push(url);
+          respond(url, res);
+        });
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      });
+
+      afterEach(async () => {
+        for (const { child } of started) {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }
+        await Promise.all(started.map((s) => s.closed));
+        server.closeAllConnections();
+        await new Promise<void>((r) => server.close(() => r()));
+      });
+
+      /** Start a mirror script; `done` settles with its exit code and output. */
+      function start(name: string) {
+        const script = fileURLToPath(new URL(`../../../../scripts/${name}`, import.meta.url));
+        const child = spawn(process.execPath, [script], {
+          env: {
+            ...process.env,
+            ARXIV_MIRROR_PATH: config.mirrorPath,
+            ARXIV_MIRROR_OAI_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/oai`,
+            ARXIV_MIRROR_OAI_REQUEST_DELAY_MS: '0',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        started.push({ child, closed: new Promise((r) => child.once('close', () => r())) });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString();
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        const done = new Promise<{ code: number | null; stderr: string; stdout: string }>(
+          (resolve) => child.on('close', (code) => resolve({ code, stderr, stdout })),
+        );
+        return { child, done };
+      }
+
+      /** The response to `tok-1`, held open until the test answers it; `reached` settles once it arrives. */
+      function holdTok1() {
+        const held: { reached: Promise<void>; res?: ServerResponse } = {
+          reached: Promise.resolve(),
+        };
+        held.reached = new Promise<void>((r) => {
+          const prior = respond;
+          respond = (url, res) => {
+            if (url.searchParams.get('resumptionToken') !== 'tok-1') {
+              prior(url, res);
+              return;
+            }
+            held.res = res;
+            r();
+          };
+        });
+        return held;
+      }
+
+      it('mirror:refresh exits 75 naming the running mirror:init, sending no request and changing no row; the init then drains', async () => {
+        respond = (url, res) =>
+          res.end(
+            url.searchParams.has('from')
+              ? listRecords([record('2607.00001', '2026-07-01')])
+              : listRecords([record('2606.00001', '2026-06-01')], 'tok-1'),
+          );
+        const held = holdTok1();
+
+        const init = start('arxiv-mirror-init.ts');
+        await held.reached;
+        const before = fileRows();
+        const requestsBefore = served.length;
+        const refresh = await start('arxiv-mirror-refresh.ts').done;
+
+        expect(refresh.code).toBe(75);
+        expect(refresh.stderr).toContain(
+          `Refresh did not run: Mirror file ${config.mirrorPath} is being harvested by another writer (pid ${init.child.pid}, started `,
+        );
+        expect(served).toHaveLength(requestsBefore);
+        expect(fileRows()).toEqual(before);
+
+        held.res!.end(listRecords([record('2606.00002', '2026-06-02')]));
+        const { code } = await init.done;
+        expect(code).toBe(0);
+        expect(fileRows()).toMatchObject({
+          state: { status: 'complete', last_datestamp: '2026-06-02' },
+          papers: [{ id: '2606.00001' }, { id: '2606.00002' }],
+          lease: [],
+        });
+      }, 30_000);
+
+      it('mirror:init exits 75 naming the running mirror:refresh, sending no request and changing no row', async () => {
+        const store = await MirrorStore.open(config.mirrorPath);
+        store.writeHarvestState({
+          status: 'complete',
+          last_datestamp: '2026-06-01',
+          completed_at: '2026-06-02T00:00:00.000Z',
+        });
+        store.close();
+        // The refresh's first page carries `tok-1`; any later run that asks from a checkpoint drains at once.
+        let fromRequests = 0;
+        respond = (_url, res) => {
+          fromRequests += 1;
+          res.end(
+            fromRequests === 1
+              ? listRecords([record('2606.00001', '2026-06-01')], 'tok-1')
+              : listRecords([record('2607.00001', '2026-07-01')]),
+          );
+        };
+        const held = holdTok1();
+
+        const refresh = start('arxiv-mirror-refresh.ts');
+        await held.reached;
+        const before = fileRows();
+        const requestsBefore = served.length;
+        const init = await start('arxiv-mirror-init.ts').done;
+
+        expect(init.code).toBe(75);
+        expect(init.stderr).toContain(
+          `Harvest did not run: Mirror file ${config.mirrorPath} is being harvested by another writer (pid ${refresh.child.pid}, started `,
+        );
+        expect(served).toHaveLength(requestsBefore);
+        expect(fileRows()).toEqual(before);
+
+        held.res!.end(listRecords([record('2606.00002', '2026-06-02')]));
+        expect((await refresh.done).code).toBe(0);
+        expect(fileRows()).toMatchObject({
+          state: { status: 'complete', last_datestamp: '2026-06-02' },
+          lease: [],
+        });
+      }, 30_000);
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // mirror:verify against the schema's indexes, fill trigger, and FTS index (#78, #85, #100, #107, #108)
   // -------------------------------------------------------------------------
 
@@ -1504,7 +2048,10 @@ END`,
         db.close();
         return n;
       };
-      expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([1, 0]);
+      expect([
+        indexed('authors:"Tworzydło"'),
+        indexed(`authors:"${shielded('tworzydlo')}"`),
+      ]).toEqual([1, 0]);
 
       const failed = await runVerify();
 
@@ -1516,9 +2063,9 @@ END`,
       expect(failed.stderr).toContain(
         `Schema objects FAILED: trigger papers_ad is missing; trigger papers_au differs from schema v${MIRROR_SCHEMA_VERSION}.`,
       );
-      // Both parts restore through the same rewind, printed once: the version before v8's rebuild.
+      // Both parts restore through the same rewind, printed once: the version before v9's rebuild.
       const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
-      expect(printed).toEqual(['UPDATE schema_version SET version = 7;']);
+      expect(printed).toEqual(['UPDATE schema_version SET version = 8;']);
       expect(storedSql('papers_au')).toBe(before);
 
       const db = new Database(config.mirrorPath);
@@ -1527,63 +2074,91 @@ END`,
       const repaired = await runVerify();
 
       expect(repaired.code, repaired.stderr).toBe(0);
-      expect(repaired.stdout).toContain('mirror migration v7→v8 (fts rebuild): 1/1 rows\n');
+      expect(repaired.stdout).toContain('mirror migration v8→v9 (fts rebuild): 1/1 rows\n');
       expect(repaired.stdout).toContain('  trigger papers_ad: ok\n');
       expect(repaired.stdout).toContain('  trigger papers_au: ok\n');
       expect(repaired.stdout).toContain(
         `Schema version: ${MIRROR_SCHEMA_VERSION} (expected ${MIRROR_SCHEMA_VERSION})`,
       );
       expect(repaired.stdout).toContain('Mirror OK');
-      expect([indexed('authors:"Tworzydło"'), indexed('authors:"Tworzydlo"')]).toEqual([0, 1]);
+      expect([
+        indexed('authors:"Tworzydło"'),
+        indexed(`authors:"${shielded('tworzydlo')}"`),
+      ]).toEqual([0, 1]);
     }, 30_000);
 
-    it('exits 1 on the FTS index as v7 defines it, every part listed as differing, printing the rewind to v7 once, which makes the next verify rebuild it as v8 (#107)', async () => {
-      const FTS_OBJECTS = SCHEMA_OBJECTS.slice(-5);
-      await currentFileAfter();
-      await writeBatch([paperRecord('2605.22701', 'Reed-Muller decoding', 'Karl Mueller')]);
-      // The index, its content view, and its triggers as release 1.8.2 left them.
-      runOnFile(...V7_FTS_STATEMENTS);
-      const indexed = (matchExpr: string) => {
-        const db = new Database(config.mirrorPath, { readonly: true });
-        const { n } = db
-          .query('SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?')
-          .get(matchExpr) as { n: number };
-        db.close();
-        return n;
-      };
-      // v7 keeps `Reed-Muller` one word and `Mueller` as written.
-      expect([indexed('title:"Muller"'), indexed('authors:"Mueller"')]).toEqual([0, 1]);
-      const before = FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''));
+    it.each([
+      {
+        version: 7,
+        // The index, its content view, and its triggers as release 1.8.2 left them.
+        statements: V7_FTS_STATEMENTS,
+        // v7 keeps `Reed-Muller` one word and `Mueller` as written.
+        probes: { 'title:"Muller"': 0, 'authors:"Mueller"': 1 },
+      },
+      {
+        version: 8,
+        // The index, its content view, and its triggers as release 1.8.3 left them.
+        statements: V8_FTS_STATEMENTS,
+        // v8 stems no word and leaves `muller` unshielded.
+        probes: { 'title:decode': 0, 'authors:"Muller"': 1 },
+      },
+    ])(
+      'exits 1 on the FTS index as v$version defines it, every part listed as differing, printing the rewind to v8 once, which makes the next verify rebuild it as v9 (#107, #112)',
+      async ({ statements, probes }) => {
+        const FTS_OBJECTS = SCHEMA_OBJECTS.slice(-5);
+        await currentFileAfter();
+        await writeBatch([paperRecord('2605.22701', 'Reed-Muller decoding', 'Karl Mueller')]);
+        runOnFile(...statements);
+        const indexed = (matchExpr: string) => {
+          const db = new Database(config.mirrorPath, { readonly: true });
+          const { n } = db
+            .query('SELECT COUNT(*) AS n FROM papers_fts WHERE papers_fts MATCH ?')
+            .get(matchExpr) as { n: number };
+          db.close();
+          return n;
+        };
+        const probed = (exprs: readonly string[]) =>
+          Object.fromEntries(exprs.map((expr) => [expr, indexed(expr)]));
+        expect(probed(Object.keys(probes))).toEqual(probes);
+        const before = FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''));
 
-      const failed = await runVerify();
+        const failed = await runVerify();
 
-      expect(failed.code, failed.stdout).toBe(1);
-      for (const object of SCHEMA_OBJECTS.slice(0, -5)) {
-        expect(failed.stdout).toContain(`  ${object}: ok\n`);
-      }
-      for (const object of FTS_OBJECTS) {
-        expect(failed.stdout).toContain(`  ${object}: differs from schema v8\n`);
-      }
-      expect(failed.stderr).toContain(
-        `Schema objects FAILED: ${FTS_OBJECTS.map((o) => `${o} differs from schema v8`).join('; ')}.`,
-      );
-      const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
-      expect(printed).toEqual(['UPDATE schema_version SET version = 7;']);
-      expect(failed.stdout).not.toContain('Mirror OK');
-      // The writer open verify makes rebuilds nothing.
-      expect(FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''))).toEqual(before);
+        expect(failed.code, failed.stdout).toBe(1);
+        for (const object of SCHEMA_OBJECTS.slice(0, -5)) {
+          expect(failed.stdout).toContain(`  ${object}: ok\n`);
+        }
+        for (const object of FTS_OBJECTS) {
+          expect(failed.stdout).toContain(`  ${object}: differs from schema v9\n`);
+        }
+        expect(failed.stderr).toContain(
+          `Schema objects FAILED: ${FTS_OBJECTS.map((o) => `${o} differs from schema v9`).join('; ')}.`,
+        );
+        const printed = failed.stderr.split('\n').filter((line) => line.endsWith(';'));
+        expect(printed).toEqual(['UPDATE schema_version SET version = 8;']);
+        expect(failed.stdout).not.toContain('Mirror OK');
+        // The writer open verify makes rebuilds nothing.
+        expect(FTS_OBJECTS.map((object) => storedSql(object.split(' ')[1] ?? ''))).toEqual(before);
 
-      runOnFile(...printed);
-      const repaired = await runVerify();
+        runOnFile(...printed);
+        const repaired = await runVerify();
 
-      expect(repaired.code, repaired.stderr).toBe(0);
-      expect(repaired.stdout).toContain('mirror migration v7→v8 (fts rebuild): 1/1 rows\n');
-      for (const object of SCHEMA_OBJECTS) expect(repaired.stdout).toContain(`  ${object}: ok\n`);
-      expect(repaired.stdout).toContain('Schema version: 8 (expected 8)');
-      expect(repaired.stdout).toContain('  papers_fts against papers: ok\n');
-      expect(repaired.stdout).toContain('Mirror OK');
-      expect([indexed('title:"Muller"'), indexed('authors:"Muller"')]).toEqual([1, 1]);
-    }, 30_000);
+        expect(repaired.code, repaired.stderr).toBe(0);
+        expect(repaired.stdout).toContain('mirror migration v8→v9 (fts rebuild): 1/1 rows\n');
+        for (const object of SCHEMA_OBJECTS) expect(repaired.stdout).toContain(`  ${object}: ok\n`);
+        expect(repaired.stdout).toContain('Schema version: 9 (expected 9)');
+        expect(repaired.stdout).toContain('  papers_fts against papers: ok\n');
+        expect(repaired.stdout).toContain('Mirror OK');
+        // v9 splits `Reed-Muller`, stems `decoding`, and shields `muller`.
+        const muller = `authors:"${shielded('muller')}"`;
+        expect(probed(['title:"Muller"', 'title:decode', muller])).toEqual({
+          'title:"Muller"': 1,
+          'title:decode': 1,
+          [muller]: 1,
+        });
+      },
+      30_000,
+    );
   });
 
   // -------------------------------------------------------------------------
@@ -1602,7 +2177,7 @@ END`,
       checkFtsContent = `() => ({ status: 'ok' })`,
     ): Record<string, string> => ({
       'config/server-config': `export const getServerConfig = () => ({ mirrorPath: '${tree}' });`,
-      'services/arxiv/mirror/index': `export const isMigrationConflict = () => false;
+      'services/arxiv/mirror/index': `export const isWriterConflict = () => false;
 export const openStore = async () => ({
   readHarvestState: () => ({ status: 'pending' }),
   schemaVersion: () => ({ current: 3, expected: 3 }),
