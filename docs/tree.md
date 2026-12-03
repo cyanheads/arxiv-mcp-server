@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 04:46:08
+Generated on: 2026-12-03 14:39:17
 
 ```text
 arxiv-mcp-server/
@@ -244,9 +244,12 @@ arxiv-mcp-server/
 │   │       ├── meta.json
 │   │       └── oai-arxivraw.xml.gz
 │   ├── helpers/
+│   │   ├── author-shield.ts
 │   │   ├── commonmark-text.ts
 │   │   ├── pre-v7-fts-statements.ts
-│   │   └── v7-fts-statements.ts
+│   │   ├── recorded-metrics.ts
+│   │   ├── v7-fts-statements.ts
+│   │   └── v8-fts-statements.ts
 │   ├── mcp-server/
 │   │   ├── resources/
 │   │   │   └── definitions/
