@@ -429,9 +429,10 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     const pageSize = Math.min(input.max_results, PAGE_CAP);
     if (input.max_results > PAGE_CAP) maxResultsClamped.add(1);
     // Empty strings arrive from form-based clients that submit the whole schema
-    // shape; treat them as unset rather than as a window nobody asked for.
+    // shape; treat them as unset rather than as a window nobody asked for. A
+    // blank category is unset too, as `requireQueryOrFilter` reads it.
     const filters = {
-      ...(input.category && { category: input.category }),
+      ...(input.category?.trim() && { category: input.category }),
       ...(input.submitted_from && { submittedFrom: input.submitted_from }),
       ...(input.submitted_to && { submittedTo: input.submitted_to }),
     };

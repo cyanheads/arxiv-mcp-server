@@ -935,6 +935,21 @@ describe('arxivSearchPapers — a search on its filters alone, with no query', (
     for (const [query] of mockSearch.mock.calls) expect(query).toBeUndefined();
   });
 
+  it('reads a blank category as no category, as the query-or-filter rule does', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    const calls = [
+      { category: '  ', submitted_from: '2026-11-01' },
+      { query: 'all:transformer', category: ' \t ' },
+    ];
+    for (const args of calls) {
+      const result = await runToolContract(arxivSearchPapers, args as never);
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    }
+
+    expect(mockSearch).toHaveBeenCalledTimes(2);
+    for (const [, options] of mockSearch.mock.calls) expect(options).not.toHaveProperty('category');
+  });
+
   it('rejects a call with no query and no filter with -32602 before any search', async () => {
     const calls: Record<string, unknown>[] = [
       {},
