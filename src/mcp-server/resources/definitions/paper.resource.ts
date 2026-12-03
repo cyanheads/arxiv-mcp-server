@@ -5,9 +5,9 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import {
+  doiAndAr5ivClause,
   noSuchPaperMessage,
   PAPER_SEARCH_HINT,
   paperIdForms,
@@ -42,10 +42,7 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
       .meta({
         get description() {
-          const doiAndAr5iv = getServerConfig().acceptDoiAndAr5ivIds
-            ? '; also an ar5iv.labs.arxiv.org or ar5iv.org html or abs URL, or an unversioned arXiv DOI such as "10.48550/arXiv.2401.12345"'
-            : '';
-          return `arXiv paper ID, every slash in it percent-encoded: "2401.12345", "2401.12345v2", or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL${doiAndAr5iv}.`;
+          return `arXiv paper ID, every slash in it percent-encoded: "2401.12345", "2401.12345v2", or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL${doiAndAr5ivClause()}.`;
         },
       }),
   }),
