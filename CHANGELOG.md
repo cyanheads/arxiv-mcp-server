@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [1.9.0](changelog/1.9.x/1.9.0.md) — 2026-12-12 · ⚠️ Breaking
+
+Find passages in a paper and reuse their offsets to read the surrounding text.
+
 ## [1.8.4](changelog/1.8.x/1.8.4.md) — 2026-12-03
 
 Mirror searches stem as arXiv does and rank an exact title first (schema v9, a one-time index rebuild); arxiv_search_papers runs on filters alone and serves 500-result pages; arXiv DOIs and ar5iv URLs work as paper IDs; one harvest runs per mirror file; an HTTP 403 is reported as access_denied.

@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-12 17:37:20
+Generated on: 2026-12-12 18:25:13
 
 ```text
 arxiv-mcp-server/
@@ -32,6 +32,7 @@ arxiv-mcp-server/
 │   ├── 1.6.x/
 │   ├── 1.7.x/
 │   ├── 1.8.x/
+│   ├── 1.9.x/
 │   └── template.md
 ├── claude-plans/
 ├── dev-logs/
