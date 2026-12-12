@@ -85,6 +85,13 @@
           "default": "true"
         },
         {
+          "name": "ARXIV_ACCEPT_BLANK_SORT",
+          "description": "Use the default for an empty sort_by or sort_order. Set false to reject empty strings.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -168,6 +175,13 @@
         {
           "name": "ARXIV_OPTIONAL_QUERY",
           "description": "Let arxiv_search_papers run on its filters alone, with no query. Set false to require a query.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "ARXIV_ACCEPT_BLANK_SORT",
+          "description": "Use the default for an empty sort_by or sort_order. Set false to reject empty strings.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

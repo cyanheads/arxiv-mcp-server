@@ -109,10 +109,10 @@ describe('translateQuery', () => {
   it('leaves an unrecognized prefix as a bare term rather than inventing a column', () => {
     // Unknown prefixes still reach FTS as literal text, so adding co:/jr: to the
     // field map cannot have changed the meaning of any other `word:value` input.
-    expect(mirrored('doi:10.1000').matchExpr).toBe(split('doi:10.1000'));
-    // A `/` splits it as it splits any unprefixed term (#113), still in no `doi` column.
-    expect(mirrored('doi:10.1000/xyz').matchExpr).toBe(
-      perColumn(['doi:10.1000', 'xyz'], ['doi:10.1000', 'xyz']),
+    expect(mirrored('ref:10.1000').matchExpr).toBe(split('ref:10.1000'));
+    // A `/` splits it as it splits any unprefixed term (#113).
+    expect(mirrored('ref:10.1000/xyz').matchExpr).toBe(
+      perColumn(['ref:10.1000', 'xyz'], ['ref:10.1000', 'xyz']),
     );
     // A prefix named like an Object.prototype member is no field either.
     expect(mirrored('constructor:x').matchExpr).toBe(split('constructor:x'));
@@ -587,12 +587,18 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
         `${prefix}:""`,
         `${prefix}:"  "`,
         `${prefix}:"`,
-        `${prefix.toUpperCase()}: x`,
       ].map((query) => [query]),
     ),
   )('routes %j live: a field prefix with no value', (query) => {
     expect(translateQuery(query)).toEqual(live('empty_field_value'));
   });
+
+  it.each(['TI', 'AU', 'ABS', 'CO', 'JR', 'ALL', 'CAT'])(
+    'treats %s: followed by a space as an unprefixed term (#129)',
+    (prefix) => {
+      expect(mirrored(`${prefix}: x`).matchExpr).toBe(`${split(`${prefix}:`)} OR "x"`);
+    },
+  );
 
   it.each(['""', '"  "', '"\t"', 'x AND ""', 'x ""', '("")', '"'])(
     'routes %j live: a quoted phrase with no words',
@@ -614,14 +620,13 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     'ti:quantum AND rn:CERN',
     'x OR id:2401.12345',
     '(id:2401.12345)',
-    'RN:cern',
+    'doi:10.1103/PhysRevD.50.4079',
     'rn:"CERN TH"',
     'rn:',
     // A date filter the mirror has no column for, and a submittedDate: that is no
     // whole `[YYYYMMDDHHMM TO YYYYMMDDHHMM]` range.
     'lastUpdatedDate:[202410010000 TO 202410012359]',
     'ti:graphene AND (lastUpdatedDate:[202410010000 TO 202410012359])',
-    'LASTUPDATEDDATE:[202410010000 TO 202410012359]',
     'submittedDate:[20240101 TO 20240131] AND ti:graphene',
     'ti:graphene AND submittedDate:[2024',
   ])('routes %j live: a field the mirror does not index', (query) => {
@@ -636,6 +641,24 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
       published: { from: '2024-01-01T00:00:00.000Z', to: '2024-12-31T23:59:00.000Z' },
       titleLengthBound: 18,
     });
+  });
+
+  it('lifts a complete mixed-case date conjunct but leaves a disjunction live (#129)', () => {
+    const range = 'SUBMITTEDDATE:[202307220000 to 202307230000]';
+    expect(mirrored(`ti:graph AND ((${range}))`).published).toEqual({
+      from: '2023-07-22T00:00:00.000Z',
+      to: '2023-07-23T00:00:00.000Z',
+    });
+    expect(translateQuery(`ti:graph OR ${range}`)).toEqual(live('filter_not_conjunct'));
+  });
+
+  it('keeps whole-word boundaries, unquoted parts and author rules (#125)', () => {
+    expect(mirrored('ti:"theory onion theorem αand x_the"').matchExpr).toBe(
+      'title:"theory onion theorem αand x_the"',
+    );
+    expect(mirrored('ti:graph-are-a').matchExpr).toBe('title:("graph" AND "are" AND "a")');
+    expect(mirrored('ti:"graph neural networks"').matchExpr).toBe('title:"graph neural networks"');
+    expect(translateQuery('au:"Ada and Alan"')).toEqual(live('multiword_author'));
   });
 
   it.each([
@@ -671,10 +694,81 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     expect(translateQuery(query)).toEqual(live('stopword_term'));
   });
 
-  it('keeps a dropped word inside a longer phrase, and a word arXiv indexes, on the mirror', () => {
-    expect(mirrored('"mixture of experts" AND ti:routing').matchExpr).toBe(
-      `${split('mixture of experts')} AND title:"routing"`,
+  it.each([
+    'Ti:sapphire',
+    'Co:ZnO',
+    'Au:Ag',
+    'TI:graphene',
+    'Cat:1',
+    'CAT:Cs.Cl',
+    'ABS:graphene',
+    'JR:Phys',
+    'ALL:graphene',
+    'RN:cern',
+    'ID:2401.12345',
+    'DOI:10.1000',
+    'LASTUPDATEDDATE:graph',
+    'submitteddate:graph',
+  ])('reads %s as text across columns, without a field or a filter (#129)', (query) => {
+    expect(mirrored(query)).toMatchObject({
+      categoryGroups: [],
+      published: {},
+      matchExpr: split(query),
+    });
+  });
+
+  it('reads a miscased lastUpdatedDate: range as words, including bare TO (#129)', () => {
+    expect(translateQuery('LASTUPDATEDDATE:[202410010000 TO 202410012359]')).toEqual(
+      live('stopword_term'),
     );
+  });
+
+  it.each([
+    'AU:"Hinton G"',
+    'unknown:"hello cat:cs.cl cat:cs world"',
+    'field_2:"x cat:cs.cl cat:cs end"',
+    'CAT:"x cat:cs.cl cat:cs ',
+  ])('sends %s live without interpreting words inside quotes (#129)', (query) => {
+    expect(translateQuery(query)).toEqual(live('unknown_quoted_prefix'));
+    expect(foldCategoryOperands(query)).toEqual({ query, folds: [] });
+    expect(expandCategoryOperands(query)).toBe(query);
+  });
+
+  it('leaves a range with a trailing suffix untouched (#129)', () => {
+    const query = 'submittedDate:[202307220000 to 202307230000]junk';
+    expect(expandCategoryOperands(query)).toBe(query);
+    expect(translateQuery(query)).toEqual(live('field_not_in_mirror'));
+  });
+
+  it.each([
+    '"mixture of experts" AND ti:routing',
+    'ti:"theory of the"',
+    'ti:"mixture of experts"',
+    'ti:"a the"',
+    'ti:"attention is all you need"',
+    'ti:"graph and networks"',
+    'co:"the pages"',
+    'jr:"the Phys"',
+    'abs:"theory of the"',
+    'abs:"a,b"',
+    'all:"theory of the"',
+    'cat:cs.LG AND (ti:graph ANDNOT (ti:tree OR "graph-AND-networks"))',
+    'ti:"language models are few-shot learners" AND ti:making',
+    'ti:"a"',
+    'jr:"are"',
+  ])('routes %j live for a phrase with stop words (#125)', (query) => {
+    expect(translateQuery(query)).toEqual(live('stopword_term'));
+  });
+
+  it('detects every English stop word inside a mixed phrase (#125)', () => {
+    const words =
+      'a an and are as at be but by for if in into is it no not of on or such that the their then there these they this to was will with';
+    for (const word of words.split(' ')) {
+      expect(translateQuery(`abs:"theory ${word}"`), word).toEqual(live('stopword_term'));
+    }
+  });
+
+  it('keeps words arXiv indexes on the mirror', () => {
     expect(mirrored('ti:quantum andnot ti:graph').matchExpr).toBe(
       `title:"quantum" OR (${split('andnot')} OR title:"graph")`,
     );
@@ -711,10 +805,6 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     ['abs:"of the"', 'abstract:"of the"'],
     ['all:"of the"', allCols('of the')],
     ['"of the"', split('of the')],
-    // One word arXiv indexes is enough (`a` is not a dropped word).
-    ['ti:"theory of the"', 'title:"theory of the"'],
-    ['ti:"mixture of experts"', 'title:"mixture of experts"'],
-    ['ti:"a the"', 'title:"a the"'],
     // A phrase with no word in it keeps its reading.
     ['ti:"--"', 'title:"--"'],
   ])('keeps %j on the mirror: arXiv matches the phrase there', (query, matchExpr) => {
@@ -878,7 +968,6 @@ describe('translateQuery — arXiv’s query grammar (issue #82)', () => {
     'au:jarillo–herrero',
     'au:"hinton\tg"',
     'au:a+b',
-    'AU:"Hinton G"',
     'au:"  hinton  g  "',
     // Wherever the operand sits.
     'transformer AND au:"hinton g"',
@@ -954,7 +1043,7 @@ describe('translateQuery — author values folded to ASCII (issue #100)', () => 
     ['au:Mikołaj AND au:Krupski', `${au('mikolaj')} AND ${au('krupski')}`],
     ['au:"Tworzydło"', au('tworzydlo')],
     ['au:Łącki-Kowalski', au(`lacki${PUA_HYPHEN}kowalski`)],
-    ['AU:ØSTERGÅRD', au('ostergard')],
+    ['AU:ØSTERGÅRD', split('AU:ØSTERGÅRD', 'au:ostergard')],
     ['au:Þorsteinsson', au('thorsteinsson')],
     ['au:Meißner AND cat:nucl-th', au('meissner')],
     ['au:Tworzydło AND cat:cond-mat', au('tworzydlo')],
@@ -1095,7 +1184,7 @@ describe('translateQuery — hyphenated values (issue #106)', () => {
       'title:"polytopic" AND title:("Sobolev" AND "Poincaré")',
     ],
     ['ti:x-ray', 'title:("x" AND "ray")'],
-    ['TI:x-ray', 'title:("x" AND "ray")'],
+    ['TI:x-ray', splitParts(['TI:x', 'ray'], `ti:x${PUA_HYPHEN}ray`)],
     // TeX's en dash, as the arXiv API serves it.
     ['ti:Reed--Muller', 'title:("Reed" AND "Muller")'],
     ['ti:non-Hermitian-like', 'title:("non" AND "Hermitian" AND "like")'],
@@ -1249,7 +1338,7 @@ describe('translateQuery — values split at in-word separators (issue #113)', (
     ['ti:x—y', 'title:"x—y"'],
     // A quoted value stays one phrase.
     ['ti:"Sobolev/Poincaré"', 'title:"Sobolev/Poincaré"'],
-    ['abs:"a,b"', 'abstract:"a,b"'],
+    ['abs:"x,b"', 'abstract:"x,b"'],
     ['"x/y"', split('x/y')],
     ['all:"x/y"', allCols('x/y')],
   ])('keeps %j one phrase', (query, matchExpr) => {
@@ -1449,19 +1538,19 @@ describe('translateQuery — author spellings arXiv folds (issue #107)', () => {
 // is at most twice as long as the longest value that can mark it.
 describe('translateQuery — the exact-title length bound (issue #123)', () => {
   it.each([
-    ['ti:"attention is all you need"', 50],
-    ['"attention is all you need"', 50],
-    ['all:"attention is all you need"', 50],
+    ['ti:"attention can help us now"', 50],
+    ['"attention can help us now"', 50],
+    ['all:"attention can help us now"', 50],
     ['ti:zeta', 8],
-    ['ti:zeta OR abs:"a much longer abstract phrase"', 8],
+    ['ti:zeta OR abs:"much longer abstract phrase"', 8],
     ['ti:graph AND ti:"neural networks"', 30],
     ['graph AND au:hinton', 10],
     // An unquoted hyphenated value counts whole, as a title spells it.
     ['ti:x-ray', 10],
     // The right of an ANDNOT marks nothing in a match.
-    ['ti:graph ANDNOT ti:"a much longer negated phrase"', 10],
-    ['(graph ANDNOT "a much longer negated phrase") AND ti:x', 10],
-    ['a AND cat:cs.LG ANDNOT "a much longer negated phrase"', 2],
+    ['ti:graph ANDNOT ti:"much longer negated phrase"', 10],
+    ['(graph ANDNOT "much longer negated phrase") AND ti:x', 10],
+    ['a AND cat:cs.LG ANDNOT "much longer negated phrase"', 2],
     // Lifted filters take no part.
     ['ti:graph AND cat:cs.LG AND submittedDate:[202001010000 TO 202101010000]', 10],
     // Characters as SQLite's length() counts them: 𝔽 is one, two UTF-16 units.
@@ -1474,7 +1563,7 @@ describe('translateQuery — the exact-title length bound (issue #123)', () => {
 
   it.each([
     'au:hinton',
-    'abs:"attention is all you need"',
+    'abs:"attention can help us now"',
     'co:icml OR jr:nature',
     'au:hinton ANDNOT ti:survey',
     'cat:cs.LG',
@@ -2317,9 +2406,8 @@ describe('foldCategoryOperands — cat: codes in another case (#118)', () => {
         'ti:"deep learning" AND CAT:Cs.Cl ANDNOT (cat:"cs.lg" OR cat:CS.*)  spacing cat:math.AG',
       ),
     ).toEqual({
-      query: 'ti:"deep learning" AND cat:cs.CL ANDNOT (cat:cs.LG OR cat:cs.*)  spacing cat:math.AG',
+      query: 'ti:"deep learning" AND CAT:Cs.Cl ANDNOT (cat:cs.LG OR cat:cs.*)  spacing cat:math.AG',
       folds: [
-        { written: 'Cs.Cl', searched: 'cs.CL' },
         { written: 'cs.lg', searched: 'cs.LG' },
         { written: 'CS.*', searched: 'cs.*' },
       ],

@@ -154,12 +154,14 @@ export const PaperContentSourceSchema = z
 export type PaperContentSource = z.infer<typeof PaperContentSourceSchema>;
 
 export interface ReadContentOptions {
+  /** Trimmed literal to locate in the full body instead of taking a slice. */
+  find?: string;
   /**
    * Maximum characters of cleaned body to return. `null` returns the entire
    * body; omitted leaves the bound to the caller (the tool layer defaults it).
    */
   maxCharacters?: number | null;
-  /** Character offset into the cleaned body to begin the slice. Defaults to 0. */
+  /** UTF-16 offset into the cleaned body to begin the slice or search. Defaults to 0. */
   start?: number;
 }
 
@@ -188,13 +190,20 @@ export const OutlineEntrySchema = z
 
 export type OutlineEntry = z.infer<typeof OutlineEntrySchema>;
 
-export interface PaperContent {
+/** A page of literal hits and the count from the requested start, including overlaps. */
+export interface PassagePage {
+  matches: { context: string; start: number }[];
+  matches_truncated: boolean;
+  total_matches: number;
+}
+
+export interface PaperContent extends Partial<PassagePage> {
   abstract_url: string;
   body_characters: number;
   content: string;
   /**
    * Sectioning headings of the cleaned body, in document order. Present only
-   * on a read from `start` 0; empty for `pdf_text`, whose text carries no
+   * on a body slice from `start` 0; empty for `pdf_text`, whose text carries no
    * reliable headings.
    */
   outline?: OutlineEntry[];
@@ -218,7 +227,7 @@ export interface PaperContent {
    */
   revision_unconfirmed?: true;
   source: PaperContentSource;
-  /** Character offset of the first character in `content` within the cleaned body. */
+  /** Requested UTF-16 offset in the cleaned body. */
   start: number;
   title: string;
   total_characters: number;

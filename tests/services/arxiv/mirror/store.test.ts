@@ -1156,22 +1156,22 @@ describe('MirrorStore', () => {
        * tests them and turns them down.
        */
       const RECORDS: ArxivRawRecord[] = [
-        mkRecord({ paper_id: 'aiayn', title: 'Attention Is All You Need', ...longRow(200) }),
+        mkRecord({ paper_id: 'aiayn', title: 'Attention Can Help Us Now', ...longRow(200) }),
         mkRecord({
           paper_id: 'aiayn-hep',
-          title: 'Attention is all you need',
+          title: 'Attention can help us now',
           categories: 'hep-th',
           ...longRow(150),
         }),
-        mkRecord({ paper_id: 'aiayn-why', title: 'Why Attention Is All You Need' }),
+        mkRecord({ paper_id: 'aiayn-why', title: 'Why Attention Can Help Us Now' }),
         mkRecord({
           paper_id: 'aiayn-graphs',
-          title: 'Attention Is All You Need for Graphs',
+          title: 'Attention Can Help Us Now for Graphs',
           abstract: filler(6, 'w'),
         }),
         mkRecord({
           paper_id: 'aiayn-speech',
-          title: 'Attention Is All You Need in Speech Separation',
+          title: 'Attention Can Help Us Now in Speech Separation',
           abstract: filler(2, 'w'),
         }),
         mkRecord({
@@ -1195,13 +1195,13 @@ describe('MirrorStore', () => {
         }),
         mkRecord({
           paper_id: 'bert',
-          title: 'BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding',
+          title: 'BERT: Pre-training Deep Bidirectional Transformers Using Language Understanding',
           ...longRow(200),
         }),
         mkRecord({
           paper_id: 'bert-revisited',
           title:
-            'Revisiting BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding at Scale',
+            'Revisiting BERT: Pre-training Deep Bidirectional Transformers Using Language Understanding at Scale',
           abstract: filler(3, 'w'),
         }),
       ];
@@ -1246,14 +1246,14 @@ describe('MirrorStore', () => {
       const ids = (page: { papers: { id: string }[] }) => page.papers.map((p) => p.id);
 
       const CASES: [query: string, exact: string[]][] = [
-        ['ti:"attention is all you need"', ['aiayn-hep', 'aiayn']],
-        ['"attention is all you need"', ['aiayn-hep', 'aiayn']],
-        ['all:"attention is all you need"', ['aiayn-hep', 'aiayn']],
+        ['ti:"attention can help us now"', ['aiayn-hep', 'aiayn']],
+        ['"attention can help us now"', ['aiayn-hep', 'aiayn']],
+        ['all:"attention can help us now"', ['aiayn-hep', 'aiayn']],
         // A trailing period, and curly quotes around the whole title.
         ['ti:"generative adversarial networks"', ['gan-quoted', 'gan-period']],
         // A colon and a hyphen inside the phrase instance.
         [
-          'ti:"BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding"',
+          'ti:"BERT: Pre-training Deep Bidirectional Transformers Using Language Understanding"',
           ['bert'],
         ],
       ];
@@ -1297,7 +1297,7 @@ describe('MirrorStore', () => {
       it('ranks the exact title first in the filtered statement too, and pages it without gaps', () => {
         store.applyBatch(RECORDS, []);
         const search = {
-          ...relevance('ti:"attention is all you need"'),
+          ...relevance('ti:"attention can help us now"'),
           categoryGroups: [['cs.LG']],
           publishedFrom: '2024-01-01T00:00:00.000Z',
         };
@@ -1308,7 +1308,7 @@ describe('MirrorStore', () => {
         expect(full.total).toBe(4);
 
         for (const unfiltered of [false, true]) {
-          const base = unfiltered ? relevance('ti:"attention is all you need"') : search;
+          const base = unfiltered ? relevance('ti:"attention can help us now"') : search;
           const whole = ids(store.search(base));
           const walked: string[] = [];
           for (let offset = 0; ; offset += 2) {
@@ -1408,7 +1408,7 @@ describe('MirrorStore', () => {
           })),
           [],
         );
-        const search = relevance('ti:"attention is all you need"');
+        const search = relevance('ti:"attention can help us now"');
         const { titleLengthBound: _, ...unbounded } = search;
         for (const sortBy of ['published', 'updated'] as const) {
           for (const categoryGroups of [[], [['cs.LG']]]) {
@@ -1427,7 +1427,7 @@ describe('MirrorStore', () => {
 
       it('leaves the probe and the count as they were, and keeps the page FTS-driven', () => {
         store.applyBatch(RECORDS, []);
-        const search = relevance('ti:"attention is all you need"');
+        const search = relevance('ti:"attention can help us now"');
         expect(search.titleLengthBound).toBe(50);
 
         const unfiltered = boundBy(() => {
@@ -1468,7 +1468,7 @@ describe('MirrorStore', () => {
         store.applyBatch(RECORDS, []);
         for (const categoryGroups of [[], [['cs.LG']]]) {
           expect(
-            store.search({ ...relevance('ti:"nothing matches this"'), categoryGroups }),
+            store.search({ ...relevance('ti:"nothing matches here"'), categoryGroups }),
           ).toEqual({ papers: [], total: 0, totalIsLowerBound: false });
         }
       });
@@ -1480,7 +1480,7 @@ describe('MirrorStore', () => {
        * short enough in all. Past either limit the page is BM25's alone.
        */
       describe('within the limits that bound its cost', () => {
-        const AIAYN = 'ti:"attention is all you need"';
+        const AIAYN = 'ti:"attention can help us now"';
         const EXACT = ['aiayn-hep', 'aiayn'];
         /** RECORDS' phrase matches in category cs.LG: `aiayn-hep` is hep-th. */
         const CS_LG = ['aiayn', 'aiayn-why', 'aiayn-graphs', 'aiayn-speech'];
@@ -1503,7 +1503,7 @@ describe('MirrorStore', () => {
               Array.from({ length: count }, (_, i) =>
                 mkRecord({
                   paper_id: `part-${from + i}`,
-                  title: `Attention Is All You Need, Part ${from + i}`,
+                  title: `Attention Can Help Us Now, Part ${from + i}`,
                   categories: 'math.CO',
                 }),
               );
@@ -1571,7 +1571,7 @@ describe('MirrorStore', () => {
               }
             };
             /** A match whose title fits the bound (50) and so is tested, in hep-th. */
-            const heavy = (length: number, title = 'Attention Is All You Need at Scale') =>
+            const heavy = (length: number, title = 'Attention Can Help Us Now at Scale') =>
               mkRecord({
                 paper_id: 'heavy',
                 title,
@@ -1610,7 +1610,7 @@ describe('MirrorStore', () => {
               [
                 heavy(
                   2 * EXACT_TITLE_AUTHOR_CHARS,
-                  'Attention Is All You Need at a Scale Past the Bound',
+                  'Attention Can Help Us Now at a Scale Past the Bound',
                 ),
               ],
               [],

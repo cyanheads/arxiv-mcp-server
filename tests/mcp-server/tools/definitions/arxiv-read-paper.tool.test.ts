@@ -780,6 +780,50 @@ describe('arxivReadPaper — the body reads back byte-for-byte from its fence (#
   });
 });
 
+describe('arxivReadPaper — find (#128)', () => {
+  it.each(['', '  ', ' x ', '🚀'])('rejects %j before fetching', async (find) => {
+    const result = await runToolContract(arxivReadPaper, { paper_id: '2401.12345', find });
+    expect(result.isError).toBe(true);
+    expect(mockReadContent).not.toHaveBeenCalled();
+    expect(JSON.stringify(result.structuredContent)).toContain('at least 2 characters');
+    expect(JSON.stringify(result.content)).toContain('at least 2 characters');
+  });
+
+  it.each(['ar5iv', 'pdf_text'] as const)('fences %s contexts', async (source) => {
+    const context = '  <b>x.y</b>\n```\n**x.y**\n';
+    const matches = [5, 19].map((start) => ({ start, context }));
+    mockReadContent.mockResolvedValue({
+      ...MOCK_CONTENT,
+      source,
+      ...(source === 'ar5iv' ? { revision_unconfirmed: true as const } : {}),
+      content: '',
+      matches,
+      total_matches: 2,
+      matches_truncated: false,
+    });
+    const { structured, text } = await readText({ paper_id: '2401.12345', find: '  X.Y  ' });
+    expect(mockReadContent).toHaveBeenCalledWith(
+      '2401.12345',
+      expect.objectContaining({ find: 'X.Y' }),
+      expect.anything(),
+    );
+    expect(structured).toMatchObject({ matches, total_matches: 2, matches_truncated: false });
+    expect(text).toContain(source === 'ar5iv' ? 'Revision unconfirmed' : 'Extracted from the PDF');
+    expect(text).toContain('2 of 2 matches from start=0');
+    expect(text).toContain('start=5');
+    expect(text).toContain('start=19');
+    expect(text).not.toContain('continue');
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkFences(text, preset)).toEqual(
+        matches.map(() => ({
+          info: source === 'ar5iv' ? 'html' : 'text',
+          literal: `${context}\n`,
+        })),
+      );
+    }
+  });
+});
+
 describe('arxivReadPaper — corpus bodies read back whole and page by page (#87)', () => {
   /**
    * The real service reading the `tests/corpus/render/<dir>` fixture: its rung
@@ -818,6 +862,40 @@ describe('arxivReadPaper — corpus bodies read back whole and page by page (#87
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('pages real HTML hits and reads a matched offset without find (#128)', async () => {
+    const { paperId } = await serveCorpusFixture('arxiv-2409.09856v3');
+    const args = { paper_id: paperId, find: '<P', max_characters: 1 };
+    const first = await readText(args);
+    expect(first.structured.matches).toHaveLength(20);
+    expect(first.structured.matches_truncated).toBe(true);
+    expect(first.structured).not.toHaveProperty('outline');
+    expect(first.structured).not.toHaveProperty('outline_omitted_levels');
+    expect(first.structured).not.toHaveProperty('outline_continues_at');
+    expect(first.text).not.toMatch(/\[Truncated:|Outline \(pass/);
+    const offset = first.structured.matches![19]!.start;
+    expect(first.text).toContain(`continue with start=${offset + 1}`);
+    const next = await readText({ ...args, start: offset + 1 });
+    expect(next.structured.total_matches).toBe(first.structured.total_matches! - 20);
+    expect(next.structured.matches![0]!.start).toBeGreaterThan(offset);
+    expect(next.text).not.toContain('Showing chars');
+    const replay = await readText({ paper_id: paperId, start: offset, max_characters: 2 });
+    expect(replay.structured.content).toBe('<p');
+
+    const start = first.structured.body_characters + 1;
+    const last = await readText({ ...args, start });
+    expect(last.structured).toMatchObject({
+      start,
+      content: '',
+      truncated: false,
+      matches: [],
+      total_matches: 0,
+      matches_truncated: false,
+    });
+    expect(last.text).toContain(`0 of 0 matches from start=${start}`);
+    expect(last.text).not.toMatch(/past end|continue|final chunk/);
+    expect(readCommonMarkFences(last.text)).toEqual([]);
   });
 
   it.each([

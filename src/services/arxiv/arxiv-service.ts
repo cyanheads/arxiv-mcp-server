@@ -40,6 +40,7 @@ import {
   submittedDateBounds,
   submittedDateClause,
 } from './date-window.js';
+import { findPassages } from './find-passages.js';
 import { newArxivEntityDecoder } from './mirror/harvester.js';
 import {
   expandCategoryOperands,
@@ -1138,8 +1139,9 @@ async function tryReadyMirror(
  *
  * Any `cat:` operand the caller wrote is expanded to its subtree first, so it
  * carries the meaning the mirror has always given it and the tool's `query`
- * description has always advertised (issue #36). Everything else in the query
- * reaches arXiv exactly as written.
+ * description has always advertised (issue #36). Complete submitted-date
+ * ranges use the spelling arXiv accepts, even under OR, where they cannot
+ * be lifted as mirror filters (#129).
  *
  * With no query, the string is the filter clauses alone, joined with `AND`
  * (issue #121).
@@ -1794,6 +1796,35 @@ export class ArxivService {
     const bodyCharacters = cleaned.length;
 
     const start = options.start ?? 0;
+    // ar5iv keeps one render per paper and serves it for any version, and its
+    // page names no revision. Its body is the requested revision for certain
+    // only when the paper has one: an unversioned read whose live lookup found
+    // v1 the latest. A mirror row's v1 can trail a revision published since its
+    // last refresh. See issues #63, #79.
+    const revisionUnconfirmed =
+      source === 'ar5iv' &&
+      !(!fromMirror && parseVersion(paperId) === undefined && parseVersion(paper.id) === 1);
+    const metadata = {
+      paper_id: paper.id,
+      title: paper.title,
+      source,
+      start,
+      total_characters: totalCharacters,
+      body_characters: bodyCharacters,
+      pdf_url: paper.pdf_url,
+      abstract_url: paper.abstract_url,
+      ...(revisionUnconfirmed ? { revision_unconfirmed: true as const } : {}),
+    };
+    if (options.find !== undefined) {
+      ctx.signal.throwIfAborted();
+      return {
+        ...metadata,
+        content: '',
+        truncated: false,
+        ...findPassages(cleaned, options.find, start),
+      };
+    }
+
     const sliceEnd = options.maxCharacters != null ? start + options.maxCharacters : bodyCharacters;
     const sliced = cleaned.slice(start, sliceEnd);
     // `truncated` means "more body content exists past this slice." If start
@@ -1808,32 +1839,15 @@ export class ArxivService {
         : isHtmlSource
           ? buildOutline(cleaned)
           : { entries: [], omittedLevels: [] };
-    // ar5iv keeps one render per paper and serves it for any version, and its
-    // page names no revision. Its body is the requested revision for certain
-    // only when the paper has one: an unversioned read whose live lookup found
-    // v1 the latest. A mirror row's v1 can trail a revision published since its
-    // last refresh. See issues #63, #79.
-    const revisionUnconfirmed =
-      source === 'ar5iv' &&
-      !(!fromMirror && parseVersion(paperId) === undefined && parseVersion(paper.id) === 1);
-
     return {
-      paper_id: paper.id,
-      title: paper.title,
+      ...metadata,
       content: sliced,
-      source,
       truncated,
-      start,
-      total_characters: totalCharacters,
-      body_characters: bodyCharacters,
-      pdf_url: paper.pdf_url,
-      abstract_url: paper.abstract_url,
       ...(outline ? { outline: outline.entries } : {}),
       ...(outline && outline.omittedLevels.length > 0
         ? { outline_omitted_levels: outline.omittedLevels }
         : {}),
       ...(outline?.continuesAt !== undefined ? { outline_continues_at: outline.continuesAt } : {}),
-      ...(revisionUnconfirmed ? { revision_unconfirmed: true } : {}),
     };
   }
 

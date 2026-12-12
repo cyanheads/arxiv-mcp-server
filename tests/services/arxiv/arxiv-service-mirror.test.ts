@@ -2354,11 +2354,11 @@ describe('ArxivService — mirror integration', () => {
         [
           mkRecord({
             paper_id: '1706.03762',
-            title: 'Attention Is All You Need',
+            title: 'Attention Can Help Us Now',
             authors: Array.from({ length: 8 }, (_, i) => `First${i} Last${i}`).join(', '),
             abstract: Array.from({ length: 150 }, (_, i) => `pad${i}`).join(' '),
           }),
-          mkRecord({ paper_id: '2401.20001', title: 'Why Attention Is All You Need' }),
+          mkRecord({ paper_id: '2401.20001', title: 'Why Attention Can Help Us Now' }),
         ],
         [],
       );
@@ -2367,7 +2367,7 @@ describe('ArxivService — mirror integration', () => {
       const searchSpy = vi.spyOn(MirrorStore.prototype, 'search');
       try {
         const result = await runToolContract(arxivSearchPapers, {
-          query: 'ti:"attention is all you need"',
+          query: 'ti:"attention can help us now"',
         });
         expect(result.isError, JSON.stringify(result)).toBeFalsy();
         expect(mockFetch).not.toHaveBeenCalled();
@@ -2879,6 +2879,9 @@ describe('ArxivService — mirror integration', () => {
         ['""', 'empty_phrase'],
         ['()', 'empty_query'],
         ['rn:CERN', 'field_not_in_mirror'],
+        ['doi:10.1103/PhysRevD.50.4079', 'field_not_in_mirror'],
+        ['AU:"Hinton G"', 'unknown_quoted_prefix'],
+        ['ti:"graph and networks"', 'stopword_term'],
         ['id:2401.12345', 'field_not_in_mirror'],
         ['quantum cat:quant-ph', 'filter_not_conjunct'],
         // A category filter naming no code: the mirror would drop it and answer
@@ -2928,6 +2931,9 @@ describe('ArxivService — mirror integration', () => {
         '""',
         '()',
         'rn:CERN',
+        'ti:"quantum and computing"',
+        'doi:10.1103/PhysRevD.50.4079',
+        'AU:"Hinton G"',
         'quantum AND cat:zzz*',
         '(quantum of computing) AND ti:annealing',
         'ti:quantum AND (lastUpdatedDate:[202410010000 TO 202410012359])',
@@ -2964,6 +2970,9 @@ describe('ArxivService — mirror integration', () => {
         '""',
         '()',
         'rn:CERN',
+        'ti:"quantum and computing"',
+        'doi:10.1103/PhysRevD.50.4079',
+        'AU:"Hinton G"',
         'quantum AND cat:zzz*',
         '(quantum of computing) AND ti:annealing',
         'ti:quantum AND (lastUpdatedDate:[202410010000 TO 202410012359])',
@@ -2976,6 +2985,64 @@ describe('ArxivService — mirror integration', () => {
           data: { reason: 'start_beyond_result_limit' },
         });
         expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['ti:"graph and networks"', 'ti:"graph and networks"', true],
+        ['doi:10.1103/PhysRevD.50.4079', 'doi:10.1103/PhysRevD.50.4079', true],
+        ['Ti:quantum', 'Ti:quantum', false],
+        ['CAT:quant-ph', 'CAT:quant-ph', false],
+        [
+          'SUBMITTEDDATE:[202307220000 to 202307230000]',
+          'submittedDate:[202307220000 TO 202307230000]',
+          false,
+        ],
+        [
+          'ti:graph OR SUBMITTEDDATE:[202307220000 TO 202307230000]',
+          'ti:graph OR submittedDate:[202307220000 TO 202307230000]',
+          true,
+        ],
+      ] as const)('echoes %s on both tool surfaces (#125, #129)', async (query, wire, live) => {
+        serveLivePaper();
+        initArxivService({ mirrorSearcher: searchInThread });
+        const result = await runToolContract(arxivSearchPapers, { query });
+        expect(result.isError, JSON.stringify(result)).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          effectiveQuery: wire,
+          papers: live ? [{ id: '2402.99999v1' }] : [],
+        });
+        const text = readCommonMarkText(
+          result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+        );
+        expect(text).toContain(wire);
+        expect(text).toContain(live ? '2402.99999v1' : 'No papers found');
+        expect(mockFetch).toHaveBeenCalledTimes(live ? 1 : 0);
+        if (live) {
+          const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+          expect(url.searchParams.get('search_query')).toBe(wire);
+        }
+      });
+
+      it('clips a mixed phrase page at the live limit and reports the overshoot (#125)', async () => {
+        initArxivService({ mirrorSearcher: searchInThread });
+        mockFetch.mockResolvedValueOnce(
+          atomResponse(ATOM_EMPTY.replace('>0<', '>9<').replace('>0<', '>9999<')),
+        );
+        const result = await runToolContract(arxivSearchPapers, {
+          query: 'ti:"graph and networks"',
+          start: 9999,
+          max_results: 5,
+        });
+        expect(result.structuredContent).toMatchObject({
+          pageStart: 9999,
+          totalFound: 9,
+          papers: [],
+        });
+        const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+        expect(url.searchParams.get('max_results')).toBe('1');
+        expect(result.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining('Last valid page starts at 8') }),
+        );
       });
 
       it('reports the live answer to an rn: query through the tool’s structured and text output', async () => {

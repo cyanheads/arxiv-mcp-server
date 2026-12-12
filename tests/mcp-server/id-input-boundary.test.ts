@@ -767,7 +767,7 @@ describe('arxiv_read_paper reads the paper sent as arxiv_id or id as if sent as 
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('advertises paper_id, max_characters, and start, with paper_id required and no other key', () => {
+  it('advertises paper_id, find, max_characters and start, requiring only paper_id', () => {
     // The inputSchema tools/list carries; a key alias must not change it.
     const schema = arxivReadPaper.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
@@ -781,6 +781,7 @@ describe('arxiv_read_paper reads the paper sent as arxiv_id or id as if sent as 
           type: 'string',
           minLength: 1,
         },
+        find: expect.objectContaining({ type: 'string', minLength: 2 }),
         max_characters: expect.objectContaining({ default: 100_000 }),
         start: expect.objectContaining({ type: 'integer', default: 0 }),
       },

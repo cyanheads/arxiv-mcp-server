@@ -37,7 +37,7 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 |:---|:---|
 | `arxiv_search_papers` | Search arXiv papers by query with field prefixes, category, and date filters |
 | `arxiv_get_metadata` | Fetch metadata for one or more papers by arXiv ID |
-| `arxiv_read_paper` | Read full paper text via HTML, ar5iv, or PDF-extracted fallback |
+| `arxiv_read_paper` | Read full paper text or find passages via HTML, ar5iv, or PDF-extracted fallback |
 | `arxiv_list_categories` | List the arXiv category taxonomy, optionally filtered by group |
 
 ### Resources
@@ -51,11 +51,12 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 
 ### `arxiv_search_papers` <sub>tool</sub>
 
-- Query supports field prefixes `ti:`, `au:`, `abs:`, `cat:`, `co:`, `jr:`, `all:` and `AND` / `OR` / `ANDNOT`, up to 1000 characters; `category` takes a code (`cs.CL`, read in any case) or a whole archive (`astro-ph`, `cs`, `math`)
-- `query` is optional: with none, `category`, `submitted_from`, and `submitted_to` filter on their own, and a call needs a query or at least one of the three
-- Query grammar follows arXiv's: space-separated terms are joined with `OR` (write `AND` to require every term), operators are uppercase only, and all three share one precedence grouped to the right (`a AND b OR c` is `a AND (b OR c)`). Quote a multi-word topic (`"graph neural networks" AND cat:cs.LG`) and put alternatives in parentheses before a filter; arXiv ignores common words such as `of` and `the` outside a quoted phrase
-- Sorts by `sort_by` (`relevance` / `submitted` / `updated`, in any case; arXiv's own `submittedDate` / `lastUpdatedDate` read as `submitted` / `updated`) and `sort_order`, with `submitted_from` / `submitted_to` as inclusive UTC `YYYY-MM-DD` bounds; up to 500 results per call (a larger `max_results` returns 500)
-- arXiv serves only the first 10,000 results of a query; a `start` of 10,000 fails `start_beyond_result_limit`. Use date windows to go further
+- Queries accept up to 1,000 characters. Field prefixes are case-sensitive (`ti:`, `au:`, `abs:`, `cat:`, `co:`, `jr:`, `all:`, `doi:` for a journal DOI). `Ti:sapphire` searches all fields. Complete `submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]` ranges accept any case for the prefix and `TO`
+- `category` takes a code (`cs.CL`, read in any case by default) or a whole archive (`astro-ph`, `cs`, `math`)
+- Omit `query` or leave it blank to search with `category`, `submitted_from`, or `submitted_to` alone. Supply a query or at least one of those filters
+- Space-separated terms are joined with `OR` (write `AND` to require every term). `AND`, `OR` and `ANDNOT` are uppercase only and share one precedence grouped to the right (`a AND b OR c` is `a AND (b OR c)`). Quote a multi-word topic (`"graph neural networks" AND cat:cs.LG`) and put alternatives in parentheses before a filter. Quoted phrases can still skip common words. For example, `ti:"graph and networks"` matches “Graph Mixer Networks”
+- Sorts by `sort_by` (`relevance` / `submitted` / `updated`, in any case; arXiv's own `submittedDate` / `lastUpdatedDate` read as `submitted` / `updated`) and `sort_order`, with `submitted_from` / `submitted_to` as inclusive UTC `YYYY-MM-DD` bounds; up to 500 results per call (a larger `max_results` returns 500). An empty string selects the default for that field (`relevance` or `descending`)
+- The live API serves only the first 10,000 results of a query. A `start` of 10,000 fails `start_beyond_result_limit`. Use date windows to go further
 - Output echoes the effective query, total match count, and page offset; empty pages carry recovery guidance instead of an error. A total that is a floor (the local mirror counting to 50,000) carries `totalFoundIsLowerBound: true`
 
 ---
@@ -74,6 +75,7 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 - Tries arXiv HTML, then ar5iv, then PDF text extraction; the `source` field reports which answered. PDF text is plain, so math, tables, and headings flatten
 - ar5iv keeps one render per paper, so an ar5iv body may be another revision than `paper_id` and carries `revision_unconfirmed: true`, unless the read named no version and arXiv's API reported v1 as the paper's only version; `pdf_url` is exactly the `paper_id` revision
 - `max_characters` defaults to 100,000 (pass `null` for the whole paper); page with `start`. The first page carries an `outline` of section headings with offsets
+- To locate a passage, set `find` to at least two characters after trimming. It searches the full cleaned HTML or PDF text from `start`, ignoring case and `max_characters`. Each of the first 20 `matches` gives a UTF-16 offset and up to 100 characters on each side. `total_matches` counts all hits from `start`, including overlaps. When `matches_truncated` is true, repeat with `start` one past the last match’s offset. Omit `find` to read from that offset
 - `paper_id` accepts the same ID spellings as `arxiv_get_metadata`; `arxiv_id` and `id` are read as `paper_id`
 - Fails `invalid_id`, `no_match` (arXiv has no such paper, or no such version of it), `content_unavailable` (no render, no PDF), `pdf_extraction_failed` (the PDF has no text layer or does not parse), `version_unavailable` (arXiv is unreachable and the local mirror holds another version of the pinned ID), or `version_not_served` (a superseded pre-2007 version arXiv will not serve; names the latest version and this version's PDF)
 
@@ -109,7 +111,7 @@ arXiv-specific:
 - Request queue enforcing arXiv's 3-second crawl delay; rate-limit responses fail fast with a cooldown
 - Paper text falls back from arXiv HTML to ar5iv to PDF extraction
 - Full arXiv category taxonomy embedded as static data
-- Optional local OAI-PMH metadata mirror (SQLite + FTS5) that removes rate-limit exposure for search and metadata. See [Optional: local mirror](#optional-local-mirror)
+- Optional local OAI-PMH metadata mirror (SQLite + FTS5) that reduces live API calls for search and metadata. See [Optional: local mirror](#optional-local-mirror)
 
 Agent-friendly output:
 
@@ -223,7 +225,8 @@ All configuration is optional — the server works out of the box with sensible 
 | `ARXIV_NORMALIZE_CATEGORY_CASE` | Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written. | `true` |
 | `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS` | Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs. | `true` |
 | `ARXIV_CLAMP_LIMITS` | Serve a max_results above the page cap (500) at the cap. Set false to reject it. | `true` |
-| `ARXIV_OPTIONAL_QUERY` | Let arxiv_search_papers run on its filters alone, with no query. Set false to require a query. | `true` |
+| `ARXIV_OPTIONAL_QUERY` | Let arxiv_search_papers run on its filters alone, with an omitted or blank query. Set false to require a nonblank query. | `true` |
+| `ARXIV_ACCEPT_BLANK_SORT` | Use the default for `sort_by` or `sort_order` when its value is `""`. Set false to reject empty strings. | `true` |
 | `ARXIV_MIRROR_ENABLED` | Enable the local OAI-PMH metadata mirror. | `false` |
 | `ARXIV_MIRROR_PATH` | SQLite path for the mirror. | `./data/arxiv-mirror.db` |
 | `ARXIV_MIRROR_REFRESH_CRON` | UTC cron expression for in-process daily refresh (HTTP mode only). | unset |
@@ -294,7 +297,7 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/mcp-server/resources/definitions` | Resource definitions (`*.resource.ts`). |
 | `src/services/arxiv` | `ArxivService` — live arXiv API client (search, metadata, HTML), and PDF text extraction in a worker thread (`pdf-text.ts`). |
 | `src/services/arxiv/mirror` | Optional OAI-PMH mirror — harvester, SQLite + FTS5 store, query translator, runner. |
-| `skills/arxiv-guide` | Agent skill published to agents that install the server, and served over MCP: citation-to-ID resolution, search gates, version and section-by-section reading workflows. |
+| `skills/arxiv-guide` | Agent skill published to agents that install the server, and served over MCP: citation-to-ID resolution, search gates, version history, passage lookup and section-by-section reading. |
 | `scripts/arxiv-mirror-*.ts` | Mirror lifecycle scripts (`init`, `refresh`, `verify`); `scripts/tsconfig.json` resolves their `@/` imports to `src/`, or to `dist/` in an install. |
 | `tests/` | Unit and integration tests. |
 | `docs/` | Design document, local mirror guide, and directory structure. |

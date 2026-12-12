@@ -16,8 +16,7 @@
  * cannot read as arXiv does is routed to the live API. See issues #65, #82.
  *
  * Also exports {@link expandCategoryOperands}, the live path's counterpart to
- * the `cat:` subtree expansion this translator applies — one lexer, so a `cat:`
- * operand means the same thing whichever backend answers — and
+ * the `cat:` subtree expansion and date range reading this translator applies, and
  * {@link foldCategoryOperands}, which respells a `cat:` code written in another
  * case before either reads it (issue #118).
  * @module services/arxiv/mirror/query
@@ -75,7 +74,7 @@ export interface MirrorQuery {
  *   unprefixed term of that separator-only kind (`-`, `/`).
  * - `empty_query` — no term, no category, and no date window is left to match,
  *   which on the mirror would return every paper it holds.
- * - `field_not_in_mirror` — an `rn:` (report number), `id:`, or
+ * - `field_not_in_mirror` — an `rn:` (report number), `id:`, `doi:`, or
  *   `lastUpdatedDate:` operand, or a `submittedDate:` that is not a whole
  *   `[YYYYMMDDHHMM TO YYYYMMDDHHMM]` range: arXiv reads each from a field the
  *   mirror does not index or as a filter the mirror cannot apply.
@@ -99,14 +98,13 @@ export interface MirrorQuery {
  *   ({@link STOPWORDS}), or an unquoted value outside `au:` whose every part is
  *   one (`ti:of-the`, `ti:of/the`): arXiv matches almost no paper for it and
  *   the mirror almost every paper, so beside `OR` (adjacency included) it would
- *   widen the answer to every paper the rest of the query allows. Also a quoted
- *   `ti:`, `co:`, or `jr:` phrase whose every word is one (`ti:"of the"`):
- *   arXiv drops the words there, so the phrase matches nothing and zeroes an
- *   `AND` (live `ti:"of the" AND ti:quantum` matches 0), where the mirror's
- *   index keeps them; an `abs:`, `all:`, or unprefixed phrase keeps them live
- *   too (`abs:"of the"` matches 2,235,755) and stays (issue #114). It goes
- *   live wherever it sits, beside `AND` too.
+ *   widen the answer to every paper the rest of the query allows. In quoted
+ *   phrases arXiv can ignore an edge word or match any word in its position
+ *   (`ti:"graph and networks"` matches “Graph Mixer Networks”). See
+ *   {@link phraseNeedsLive} for the field-specific exceptions (#114, #125).
  * - `unbalanced_parens` — the grouping has no single reading.
+ * - `unknown_quoted_prefix` — arXiv reads `AU:"Hinton G"` as two separate
+ *   operands, `all:AU: OR all:"Hinton G"` (#129).
  * - `wildcard_term` — an unquoted value holding `*` or `?` outside `cat:`
  *   (`ti:superconduct*`), wherever it sits: arXiv reads each as a wildcard
  *   (live `ti:superconduct*` matches 34,012 papers, `ti:superconduct` 21,082),
@@ -125,6 +123,7 @@ export type LiveRouteReason =
   | 'no_positive_term'
   | 'stopword_term'
   | 'unbalanced_parens'
+  | 'unknown_quoted_prefix'
   | 'wildcard_term';
 
 /** A query only the live API answers as written. */
@@ -156,7 +155,7 @@ type Token = Span &
     | { kind: Operator | 'lparen' | 'rparen' }
     | { kind: 'daterange'; from: string; to: string }
     | { kind: 'field'; field: Field; value: string; phrase: boolean }
-    | { kind: 'unserved' }
+    | { kind: 'unserved' | 'unknown_quoted_prefix' }
     | { kind: 'term'; value: string; phrase: boolean }
   );
 
@@ -165,7 +164,7 @@ type Token = Span &
  * `YYYYMMDDHHMM` stamps is lifted out; anything else falls through to ordinary
  * tokenization rather than being silently reinterpreted as a date filter.
  */
-const DATE_RANGE_PATTERN = /^submittedDate:\[\s*(\d{12})\s+TO\s+(\d{12})\s*\]/i;
+const DATE_RANGE_PATTERN = /^submittedDate:\[\s*(\d{12})\s+TO\s+(\d{12})\s*\](?=$|[\s()])/i;
 
 /** Keyed by caller text, so a `Map`: a `{}` lookup of `constructor` would reach the prototype. */
 const FIELD_MAP: ReadonlyMap<string, Field> = new Map(
@@ -174,17 +173,18 @@ const FIELD_MAP: ReadonlyMap<string, Field> = new Map(
 
 /**
  * Prefixes arXiv answers that the mirror cannot: `rn:` reads report numbers,
- * which the mirror does not store, `id:` reads identifiers, and
+ * which the mirror does not store, `id:` and `doi:` read identifiers, and
  * `lastUpdatedDate:` is a date filter on a column the mirror does not filter. A
  * `submittedDate:` that {@link DATE_RANGE_PATTERN} did not take is no range the
  * mirror can lift. Each one sends the query live rather than reaching FTS as
- * literal text. Keys are lowercase, as the lexer lowercases the prefix.
+ * literal text. Prefixes are case-sensitive, except for complete date ranges.
  */
 const UNSERVED_FIELDS: ReadonlySet<string> = new Set([
   'rn',
   'id',
-  'lastupdateddate',
-  'submitteddate',
+  'doi',
+  'lastUpdatedDate',
+  'submittedDate',
 ]);
 
 /**
@@ -195,7 +195,7 @@ const UNSERVED_FIELDS: ReadonlySet<string> = new Set([
  * `ti:quantum or ti:graph` (220,581) against `ti:quantum OR ti:graph` (219,678).
  * The mirror's FTS index keeps every one (`of` matches over 3 million papers),
  * so an operand that is one of them goes live. Lucene's other English stop
- * words are unmeasured and stay terms.
+ * words stay terms outside phrases.
  */
 const STOPWORDS: ReadonlySet<string> = new Set([
   'an',
@@ -212,6 +212,30 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   'the',
   'to',
   'with',
+]);
+
+/** arXiv's quote analyzers use Lucene's full English stop list (#125). */
+const PHRASE_STOPWORDS: ReadonlySet<string> = new Set([
+  ...STOPWORDS,
+  'a',
+  'are',
+  'at',
+  'be',
+  'but',
+  'if',
+  'into',
+  'it',
+  'no',
+  'such',
+  'that',
+  'their',
+  'then',
+  'there',
+  'these',
+  'they',
+  'this',
+  'was',
+  'will',
 ]);
 
 /**
@@ -316,25 +340,29 @@ function textTerms(
 }
 
 /**
- * Whether a quoted phrase holds at least one word and only words arXiv's index
- * drops ({@link STOPWORDS}), a word being a run of {@link FTS_TOKEN_CHAR}
- * characters. Stops at the first word arXiv keeps.
+ * A title, comment or journal reference loses every stop word. Abstracts
+ * and all-fields searches also match the literal phrase, so a phrase made
+ * entirely of stop words stays local there. Mixed phrases need both readings.
  */
-function onlyStopwords(phrase: string): boolean {
-  let words = 0;
+function phraseNeedsLive(phrase: string, field: TextField | undefined): boolean {
+  if (field === 'au') return false;
+  const dropsOnly = field === 'ti' || field === 'co' || field === 'jr';
+  let dropped = false;
+  let kept = false;
   let start = -1;
   let i = 0;
   for (const ch of `${phrase} `) {
     if (FTS_TOKEN_CHAR.test(ch)) {
       if (start < 0) start = i;
     } else if (start >= 0) {
-      if (!STOPWORDS.has(phrase.slice(start, i).toLowerCase())) return false;
-      words++;
+      if (PHRASE_STOPWORDS.has(phrase.slice(start, i).toLowerCase())) dropped = true;
+      else kept = true;
+      if (dropped && (dropsOnly || kept)) return true;
       start = -1;
     }
     i += ch.length;
   }
-  return words > 0;
+  return false;
 }
 
 /** Whether an unquoted value holds `*` or `?`, which arXiv reads as a wildcard. */
@@ -392,19 +420,21 @@ function tokenize(input: string): Token[] {
       tokens.push({ kind: 'daterange', from: rangeMatch[1], to: rangeMatch[2], start, end: i });
       continue;
     }
-    // Look for word followed by `:` (field prefix), allow quoted value
-    const fieldMatch = input.slice(i).match(/^([A-Za-z]+):/);
+    // Consume unknown prefixes with their quoted value too, so rewrites
+    // cannot touch a category or range inside the phrase.
+    const fieldMatch = input.slice(i).match(/^([^\s():"]+):/);
     if (fieldMatch) {
-      const fieldName = (fieldMatch[1] ?? '').toLowerCase();
+      const fieldName = fieldMatch[1] ?? '';
       const field = FIELD_MAP.get(fieldName);
-      if (field || UNSERVED_FIELDS.has(fieldName)) {
+      const unserved = UNSERVED_FIELDS.has(fieldName);
+      if (field || unserved || input[i + fieldMatch[0].length] === '"') {
         i += fieldMatch[0].length;
         const { value, phrase, consumed } = consumeValue(input, i);
         i += consumed;
         tokens.push(
           field
             ? { kind: 'field', field, value, phrase, start, end: i }
-            : { kind: 'unserved', start, end: i },
+            : { kind: unserved ? 'unserved' : 'unknown_quoted_prefix', start, end: i },
         );
         continue;
       }
@@ -560,47 +590,36 @@ function parse(tokens: readonly Token[]): { root: Node | undefined } | LiveQuery
       case 'daterange':
         attach(frame, { kind: 'window', from: t.from, to: t.to, filters: true, catOnly: false });
         break;
+      case 'unserved':
+        return live('field_not_in_mirror');
+      case 'unknown_quoted_prefix':
+        return live(t.kind);
+      case 'term':
       case 'field': {
-        if (t.value.trim().length === 0) return live('empty_field_value');
-        if (t.field === 'cat') {
+        const field = t.kind === 'field' ? t.field : undefined;
+        const empty = field ? 'empty_field_value' : 'empty_phrase';
+        if (t.value.trim().length === 0) return live(empty);
+        if (field === 'cat') {
           attach(frame, { kind: 'cat', value: t.value, filters: true, catOnly: true });
           break;
         }
         if (!t.phrase && holdsWildcard(t.value)) return live('wildcard_term');
         if (STOPWORDS.has(t.value.trim().toLowerCase())) return live('stopword_term');
-        if (
-          t.phrase &&
-          (t.field === 'ti' || t.field === 'co' || t.field === 'jr') &&
-          onlyStopwords(t.value)
-        ) {
-          return live('stopword_term');
-        }
-        if (t.field === 'au' && holdsSeveralWords(foldAuthorText(t.value))) {
+        if (t.phrase && phraseNeedsLive(t.value, field)) return live('stopword_term');
+        if (field === 'au' && holdsSeveralWords(foldAuthorText(t.value))) {
           return live('multiword_author');
         }
-        const terms = t.field === 'au' ? [t.value] : textTerms(t.value, t.phrase);
-        if (terms === 'no_word') return live('empty_field_value');
+        const terms = field === 'au' ? [t.value] : textTerms(t.value, t.phrase);
+        if (terms === 'no_word') return live(empty);
         if (terms === 'stopword') return live('stopword_term');
         attach(frame, {
           kind: 'text',
-          field: t.field,
+          ...(field && { field }),
           value: t.value,
           terms,
           filters: false,
           catOnly: false,
         });
-        break;
-      }
-      case 'unserved':
-        return live('field_not_in_mirror');
-      case 'term': {
-        if (t.value.trim().length === 0) return live('empty_phrase');
-        if (!t.phrase && holdsWildcard(t.value)) return live('wildcard_term');
-        if (STOPWORDS.has(t.value.trim().toLowerCase())) return live('stopword_term');
-        const terms = textTerms(t.value, t.phrase);
-        if (terms === 'no_word') return live('empty_phrase');
-        if (terms === 'stopword') return live('stopword_term');
-        attach(frame, { kind: 'text', value: t.value, terms, filters: false, catOnly: false });
         break;
       }
     }
@@ -924,9 +943,9 @@ export function translateQuery(query: string): TranslatedQuery {
 }
 
 /**
- * Rewrite every `cat:` operand in a query string to the operand
- * {@link categorySearchTerm} produces, leaving the rest of the string
- * byte-identical.
+ * Expand each `cat:` with {@link categorySearchTerm} and spell every complete
+ * date range as the mirror reads it, leaving all other text byte-identical.
+ * Both rewrites apply even when category case folding is disabled (#129).
  *
  * arXiv matches a bare `cat:` code literally: `cat:astro-ph` reaches only the
  * legacy flat papers filed under that exact string, and `cat:cs` reaches
@@ -951,9 +970,12 @@ export function expandCategoryOperands(query: string): string {
   let out = '';
   let cursor = 0;
   for (const t of tokenize(query)) {
-    if (t.kind !== 'field' || t.field !== 'cat') continue;
-    if (t.phrase && /\s/.test(t.value.trim())) continue;
-    out += query.slice(cursor, t.start) + categorySearchTerm(t.value);
+    if (t.kind === 'daterange') {
+      out += `${query.slice(cursor, t.start)}submittedDate:[${t.from} TO ${t.to}]`;
+    } else if (t.kind === 'field' && t.field === 'cat') {
+      if (t.phrase && /\s/.test(t.value.trim())) continue;
+      out += query.slice(cursor, t.start) + categorySearchTerm(t.value);
+    } else continue;
     cursor = t.end;
   }
   return cursor === 0 ? query : out + query.slice(cursor);

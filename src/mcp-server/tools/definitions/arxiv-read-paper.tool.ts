@@ -1,5 +1,5 @@
 /**
- * @fileoverview arxiv_read_paper tool — fetch the full HTML content of an arXiv paper.
+ * @fileoverview arxiv_read_paper tool — read or search a paper's HTML or extracted PDF text.
  * @module mcp-server/tools/definitions/arxiv-read-paper
  */
 
@@ -68,7 +68,7 @@ function formatOutline(
 
 export const arxivReadPaper = tool('arxiv_read_paper', {
   description:
-    "Fetch the full text of an arXiv paper. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF when neither has an HTML render — check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
+    "Fetch the full text of an arXiv paper or use find to locate literal passages. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF when neither has an HTML render — check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -160,6 +160,17 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
           return `arXiv paper ID: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}.`;
         },
       }),
+    find: z
+      .string()
+      .trim()
+      .min(2, 'Use at least 2 characters after trimming whitespace.')
+      .refine((term) => term.length !== 2 || [...term].length === 2, {
+        message: 'Use at least 2 characters after trimming whitespace.',
+      })
+      .optional()
+      .describe(
+        'Literal text to locate, at least 2 characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case and max_characters. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.',
+      ),
     max_characters: z
       .number()
       .int()
@@ -167,7 +178,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .nullable()
       .default(100_000)
       .describe(
-        'Maximum characters of paper body to return, counted after boilerplate stripping. Defaults to 100,000; pass null to return the entire body in one call. Whole-paper reads can exceed a client tool-result size cap — math-heavy bodies run 300KB-1MB+ — so prefer the default plus start-based paging unless the full text is needed. When truncated, a notice and the total character count are included.',
+        'Maximum characters of paper body to return, counted after boilerplate stripping. Ignored with find. Defaults to 100,000. Pass null to return the entire body in one call. Whole-paper reads can exceed a client tool-result size cap — math-heavy bodies run 300KB-1MB+ — so prefer the default plus start-based paging unless the full text is needed. When truncated, a notice and the total character count are included.',
       ),
     start: z
       .number()
@@ -175,12 +186,11 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .min(0)
       .default(0)
       .describe(
-        "Character offset into the cleaned body to begin reading from. Defaults to 0. Use with max_characters to page through long papers — e.g., start=100000 with max_characters=100000 returns chars 100,000–199,999 — or pass an outline entry's start to read from that heading. The total length is reported as body_characters in the response.",
+        "UTF-16 offset into the cleaned body to begin reading or searching. Defaults to 0. Use with max_characters to page through long papers — e.g., start=100000 with max_characters=100000 returns chars 100,000–199,999 — or pass a match or outline entry's start without find to read from there. The total length is reported as body_characters in the response.",
       ),
   }),
 
-  // The other inputs are numbers, so either key can only name the paper; arxiv_get_metadata
-  // reads the same two as paper_ids. A list key (ids, paper_ids) has no one-paper reading.
+  // arxiv_get_metadata reads the same two keys as paper_ids. A list key has no one-paper reading.
   inputAliases: { arxiv_id: 'paper_id', id: 'paper_id' },
 
   output: z.object({
@@ -189,17 +199,39 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     content: z
       .string()
       .describe(
-        'Paper body for the requested slice — the article as cleaned HTML, with relative image, object, and link URLs made absolute (in-page #fragment links stay as written), when source is arxiv_html or ar5iv; plain text when source is pdf_text. Empty when start is past body_characters.',
+        'Paper body for the requested slice — the article as cleaned HTML, with relative image, object, and link URLs made absolute (in-page #fragment links stay as written), when source is arxiv_html or ar5iv, plain text when source is pdf_text. Empty with find or when start reaches or passes body_characters.',
+      ),
+    matches: z
+      .array(
+        z
+          .object({
+            start: z.number().int().describe('UTF-16 offset of this match in the cleaned body.'),
+            context: z.string().describe('Match with up to 100 UTF-16 units on each side.'),
+          })
+          .describe('One literal match with surrounding text in its original case.'),
+      )
+      .optional()
+      .describe('First 20 matches in body order, including overlaps. Only present with find.'),
+    total_matches: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Number of matches at or after start, including any beyond this page. Only present with find.',
+      ),
+    matches_truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when more matches remain. Continue with the same find and the last match start plus one. Only present with find.',
       ),
     source: PaperContentSourceSchema,
     truncated: z
       .boolean()
       .describe(
-        'True when more body content exists past this slice (start + content.length < body_characters).',
+        'True when more body content exists past this slice (start + content.length < body_characters). Always false with find.',
       ),
-    start: z
-      .number()
-      .describe('Character offset of the first character in content within the cleaned body.'),
+    start: z.number().describe('Requested UTF-16 offset in the cleaned body.'),
     total_characters: z
       .number()
       .describe(
@@ -222,7 +254,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .array(OutlineEntrySchema)
       .optional()
       .describe(
-        'Section headings of the whole cleaned body in document order, each with the start that reads from it. Returned only when start is 0. Empty for pdf_text, whose text carries no reliable headings. At most 200 entries — see outline_omitted_levels and outline_continues_at.',
+        'Section headings of the whole cleaned body in document order, each with the start that reads from it. Returned only when start is 0 without find. Empty for pdf_text, whose text carries no reliable headings. At most 200 entries — see outline_omitted_levels and outline_continues_at.',
       ),
     outline_continues_at: z
       .number()
@@ -251,7 +283,11 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     const service = getArxivService();
     const result = await service.readContent(
       paperId,
-      { maxCharacters: input.max_characters, start: input.start },
+      {
+        maxCharacters: input.max_characters,
+        start: input.start,
+        ...(input.find !== undefined ? { find: input.find } : {}),
+      },
       ctx,
     );
     ctx.log.info('Paper content fetched', {
@@ -287,8 +323,25 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
         `\n[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:${paperId}. The PDF at ${pdfUrl} is exactly arXiv:${paperId}.]`,
       );
     }
+    const language = result.source === 'pdf_text' ? 'text' : 'html';
     const sliceEnd = result.start + result.content.length;
-    if (result.start >= result.body_characters && result.body_characters > 0) {
+    if (result.matches) {
+      lines.push(
+        '',
+        `${result.matches.length} of ${result.total_matches} matches from start=${result.start}`,
+      );
+      for (const match of result.matches) {
+        lines.push(
+          '',
+          `Match at start=${match.start}`,
+          markdown().codeBlock(match.context, language).build(),
+        );
+      }
+      const last = result.matches.at(-1);
+      if (result.matches_truncated && last) {
+        lines.push('', `Keep the same find and continue with start=${last.start + 1}.`);
+      }
+    } else if (result.start >= result.body_characters && result.body_characters > 0) {
       lines.push(
         `\n[Offset ${result.start.toLocaleString()} is past end of body (${result.body_characters.toLocaleString()} characters). Use start=0 to read from the beginning.]`,
       );
@@ -311,12 +364,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     // outline offsets keep indexing what a parse reads back (#87). An empty
     // slice has nothing to fence.
     if (result.content !== '') {
-      lines.push(
-        '',
-        markdown()
-          .codeBlock(result.content, result.source === 'pdf_text' ? 'text' : 'html')
-          .build(),
-      );
+      lines.push('', markdown().codeBlock(result.content, language).build());
     }
     return [{ type: 'text' as const, text: lines.join('\n') }];
   },

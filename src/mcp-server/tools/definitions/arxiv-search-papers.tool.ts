@@ -118,9 +118,8 @@ const SORT_BY_SPELLINGS = new Map(
 /**
  * `sort_by` preprocess: a value is read without regard to case or surrounding
  * whitespace, and arXiv's own `submittedDate` / `lastUpdatedDate` as the
- * criterion they name, so the handler, both search paths, and the recency
- * bypass see only a canonical value. Anything else passes through unchanged
- * for the enum to reject. The advertised schema is the inner enum's.
+ * criterion they name. Pass anything else through to the advertised enum:
+ * only the exact empty string can select the default (#126).
  */
 function canonicalSortBy(value: unknown): unknown {
   if (typeof value !== 'string') return value;
@@ -129,39 +128,36 @@ function canonicalSortBy(value: unknown): unknown {
 
 /**
  * The `query` description. Its `cat:` entry says a code is read in any case
- * only while `ARXIV_NORMALIZE_CATEGORY_CASE` is on (the default); off, the
- * description reads as it did before #118.
+ * only while `ARXIV_NORMALIZE_CATEGORY_CASE` is on (the default).
  */
 function queryDescription(foldCase: boolean): string {
   const anyCase = foldCase ? ', its code read in any case' : '';
-  return `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category${anyCase} — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. arXiv ignores common words such as of, the, and, for, in, so leave them out or keep them inside a quoted phrase. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+  return `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category${anyCase} — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO. Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
 }
 
 /**
- * `query` as a required field: 1 to 1,000 characters once trimmed, with no C0
- * control character but tab, LF, and CR. `ARXIV_OPTIONAL_QUERY=false` keeps
- * this schema, as every release before #121 had it. The description is a
- * getter, read when tools/list is emitted, after `setup()` parsed the config.
+ * Only the required query has a minimum. A minimum on the shared string
+ * would make validating clients reject an empty query beside a filter (#130).
  */
-const RequiredQuerySchema = z
+const QueryText = z
   .string()
   .trim()
-  .min(
-    1,
-    'Query cannot be empty. Provide a search term with optional field prefixes (ti:, au:, abs:, cat:).',
-  )
   .max(
     1000,
     'Query is too long (max 1000 chars). Use arXiv field prefixes (ti:, au:, abs:, cat:) to narrow the search instead.',
   )
   // Reject C0 control characters except tab (\x09), LF (\x0A), CR (\x0D); arXiv tolerates those in query whitespace.
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional — this regex filters them out.
-  .regex(/^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$/, 'Query contains control characters.')
-  .meta({
-    get description() {
-      return queryDescription(getServerConfig().normalizeCategoryCase);
-    },
-  });
+  .regex(/^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$/, 'Query contains control characters.');
+
+const RequiredQuerySchema = QueryText.min(
+  1,
+  'Query cannot be empty. Provide a search term with optional field prefixes (ti:, au:, abs:, cat:).',
+).meta({
+  get description() {
+    return queryDescription(getServerConfig().normalizeCategoryCase);
+  },
+});
 
 /** An empty or whitespace-only query reads as no query (#121). */
 function blankAsAbsent(value: unknown): unknown {
@@ -172,35 +168,44 @@ function blankAsAbsent(value: unknown): unknown {
  * `query` while `ARXIV_OPTIONAL_QUERY` is on (the default): optional, with a
  * blank value read as none and any other value checked as before (#121).
  */
-const OptionalQuerySchema = z.preprocess(blankAsAbsent, RequiredQuerySchema.optional()).meta({
+const OptionalQuerySchema = z.preprocess(blankAsAbsent, QueryText.optional()).meta({
   get description() {
     return `${queryDescription(getServerConfig().normalizeCategoryCase)} Omit query, or leave it empty, to search by category, submitted_from, or submitted_to alone; a call needs a query or at least one of those three.`;
   },
 });
 
 /**
- * `ARXIV_OPTIONAL_QUERY` as this module reads it at import, before `setup()`
+ * The search schema switches as this module reads them at import, before `setup()`
  * parses the config. A malformed `ARXIV_*` variable fails that parse here as
  * well; the error is left to `setup()`, which parses again, names the variable
  * in its configuration banner, and stops startup before any schema serves.
  */
-function optionalQueryAtLoad(): boolean {
+function searchInputAtLoad() {
   try {
-    return getServerConfig().optionalQuery;
+    return getServerConfig();
   } catch (err) {
-    if (err instanceof McpError && err.code === JsonRpcErrorCode.ConfigurationError) return true;
+    if (err instanceof McpError && err.code === JsonRpcErrorCode.ConfigurationError) {
+      return { optionalQuery: true, acceptBlankSort: true };
+    }
     throw err;
   }
 }
 
 /**
- * `query`, optional or required as `ARXIV_OPTIONAL_QUERY` says (#121), read
- * when this module loads. Whether a key is required reaches tools/list only
- * from the field's own schema, so a `.meta()` getter cannot switch it, and
- * `tool()` emits the input schema as it defines the tool, so a `z.lazy` field
- * would resolve at import all the same.
+ * Select the query requirement and sort enums together. Only the field schemas
+ * convey both to tools/list, and tool() emits them as it defines the tool,
+ * so even a lazy field resolves at import.
  */
-const QuerySchema = optionalQueryAtLoad() ? OptionalQuerySchema : RequiredQuerySchema;
+const { optionalQuery, acceptBlankSort } = searchInputAtLoad();
+const QuerySchema = optionalQuery ? OptionalQuerySchema : RequiredQuerySchema;
+const blankSortChoice: readonly ''[] = acceptBlankSort ? [''] : [];
+const DEFAULT_SORT_BY = 'relevance';
+const DEFAULT_SORT_ORDER = 'descending';
+const blankSortDefaulted = createCounter(
+  'arxiv.search.blank_sort_defaulted',
+  'Empty arxiv_search_papers sort fields read as their defaults',
+  '{fields}',
+);
 
 /** The one-of-four rule's message, on `query` (#121). */
 const NO_QUERY_OR_FILTER =
@@ -332,15 +337,19 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       sort_by: z
         .preprocess(
           canonicalSortBy,
-          z.enum(['relevance', 'submitted', 'updated']).default('relevance'),
+          z
+            .enum(['relevance', 'submitted', 'updated', ...blankSortChoice])
+            .default(DEFAULT_SORT_BY),
         )
         .describe(
-          'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
+          `Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.${acceptBlankSort ? ` An empty string selects "${DEFAULT_SORT_BY}".` : ''}`,
         ),
       sort_order: z
-        .enum(['ascending', 'descending'])
-        .default('descending')
-        .describe('Sort direction. "descending" returns newest/most relevant first.'),
+        .enum(['ascending', 'descending', ...blankSortChoice])
+        .default(DEFAULT_SORT_ORDER)
+        .describe(
+          `Sort direction. "descending" returns newest/most relevant first.${acceptBlankSort ? ` An empty string selects "${DEFAULT_SORT_ORDER}".` : ''}`,
+        ),
       start: z
         .number()
         .int()
@@ -440,13 +449,18 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       ctx.log.info('Search has no query; filtering by category and submitted date alone', filters);
       queryOmitted.add(1);
     }
+    function defaultSort<T extends string>(field: 'sort_by' | 'sort_order', value: T): T {
+      ctx.log.info('Empty sort field defaulted', { field, value });
+      blankSortDefaulted.add(1, { field });
+      return value;
+    }
     const result = await service.search(
       input.query,
       {
         ...filters,
         maxResults: pageSize,
-        sortBy: input.sort_by,
-        sortOrder: input.sort_order,
+        sortBy: input.sort_by || defaultSort('sort_by', DEFAULT_SORT_BY),
+        sortOrder: input.sort_order || defaultSort('sort_order', DEFAULT_SORT_ORDER),
         start: input.start,
       },
       ctx,

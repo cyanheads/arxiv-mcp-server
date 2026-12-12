@@ -312,6 +312,24 @@ describe('arxivSearchPapers', () => {
     ]);
   });
 
+  it('defaults both omitted and null sort fields without recording a blank', async () => {
+    const metrics = recordMetrics();
+    try {
+      mockSearch.mockResolvedValue(MOCK_RESULT);
+      for (const sort of [{}, { sort_by: null, sort_order: null }]) {
+        const result = await runToolContract(arxivSearchPapers, { query: 'q', ...sort } as never);
+        expect(result.isError).not.toBe(true);
+        expect(mockSearch.mock.lastCall?.[1]).toMatchObject({
+          sortBy: 'relevance',
+          sortOrder: 'descending',
+        });
+      }
+      expect(metrics.adds('arxiv.search.blank_sort_defaulted')).toEqual([]);
+    } finally {
+      metrics.restore();
+    }
+  });
+
   it('refuses a sort_by with no one reading before any search', async () => {
     for (const sort_by of ['bogus', 'submitted_date', 3]) {
       const result = await runToolContract(arxivSearchPapers, { query: 'q', sort_by } as never);
@@ -324,21 +342,64 @@ describe('arxivSearchPapers', () => {
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
-  it('advertises sort_by as the three canonical values, relevance by default', () => {
+  it('advertises empty sort choices alongside the canonical values and defaults', () => {
     // The inputSchema tools/list carries. Parsed JSON, so key order is not compared.
     const schema = arxivSearchPapers.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
     }) as { properties: Record<string, unknown>; required?: string[] };
     expect(schema.properties.sort_by).toStrictEqual({
       type: 'string',
-      enum: ['relevance', 'submitted', 'updated'],
+      enum: ['relevance', 'submitted', 'updated', ''],
       default: 'relevance',
       description:
-        'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
+        'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches. An empty string selects "relevance".',
+    });
+    expect(schema.properties.sort_order).toStrictEqual({
+      type: 'string',
+      enum: ['ascending', 'descending', ''],
+      default: 'descending',
+      description:
+        'Sort direction. "descending" returns newest/most relevant first. An empty string selects "descending".',
     });
     // Nothing is required while ARXIV_OPTIONAL_QUERY is on (#121), sort_by included.
     expect(schema.required).toBeUndefined();
   });
+
+  it.each([
+    [{ sort_by: '', sort_order: 'ascending' }, 'relevance', 'ascending', ['sort_by']],
+    [{ sort_by: ' LastUpdatedDate ', sort_order: '' }, 'updated', 'descending', ['sort_order']],
+    [{ sort_by: '', sort_order: '' }, 'relevance', 'descending', ['sort_by', 'sort_order']],
+  ] as const)(
+    'defaults and records only the empty fields in %j',
+    async (sort, sortBy, sortOrder, fields) => {
+      const metrics = recordMetrics();
+      try {
+        mockSearch.mockResolvedValue(MOCK_RESULT);
+        const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
+          typeof arxivSearchPapers.handler
+        >[1];
+        const input = arxivSearchPapers.input.parse({ query: 'q', ...sort });
+        await arxivSearchPapers.handler(input, ctx);
+        expect(mockSearch.mock.lastCall?.[1]).toMatchObject({ sortBy, sortOrder });
+        expect(metrics.adds('arxiv.search.blank_sort_defaulted')).toEqual(
+          fields.map((field) => ({ value: 1, attributes: { field } })),
+        );
+        expect(
+          (ctx.log as MockContextLogger).calls.filter(
+            (call) => call.msg === 'Empty sort field defaulted',
+          ),
+        ).toEqual(
+          fields.map((field) => ({
+            level: 'info',
+            msg: 'Empty sort field defaulted',
+            data: { field, value: field === 'sort_by' ? 'relevance' : 'descending' },
+          })),
+        );
+      } finally {
+        metrics.restore();
+      }
+    },
+  );
 
   it('sets empty-result notice in enrichment when no papers match', async () => {
     mockSearch.mockResolvedValue({
@@ -838,7 +899,7 @@ describe('arxivSearchPapers — category description and ARXIV_NORMALIZE_CATEGOR
     vi.stubEnv('ARXIV_NORMALIZE_CATEGORY_CASE', 'false');
     resetServerConfig();
     const description = String(advertisedInput().properties.query?.description);
-    expect(description).toBe(`${QUERY_DESCRIPTION_1_8_3} ${OPTIONAL_QUERY_SENTENCE}`);
+    expect(description).toBe(`${STRICT_QUERY_DESCRIPTION} ${OPTIONAL_QUERY_SENTENCE}`);
     expect(description).not.toContain('any case');
   });
 });
@@ -854,8 +915,8 @@ function advertisedInput(def: typeof arxivSearchPapers = arxivSearchPapers): {
   };
 }
 
-/** The `query` description as 1.8.3 shipped it, required, before #118 and #121. */
-const QUERY_DESCRIPTION_1_8_3 = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. arXiv ignores common words such as of, the, and, for, in, so leave them out or keep them inside a quoted phrase. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+/** The required query description with category case folding disabled. */
+const STRICT_QUERY_DESCRIPTION = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO. Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
 
 /** The query description's cat: entry in 1.8.3, and with ARXIV_NORMALIZE_CATEGORY_CASE on (#118). */
 const CAT_ENTRY_1_8_3 = 'cat: (category — a leaf code matches exactly,';
@@ -957,6 +1018,7 @@ describe('arxivSearchPapers — a search on its filters alone, with no query', (
       { query: '   ' },
       { max_results: 5 },
       { sort_by: 'submitted', start: 10 },
+      { sort_by: '', sort_order: '' },
       // Form clients send every key; blank filters are no filters.
       { query: '', category: '', submitted_from: '', submitted_to: '' },
       { category: '  ' },
@@ -1067,7 +1129,6 @@ describe('arxivSearchPapers — a search on its filters alone, with no query', (
     expect(schema.properties.query).toStrictEqual({
       description: expect.stringMatching(/^Search query\. Field prefixes: /),
       type: 'string',
-      minLength: 1,
       maxLength: 1000,
       pattern: '^[^\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]*$',
     });
@@ -1077,7 +1138,80 @@ describe('arxivSearchPapers — a search on its filters alone, with no query', (
   });
 });
 
-// The tool reads ARXIV_OPTIONAL_QUERY when its module loads, before setup()
+describe.each([true, false])('sort fields with optionalQuery=%s', (optional) => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([true, false])(
+    'advertises and enforces acceptBlankSort=%s independently',
+    async (accept) => {
+      vi.stubEnv('ARXIV_OPTIONAL_QUERY', String(optional));
+      vi.stubEnv('ARXIV_ACCEPT_BLANK_SORT', String(accept));
+      vi.resetModules();
+      const { arxivSearchPapers: search } = await import(
+        '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js'
+      );
+      const schema = advertisedInput(search);
+      expect(schema.required).toEqual(optional ? undefined : ['query']);
+      expect(schema.properties.query?.minLength).toBe(optional ? undefined : 1);
+      expect(schema.properties.sort_by?.enum).toEqual([
+        'relevance',
+        'submitted',
+        'updated',
+        ...(accept ? [''] : []),
+      ]);
+      expect(schema.properties.sort_order?.enum).toEqual([
+        'ascending',
+        'descending',
+        ...(accept ? [''] : []),
+      ]);
+      if (!accept) {
+        expect(schema.properties.sort_by?.description).toBe(
+          'Sort criterion. Use "submitted" for newest papers, "relevance" for best query matches.',
+        );
+        expect(schema.properties.sort_order?.description).toBe(
+          'Sort direction. "descending" returns newest/most relevant first.',
+        );
+      }
+      mockSearch.mockResolvedValue({ ...MOCK_RESULT, effective_query: 'ti:graphene' });
+      for (const sort of [
+        { sort_by: '' },
+        { sort_order: '' },
+        { sort_by: '', sort_order: '' },
+      ] as const) {
+        const result = await runToolContract(search, { query: 'ti:graphene', ...sort });
+        const text = readCommonMarkText(textOf(result));
+        if (accept) {
+          expect(result.structuredContent).toMatchObject({ effectiveQuery: 'ti:graphene' });
+          expect(text).toContain('⟨strong⟩Query:⟨/strong⟩ ⟨code_inline:ti:graphene⟩');
+          expect(mockSearch.mock.lastCall?.[1]).toMatchObject({
+            sortBy: 'relevance',
+            sortOrder: 'descending',
+          });
+        } else {
+          expect(errorOf(result)).toMatchObject({
+            code: -32602,
+            data: { reason: 'invalid_arguments' },
+          });
+          if ('sort_by' in sort) {
+            expect(text).toContain(
+              'sort_by: Invalid option: expected one of "relevance"|"submitted"|"updated"',
+            );
+          }
+          if ('sort_order' in sort) {
+            expect(text).toContain(
+              'sort_order: Invalid option: expected one of "ascending"|"descending"',
+            );
+          }
+        }
+      }
+      expect(mockSearch).toHaveBeenCalledTimes(accept ? 3 : 0);
+    },
+  );
+});
+
+// The tool reads both switches when its module loads, before setup()
 // parses the config. A malformed ARXIV_* variable must still reach setup(),
 // whose configuration banner names it, rather than stop the import on a raw stack.
 describe('arxivSearchPapers — a malformed ARXIV_* variable at load', () => {
@@ -1087,6 +1221,7 @@ describe('arxivSearchPapers — a malformed ARXIV_* variable at load', () => {
 
   for (const [name, value] of [
     ['ARXIV_OPTIONAL_QUERY', 'maybe'],
+    ['ARXIV_ACCEPT_BLANK_SORT', 'maybe'],
     ['ARXIV_MIRROR_ENABLED', 'maybe'],
   ] as const) {
     it(`loads with ${name}=${value} and leaves the configuration error to setup()`, async () => {
@@ -1144,13 +1279,15 @@ describe('arxivSearchPapers — query required with ARXIV_OPTIONAL_QUERY=false',
     );
   });
 
-  it('with ARXIV_NORMALIZE_CATEGORY_CASE=false as well, describes query in the 1.8.3 bytes', async () => {
+  it('describes the required query with category case folding disabled', async () => {
     const freshConfig = await import('@/config/server-config.js');
     expect(advertisedInput(strictTool).properties.query?.description).toContain(ANY_CASE_CAT_ENTRY);
 
     vi.stubEnv('ARXIV_NORMALIZE_CATEGORY_CASE', 'false');
     freshConfig.resetServerConfig();
-    expect(advertisedInput(strictTool).properties.query?.description).toBe(QUERY_DESCRIPTION_1_8_3);
+    expect(advertisedInput(strictTool).properties.query?.description).toBe(
+      STRICT_QUERY_DESCRIPTION,
+    );
   });
 
   it('rejects a category alone, and an empty query, as before', async () => {
@@ -1166,6 +1303,14 @@ describe('arxivSearchPapers — query required with ARXIV_OPTIONAL_QUERY=false',
     expect(empty.isError).toBe(true);
     expect(readCommonMarkText(textOf(empty))).toContain('Query cannot be empty.');
 
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the trimmed minimum, control check and length limit even beside a filter', async () => {
+    for (const query of [' \t ', 'valid\x01query', 'x'.repeat(1001)]) {
+      const result = await runToolContract(strictTool, { query, category: 'cs.CL' });
+      expect(errorOf(result)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    }
     expect(mockSearch).not.toHaveBeenCalled();
   });
 

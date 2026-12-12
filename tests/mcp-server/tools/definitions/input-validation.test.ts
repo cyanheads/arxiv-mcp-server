@@ -136,19 +136,22 @@ describe('arxivSearchPapers input validation', () => {
   });
 
   it('rejects a sort_by with no one reading with the enum message', () => {
-    for (const sort_by of ['bogus', 'submitted_date', 'lastUpdated', 'date', '', 3]) {
+    for (const sort_by of ['bogus', 'submitted_date', 'lastUpdated', 'date', '  ', 3]) {
       const parsed = arxivSearchPapers.input.safeParse({ query: 'test', sort_by });
       expect(parsed.success, JSON.stringify(sort_by)).toBe(false);
       expect(parsed.error?.issues.map(({ path, message }) => ({ path, message }))).toEqual([
         {
           path: ['sort_by'],
-          message: 'Invalid option: expected one of "relevance"|"submitted"|"updated"',
+          message: 'Invalid option: expected one of "relevance"|"submitted"|"updated"|""',
         },
       ]);
     }
   });
 
   it('rejects invalid sort_order value', () => {
+    for (const sort_order of ['  ', 3]) {
+      expect(() => arxivSearchPapers.input.parse({ query: 'test', sort_order })).toThrow();
+    }
     expect(() =>
       arxivSearchPapers.input.parse({ query: 'test', sort_order: 'sideways' }),
     ).toThrow();

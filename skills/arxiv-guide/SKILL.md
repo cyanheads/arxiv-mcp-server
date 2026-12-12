@@ -1,17 +1,17 @@
 ---
 name: arxiv-guide
-description: Resolve citations to arXiv IDs, find an author's papers, follow a paper's versions, and read long papers section by section with the arxiv_* tools. Use when a task needs arXiv preprints found by citation (author-year, CoRR abs/ refs, arXiv DOIs), author, category, or date, or needs a paper's full text.
+description: Resolve citations to arXiv IDs, find an author's papers, follow a paper's versions, find passages, and read long papers section by section with the arxiv_* tools. Use when a task needs arXiv preprints found by citation (author-year, CoRR abs/ refs, arXiv DOIs), author, category, or date, or needs a paper's full text.
 license: Apache-2.0
 metadata:
-  author: cyanheads
-  version: "1.4"
+  author: "cyanheads"
+  version: "1.5"
 ---
 
 ## Scope
 
 arXiv preprints in physics, mathematics, computer science, quantitative biology, quantitative finance, statistics, electrical engineering, and economics: metadata, abstracts, and full text. Keyless.
 
-- Search reads metadata only (title, authors, abstract, comments, journal reference, categories), never the paper body. A phrase that appears only inside papers is not searchable: find candidates by metadata, then read them.
+- `arxiv_search_papers` searches metadata. For a phrase inside a paper, narrow the candidates by metadata, then use `arxiv_read_paper` on each ID.
 - No citation counts, cited-by lists, author identifiers, or lookup of the published version. Pair with a scholarly-graph server (OpenAlex, Crossref, or INSPIRE for high-energy physics) for those, and with a bioRxiv/medRxiv server for biology preprints never posted to arXiv.
 - A paper becomes findable only once arXiv announces it: Sunday through Thursday at 20:00 US Eastern, never on Friday or Saturday, and moderation can hold a submission one to four days first. A paper submitted today is not here yet, and nothing newer than Thursday's announcement over a weekend is normal.
 
@@ -43,7 +43,7 @@ A paper's `doi` field is the journal version's DOI, never arXiv's. An ID without
 
 ## Workflows
 
-**Resolve a citation.** An ID anywhere in the reference, stripped per the table, goes straight to `arxiv_get_metadata`. Otherwise search `au:<first author's surname> AND ti:<one or two distinctive title words>`, widened per the year gate, and confirm title and authors before using the ID: "Vaswani et al. 2017, Attention" as `au:vaswani AND ti:attention` within 2017 returns 1706.03762 alone.
+**Resolve a citation.** An ID anywhere in the reference, stripped per the table, goes straight to `arxiv_get_metadata`. For a journal DOI, try a lowercase `doi:` query such as `doi:10.1103/PhysRevD.50.4079` and confirm the returned `doi`. If the paper lacks that metadata, search `au:<first author's surname> AND ti:<distinctive title word>`, widened per the year gate, and confirm title and authors before using the ID: "Vaswani et al. 2017, Attention" as `au:vaswani AND ti:attention` within 2017 returns 1706.03762 alone.
 
 **Everything by one author in one category.** `au:<surname> AND cat:<code>` sorted by submitted date, then filter the `authors` lists per the name gate. Run it once more without the category to catch papers filed elsewhere, and apply the cross-list gate if only the category's own papers count.
 
@@ -51,6 +51,8 @@ A paper's `doi` field is the journal version's DOI, never arXiv's. An ID without
 
 **Follow a paper's versions.** The suffix on the returned `id` is the latest version, so `…v7` means v1 through v7 exist; `published` is v1's date and `updated` the latest's. `arxiv_get_metadata` takes several pinned IDs in one call and returns each version's own abstract, comment, and `updated` date: 1706.03762v1 reports 41.0 BLEU where v5 reports 41.8. For a pinned version's full text, an `arxiv_html` body is that version; an `ar5iv` body may not be. Every version's submission date is also in arXiv's DataCite record, DOI `10.48550/arXiv.<id>`.
 
+**Locate a passage or code link.** Pin the version, then use `find` in `arxiv_read_paper` with a distinctive fragment such as `github.com/`. A link can match in both the `href` and the visible text. Check the surrounding sentence before counting distinct repositories or attributing one to the authors. To read more, drop `find` and reuse a match’s `start` on the same version and source. HTML tags or PDF line breaks can split a phrase, so try a shorter fragment before reporting it absent.
+
 **Read a long paper section by section.** Call `arxiv_read_paper` with `start` 0 and a small `max_characters` (2,000 is plenty): the outline covers the whole body whatever the slice size. Then read one section with `start` set to its entry's `start` and `max_characters` set to the next entry's `start` minus this one, which returns that section and nothing more. Appendices can follow the bibliography, so References is not always the last entry. A `pdf_text` body has no outline; page through it with `start`.
 
-**Follow references.** Read the bibliography from its outline entry. References to arXiv papers appear as `arXiv:YYMM.NNNNN` or `CoRR, abs/YYMM.NNNNN`; strip them per the table and pass them to `arxiv_get_metadata` in batches of up to 100. A reference without an arXiv ID needs a title or DOI lookup on a scholarly-graph server.
+**Follow references.** Read the bibliography from its outline entry. References to arXiv papers appear as `arXiv:YYMM.NNNNN` or `CoRR, abs/YYMM.NNNNN`; strip them per the table and pass them to `arxiv_get_metadata` in batches of up to 100. For a reference without an arXiv ID, follow the citation workflow above.

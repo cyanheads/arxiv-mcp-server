@@ -57,6 +57,7 @@ describe.each([
   ['ARXIV_ACCEPT_DOI_AND_AR5IV_IDS', 'acceptDoiAndAr5ivIds'],
   ['ARXIV_CLAMP_LIMITS', 'clampLimits'],
   ['ARXIV_OPTIONAL_QUERY', 'optionalQuery'],
+  ['ARXIV_ACCEPT_BLANK_SORT', 'acceptBlankSort'],
 ] as const)('%s', (envVar, field) => {
   afterEach(() => {
     vi.unstubAllEnvs();

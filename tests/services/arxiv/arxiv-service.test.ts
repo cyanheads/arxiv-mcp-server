@@ -1113,7 +1113,7 @@ describe('ArxivService.search', () => {
       ['cat:cs.cl', 'cat:cs.CL'],
       ['cat:CS.CL', 'cat:cs.CL'],
       ['cat:"cs.cl"', 'cat:cs.CL'],
-      ['CAT:Cs.Cl', 'cat:cs.CL'],
+      ['CAT:Cs.Cl', 'CAT:Cs.Cl'],
       ['cat:CS', '(cat:cs* OR cat:math.NA OR cat:eess.SY)'],
       ['cat:ASTRO-PH', 'cat:astro-ph*'],
       ['cat:cs.na', 'cat:math.NA'],
@@ -1202,7 +1202,7 @@ describe('ArxivService.search', () => {
     it('keeps the echo of a query already in taxonomy spelling byte for byte', async () => {
       for (const [query, wire] of [
         ['cat:cs.CL', 'cat:cs.CL'],
-        ['CAT:cs.CL', 'cat:cs.CL'],
+        ['CAT:cs.CL', 'CAT:cs.CL'],
         ['cat:cs', '(cat:cs* OR cat:math.NA OR cat:eess.SY)'],
         ['cat:cs.N*', '(cat:cs.N* OR cat:math.NA)'],
         // A cat: inside a quoted phrase is a term, not an operand.
@@ -1216,6 +1216,37 @@ describe('ArxivService.search', () => {
       expect(mockFetch).toHaveBeenCalledTimes(5);
       expect(metrics.adds(COUNTER)).toEqual([]);
     });
+
+    it.each([true, false])(
+      'canonicalizes only complete date operands with category normalization %s (#129)',
+      async (normalize) => {
+        categoryCase.normalize = normalize;
+        const range = 'submittedDate:[202307220000 TO 202307230000]';
+        const mixed = 'SUBMITTEDDATE:[ 202307220000 to 202307230000 ]';
+        const literal = `AU:"Hinton cat:cs.cl ${mixed} G"`;
+        const before = `(${mixed} OR submittedDate:[202307220000 to 202307230000])  AND ${literal}`;
+        const wire = `(${range} OR ${range})  AND ${literal}`;
+        expect(await searched(before)).toEqual({ sent: wire, echo: wire, logged: [] });
+        for (const query of [
+          'Ti:sapphire',
+          'Co:ZnO',
+          'Au:Ag',
+          'TI:graphene',
+          'Cat:1',
+          'CAT:Cs.Cl',
+          'CAT:cs',
+          'AU:"Hinton G"',
+          'submittedDate:[2024 to 2025]',
+          'SUBMITTEDDATE:[2024 TO 2025]',
+          `ti:"${mixed}"`,
+          `"${mixed}"`,
+          `not${mixed}`,
+        ]) {
+          expect(await searched(query)).toEqual({ sent: query, echo: query, logged: [] });
+        }
+        expect(metrics.adds(COUNTER)).toEqual([]);
+      },
+    );
 
     it('logs and counts each respelled code once, and nothing for a code already canonical', async () => {
       const { logged } = await searched('cat:cs.cl OR cat:CS.* OR cat:math.AG', {
@@ -2248,6 +2279,92 @@ describe('ArxivService.getPapers — superseded old-style versions arXiv answers
 // ---------------------------------------------------------------------------
 
 describe('ArxivService.readContent', () => {
+  it('indexes ordinary slices in UTF-16 units after URL resolution', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(htmlResponse('İ🚀<a href="/abs/abc">A.B</a>'));
+    const result = await getArxivService().readContent(
+      '2401.12345',
+      { start: 12, maxCharacters: 17 },
+      createMockContext(),
+    );
+    expect(result.content).toBe('https://arxiv.org');
+    expect(result.truncated).toBe(true);
+    expect(result).not.toHaveProperty('matches');
+    expect(result).not.toHaveProperty('total_matches');
+    expect(result).not.toHaveProperty('matches_truncated');
+  });
+
+  it('finds literal text in cleaned HTML before paging, with replayable offsets (#128)', async () => {
+    const html = 'İ🚀<a href="/abs/abc">A.B</a>';
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(htmlResponse(html));
+    const result = await getArxivService().readContent(
+      '2401.12345',
+      { find: 'ARXIV.ORG', maxCharacters: 1 },
+      createMockContext(),
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({
+      source: 'arxiv_html',
+      content: '',
+      truncated: false,
+      start: 0,
+      total_characters: 29,
+      body_characters: 46,
+      matches: [{ start: 20, context: 'İ🚀<a href="https://arxiv.org/abs/abc">A.B</a>' }],
+      total_matches: 1,
+      matches_truncated: false,
+    });
+    expect(result).not.toHaveProperty('outline');
+  });
+
+  it('retains the revision warning on an ar5iv search (#128)', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+      .mockResolvedValueOnce(htmlResponse('aaaa'));
+    const result = await getArxivService().readContent(
+      '2401.12345v1',
+      { find: 'aa' },
+      createMockContext(),
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(result).toMatchObject({
+      source: 'ar5iv',
+      revision_unconfirmed: true,
+      total_matches: 3,
+      pdf_url: 'http://arxiv.org/pdf/2401.12345v1',
+    });
+    expect(result.matches?.map((hit) => hit.start)).toEqual([0, 1, 2]);
+  });
+
+  it('searches extracted PDF text including overlapping matches from start (#128)', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+      .mockResolvedValueOnce(new Response('', { status: 307 }))
+      .mockResolvedValueOnce(pdfResponse('aaaa'));
+    const result = await getArxivService().readContent(
+      '2401.12345',
+      { find: 'AA', start: 1, maxCharacters: 1 },
+      createMockContext(),
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(result).toMatchObject({
+      source: 'pdf_text',
+      total_matches: 2,
+      matches: [
+        { start: 1, context: 'aaaa' },
+        { start: 2, context: 'aaaa' },
+      ],
+      total_characters: 4,
+      body_characters: 4,
+    });
+    expect(result).not.toHaveProperty('outline');
+  });
+
   it('fetches metadata then HTML from arxiv.org', async () => {
     mockFetch
       .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))

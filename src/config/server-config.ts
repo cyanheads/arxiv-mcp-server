@@ -54,6 +54,8 @@ const ServerConfigSchema = z.object({
   clampLimits: z.stringbool().default(true),
   // Let arxiv_search_papers run on its filters alone, with no query (#121).
   optionalQuery: z.stringbool().default(true),
+  // An empty sort field selects its default (#126).
+  acceptBlankSort: z.stringbool().default(true),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
@@ -80,6 +82,7 @@ export function getServerConfig(): ServerConfig {
     acceptDoiAndAr5ivIds: 'ARXIV_ACCEPT_DOI_AND_AR5IV_IDS',
     clampLimits: 'ARXIV_CLAMP_LIMITS',
     optionalQuery: 'ARXIV_OPTIONAL_QUERY',
+    acceptBlankSort: 'ARXIV_ACCEPT_BLANK_SORT',
   });
   return _config;
 }
