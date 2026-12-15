@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [1.9.1](changelog/1.9.x/1.9.1.md) — 2026-12-15
 
-Dated version histories with include_versions, the metadata source and last mirror harvest on search, lookup and read results, up to 1,000 IDs per lookup, and clear errors for impossible date ranges, leading wildcards and malformed IDs.
+Dated version histories with include_versions, the metadata source and last mirror harvest on search, lookup and read results, up to 1,000 IDs accepted per call, and clear errors for impossible date ranges, leading wildcards and malformed IDs.
 
 ## [1.9.0](changelog/1.9.x/1.9.0.md) — 2026-12-12 · ⚠️ Breaking
 
