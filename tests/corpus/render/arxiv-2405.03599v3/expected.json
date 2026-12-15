@@ -1,10 +1,10 @@
 {
   "kind": "render",
   "source": "arxiv_html",
-  "body_characters": 252880,
+  "body_characters": 256988,
   "total_characters": 1173251,
   "pages": 3,
-  "body_sha256": "5882a2e452082f0c3d1c48f0c67843b20d40c3a2b9807ccf63a78eee79a6f3f8",
+  "body_sha256": "7e1cb173c2f2d05853b32d88db73804e260006e598df39d24aceec7ddde936f6",
   "outline_omitted_levels": [],
   "outline": [
     {
@@ -15,912 +15,912 @@
     {
       "level": 2,
       "title": "0.1. The Langlands functor in the de Rham setting",
-      "start": 10665
+      "start": 10678
     },
     {
       "level": 3,
       "title": "0.1.1.",
-      "start": 10903
+      "start": 10934
     },
     {
       "level": 3,
       "title": "0.1.2.",
-      "start": 12039
+      "start": 12088
     },
     {
       "level": 3,
       "title": "0.1.3.",
-      "start": 12681
+      "start": 12760
     },
     {
       "level": 3,
       "title": "0.1.4.",
-      "start": 13810
+      "start": 13907
     },
     {
       "level": 3,
       "title": "0.1.5.",
-      "start": 14880
+      "start": 15007
     },
     {
       "level": 3,
       "title": "0.1.6.",
-      "start": 19503
+      "start": 19648
     },
     {
       "level": 3,
       "title": "0.1.7.",
-      "start": 21555
+      "start": 21718
     },
     {
       "level": 2,
       "title": "0.2. The Betti setting",
-      "start": 23713
+      "start": 23889
     },
     {
       "level": 3,
       "title": "0.2.1.",
-      "start": 23883
+      "start": 24077
     },
     {
       "level": 3,
       "title": "0.2.2.",
-      "start": 24417
+      "start": 24629
     },
     {
       "level": 3,
       "title": "0.2.3.",
-      "start": 25705
+      "start": 25935
     },
     {
       "level": 3,
       "title": "0.2.4.",
-      "start": 26971
+      "start": 27219
     },
     {
       "level": 3,
       "title": "0.2.5.",
-      "start": 28048
+      "start": 28326
     },
     {
       "level": 2,
       "title": "0.3. Comparison of the different versions of GLC",
-      "start": 28314
+      "start": 28605
     },
     {
       "level": 3,
       "title": "0.3.1.",
-      "start": 28887
+      "start": 29196
     },
     {
       "level": 3,
       "title": "0.3.2.",
-      "start": 31404
+      "start": 31731
     },
     {
       "level": 3,
       "title": "0.3.3.",
-      "start": 32227
+      "start": 32572
     },
     {
       "level": 3,
       "title": "0.3.4.",
-      "start": 34995
+      "start": 35358
     },
     {
       "level": 3,
       "title": "0.3.5.",
-      "start": 35879
+      "start": 36272
     },
     {
       "level": 3,
       "title": "0.3.6.",
-      "start": 36732
+      "start": 37143
     },
     {
       "level": 3,
       "title": "0.3.7.",
-      "start": 38832
+      "start": 39261
     },
     {
       "level": 3,
       "title": "0.3.8.",
-      "start": 39553
+      "start": 40000
     },
     {
       "level": 2,
       "title": "0.4. Characteristic cycles of Hecke eigensheaves",
-      "start": 40772
+      "start": 41232
     },
     {
       "level": 2,
       "title": "0.5. Contents",
-      "start": 41959
+      "start": 42432
     },
     {
       "level": 3,
       "title": "0.5.1.",
-      "start": 42130
+      "start": 42621
     },
     {
       "level": 3,
       "title": "0.5.2.",
-      "start": 42897
+      "start": 43406
     },
     {
       "level": 3,
       "title": "0.5.3.",
-      "start": 44582
+      "start": 45109
     },
     {
       "level": 3,
       "title": "0.5.4.",
-      "start": 45838
+      "start": 46383
     },
     {
       "level": 3,
       "title": "0.5.5.",
-      "start": 48441
+      "start": 49004
     },
     {
       "level": 3,
       "title": "0.5.6.",
-      "start": 49238
+      "start": 49819
     },
     {
       "level": 3,
       "title": "0.5.7. Notations and conventions",
-      "start": 49694
+      "start": 50293
     },
     {
       "level": 2,
       "title": "0.6. Acknowledgements",
-      "start": 49974
+      "start": 50586
     },
     {
       "level": 1,
       "title": "1. Construction of the Langlands functor (de Rham context)",
-      "start": 51727
+      "start": 52347
     },
     {
       "level": 2,
       "title": "1.1. The automorphic category",
-      "start": 52375
+      "start": 53007
     },
     {
       "level": 3,
       "title": "1.1.1.",
-      "start": 52758
+      "start": 53407
     },
     {
       "level": 3,
       "title": "1.1.2.",
-      "start": 53647
+      "start": 54313
     },
     {
       "level": 3,
       "title": "1.1.3.",
-      "start": 53966
+      "start": 54649
     },
     {
       "level": 3,
       "title": "1.1.4.",
-      "start": 54436
+      "start": 55136
     },
     {
       "level": 3,
       "title": "1.1.5.",
-      "start": 55129
+      "start": 55846
     },
     {
       "level": 2,
       "title": "1.2. The spectral action",
-      "start": 56516
+      "start": 57245
     },
     {
       "level": 3,
       "title": "1.2.1.",
-      "start": 56999
+      "start": 57745
     },
     {
       "level": 3,
       "title": "1.2.2.",
-      "start": 57609
+      "start": 58372
     },
     {
       "level": 3,
       "title": "1.2.3.",
-      "start": 58652
+      "start": 59443
     },
     {
       "level": 3,
       "title": "1.2.5.",
-      "start": 59180
+      "start": 60005
     },
     {
       "level": 2,
       "title": "1.3. The vacuum Poincaré sheaf",
-      "start": 59619
+      "start": 60456
     },
     {
       "level": 3,
       "title": "1.3.1.",
-      "start": 60411
+      "start": 61265
     },
     {
       "level": 3,
       "title": "1.3.2.",
-      "start": 61357
+      "start": 62228
     },
     {
       "level": 3,
       "title": "1.3.5.",
-      "start": 66966
+      "start": 67915
     },
     {
       "level": 3,
       "title": "1.3.6.",
-      "start": 67473
+      "start": 68439
     },
     {
       "level": 3,
       "title": "1.3.7.",
-      "start": 68776
+      "start": 69759
     },
     {
       "level": 3,
       "title": "1.3.8.",
-      "start": 69852
+      "start": 70852
     },
     {
       "level": 2,
       "title": "1.4. The coarse version of the functor",
-      "start": 71090
+      "start": 72102
     },
     {
       "level": 3,
       "title": "1.4.1.",
-      "start": 71740
+      "start": 72769
     },
     {
       "level": 3,
       "title": "1.4.2.",
-      "start": 72203
+      "start": 73249
     },
     {
       "level": 3,
       "title": "1.4.5.",
-      "start": 74236
+      "start": 75311
     },
     {
       "level": 3,
       "title": "1.4.6.",
-      "start": 75071
+      "start": 76163
     },
     {
       "level": 2,
       "title": "1.5. The case $G=T$",
-      "start": 75668
+      "start": 76772
     },
     {
       "level": 3,
       "title": "1.5.1.",
-      "start": 75773
+      "start": 76894
     },
     {
       "level": 3,
       "title": "1.5.2.",
-      "start": 76592
+      "start": 77730
     },
     {
       "level": 3,
       "title": "1.5.3.",
-      "start": 78017
+      "start": 79172
     },
     {
       "level": 3,
       "title": "1.5.4.",
-      "start": 78476
+      "start": 79648
     },
     {
       "level": 2,
       "title": "1.6. Statement of the main result",
-      "start": 79282
+      "start": 80466
     },
     {
       "level": 3,
       "title": "1.6.1.",
-      "start": 79625
+      "start": 80826
     },
     {
       "level": 3,
       "title": "1.6.3.",
-      "start": 80613
+      "start": 81848
     },
     {
       "level": 3,
       "title": "1.6.4.",
-      "start": 81561
+      "start": 82813
     },
     {
       "level": 3,
       "title": "1.6.6.",
-      "start": 82894
+      "start": 84180
     },
     {
       "level": 2,
       "title": "1.7. Compatibility with the spectral action",
-      "start": 87476
+      "start": 88791
     },
     {
       "level": 3,
       "title": "1.7.1.",
-      "start": 87957
+      "start": 89289
     },
     {
       "level": 2,
       "title": "1.8. The bound on the right",
-      "start": 92381
+      "start": 93725
     },
     {
       "level": 3,
       "title": "1.8.1.",
-      "start": 92703
+      "start": 94064
     },
     {
       "level": 3,
       "title": "1.8.3.",
-      "start": 93196
+      "start": 94591
     },
     {
       "level": 1,
       "title": "2. Proof of Theorem 1.6.2",
-      "start": 93723
+      "start": 95143
     },
     {
       "level": 2,
       "title": "2.1. Strategy of the proof",
-      "start": 94380
+      "start": 95812
     },
     {
       "level": 3,
       "title": "2.1.4.",
-      "start": 96030
+      "start": 97530
     },
     {
       "level": 2,
       "title": "2.2. Proof of Proposition 2.1.1",
-      "start": 97569
+      "start": 99081
     },
     {
       "level": 3,
       "title": "2.2.1.",
-      "start": 98236
+      "start": 99765
     },
     {
       "level": 3,
       "title": "2.2.2.",
-      "start": 99230
+      "start": 100776
     },
     {
       "level": 3,
       "title": "2.2.3.",
-      "start": 100265
+      "start": 101828
     },
     {
       "level": 3,
       "title": "2.2.4.",
-      "start": 101108
+      "start": 102688
     },
     {
       "level": 3,
       "title": "2.2.5.",
-      "start": 102823
+      "start": 104420
     },
     {
       "level": 3,
       "title": "2.2.6.",
-      "start": 104737
+      "start": 106351
     },
     {
       "level": 3,
       "title": "2.2.7.",
-      "start": 106455
+      "start": 108086
     },
     {
       "level": 2,
       "title": "2.3. Proof of Theorem 2.1.2",
-      "start": 107112
+      "start": 108755
     },
     {
       "level": 3,
       "title": "2.3.1.",
-      "start": 107537
+      "start": 109197
     },
     {
       "level": 3,
       "title": "2.3.4.",
-      "start": 109239
+      "start": 110933
     },
     {
       "level": 3,
       "title": "2.3.5.",
-      "start": 111064
+      "start": 112775
     },
     {
       "level": 3,
       "title": "2.3.6.",
-      "start": 111980
+      "start": 113708
     },
     {
       "level": 3,
       "title": "2.3.7.",
-      "start": 113320
+      "start": 115065
     },
     {
       "level": 2,
       "title": "2.4. Proof of Proposition 2.3.2",
-      "start": 116826
+      "start": 118611
     },
     {
       "level": 3,
       "title": "2.4.1.",
-      "start": 116970
+      "start": 118772
     },
     {
       "level": 3,
       "title": "2.4.2.",
-      "start": 117490
+      "start": 119309
     },
     {
       "level": 3,
       "title": "2.4.3.",
-      "start": 118891
+      "start": 120738
     },
     {
       "level": 3,
       "title": "2.4.4.",
-      "start": 120014
+      "start": 121889
     },
     {
       "level": 3,
       "title": "2.4.5.",
-      "start": 120672
+      "start": 122564
     },
     {
       "level": 3,
       "title": "2.4.6.",
-      "start": 121895
+      "start": 123804
     },
     {
       "level": 3,
       "title": "2.4.7.",
-      "start": 122641
+      "start": 124567
     },
     {
       "level": 2,
       "title": "2.5. Proof of Proposition 1.8.2",
-      "start": 123302
+      "start": 125240
     },
     {
       "level": 3,
       "title": "2.5.1.",
-      "start": 123446
+      "start": 125401
     },
     {
       "level": 3,
       "title": "2.5.3.",
-      "start": 124801
+      "start": 126790
     },
     {
       "level": 3,
       "title": "2.5.4.",
-      "start": 125835
+      "start": 127841
     },
     {
       "level": 3,
       "title": "2.5.5.",
-      "start": 127182
+      "start": 129205
     },
     {
       "level": 1,
       "title": "3. Geometric Langlands functor in the Betti context",
-      "start": 128013
+      "start": 130044
     },
     {
       "level": 2,
       "title": "3.1. The category with nilpotent singular support",
-      "start": 128755
+      "start": 130798
     },
     {
       "level": 3,
       "title": "3.1.1.",
-      "start": 129050
+      "start": 131110
     },
     {
       "level": 3,
       "title": "3.1.2.",
-      "start": 130090
+      "start": 132167
     },
     {
       "level": 3,
       "title": "3.1.3.",
-      "start": 130809
+      "start": 132903
     },
     {
       "level": 2,
       "title": "3.2. The Hecke action in the Betti context",
-      "start": 132306
+      "start": 134412
     },
     {
       "level": 3,
       "title": "3.2.1.",
-      "start": 132434
+      "start": 134557
     },
     {
       "level": 3,
       "title": "3.2.2.",
-      "start": 133311
+      "start": 135462
     },
     {
       "level": 2,
       "title": "3.3. The vacuum Poincaré sheaf in the Betti context",
-      "start": 134652
+      "start": 136815
     },
     {
       "level": 3,
       "title": "3.3.1.",
-      "start": 135392
+      "start": 137572
     },
     {
       "level": 3,
       "title": "3.3.3.",
-      "start": 136601
+      "start": 138815
     },
     {
       "level": 3,
       "title": "3.3.5.",
-      "start": 138937
+      "start": 141196
     },
     {
       "level": 3,
       "title": "3.3.7.",
-      "start": 141133
+      "start": 143426
     },
     {
       "level": 3,
       "title": "3.3.8.",
-      "start": 141780
+      "start": 144090
     },
     {
       "level": 2,
       "title": "3.4. Construction of the functor",
-      "start": 143321
+      "start": 145643
     },
     {
       "level": 3,
       "title": "3.4.1.",
-      "start": 143664
+      "start": 146003
     },
     {
       "level": 3,
       "title": "3.4.2.",
-      "start": 144793
+      "start": 147149
     },
     {
       "level": 3,
       "title": "3.4.3.",
-      "start": 145770
+      "start": 148143
     },
     {
       "level": 3,
       "title": "3.4.5.",
-      "start": 146743
+      "start": 149150
     },
     {
       "level": 3,
       "title": "3.4.6.",
-      "start": 148111
+      "start": 150546
     },
     {
       "level": 2,
       "title": "3.5. Comparsion of de Rham and Betti versions of GLC",
-      "start": 148616
+      "start": 151063
     },
     {
       "level": 3,
       "title": "3.5.1.",
-      "start": 149438
+      "start": 151902
     },
     {
       "level": 3,
       "title": "3.5.3.",
-      "start": 149908
+      "start": 152406
     },
     {
       "level": 3,
       "title": "3.5.4.",
-      "start": 152582
+      "start": 155119
     },
     {
       "level": 3,
       "title": "3.5.5.",
-      "start": 153568
+      "start": 156133
     },
     {
       "level": 1,
       "title": "4. Proof of Theorem 3.4.4",
-      "start": 154753
+      "start": 157343
     },
     {
       "level": 2,
       "title": "4.1. Reduction steps",
-      "start": 155229
+      "start": 157831
     },
     {
       "level": 3,
       "title": "4.1.1.",
-      "start": 155694
+      "start": 158313
     },
     {
       "level": 3,
       "title": "4.1.2.",
-      "start": 156994
+      "start": 159630
     },
     {
       "level": 3,
       "title": "4.1.3.",
-      "start": 158065
+      "start": 160718
     },
     {
       "level": 3,
       "title": "4.1.4.",
-      "start": 158979
+      "start": 161649
     },
     {
       "level": 2,
       "title": "4.2. Applications of Riemann-Hilbert",
-      "start": 162223
+      "start": 164939
     },
     {
       "level": 3,
       "title": "4.2.1. Proof of Proposition 4.1.6",
-      "start": 162818
+      "start": 165551
     },
     {
       "level": 3,
       "title": "4.2.4.",
-      "start": 167423
+      "start": 170184
     },
     {
       "level": 3,
       "title": "4.2.5.",
-      "start": 169585
+      "start": 172385
     },
     {
       "level": 2,
       "title": "4.3. Proof of Proposition 4.1.5",
-      "start": 172864
+      "start": 175676
     },
     {
       "level": 3,
       "title": "4.3.1.",
-      "start": 173384
+      "start": 176213
     },
     {
       "level": 3,
       "title": "4.3.3.",
-      "start": 174682
+      "start": 177545
     },
     {
       "level": 3,
       "title": "4.3.5.",
-      "start": 178011
+      "start": 180891
     },
     {
       "level": 3,
       "title": "4.3.6.",
-      "start": 179147
+      "start": 182044
     },
     {
       "level": 2,
       "title": "4.4. Proof of Lemma 4.3.2",
-      "start": 179855
+      "start": 182764
     },
     {
       "level": 3,
       "title": "4.4.1.",
-      "start": 180127
+      "start": 183053
     },
     {
       "level": 3,
       "title": "4.4.2.",
-      "start": 181627
+      "start": 184570
     },
     {
       "level": 3,
       "title": "4.4.3.",
-      "start": 182818
+      "start": 185778
     },
     {
       "level": 1,
       "title": "5. Restricted vs full GLC",
-      "start": 184066
+      "start": 187034
     },
     {
       "level": 2,
       "title": "5.1. The de Rham context",
-      "start": 184775
+      "start": 187755
     },
     {
       "level": 3,
       "title": "5.1.2.",
-      "start": 185813
+      "start": 188810
     },
     {
       "level": 3,
       "title": "5.1.4.",
-      "start": 187671
+      "start": 190685
     },
     {
       "level": 3,
       "title": "5.1.5.",
-      "start": 190614
+      "start": 193656
     },
     {
       "level": 3,
       "title": "5.1.6.",
-      "start": 193090
+      "start": 196149
     },
     {
       "level": 3,
       "title": "5.1.9.",
-      "start": 196569
+      "start": 199662
     },
     {
       "level": 3,
       "title": "5.1.11.",
-      "start": 197861
+      "start": 200972
     },
     {
       "level": 2,
       "title": "5.2. Full vs tempered Langlands",
-      "start": 198320
+      "start": 201443
     },
     {
       "level": 3,
       "title": "5.2.1.",
-      "start": 198785
+      "start": 201925
     },
     {
       "level": 3,
       "title": "5.2.2.",
-      "start": 200326
+      "start": 203483
     },
     {
       "level": 2,
       "title": "5.3. Proof of Proposition 5.2.3",
-      "start": 201742
+      "start": 204945
     },
     {
       "level": 3,
       "title": "5.3.1.",
-      "start": 202268
+      "start": 205488
     },
     {
       "level": 3,
       "title": "5.3.2.",
-      "start": 204494
+      "start": 207742
     },
     {
       "level": 3,
       "title": "5.3.3.",
-      "start": 205619
+      "start": 208895
     },
     {
       "level": 3,
       "title": "5.3.4.",
-      "start": 207737
+      "start": 211030
     },
     {
       "level": 2,
       "title": "5.4. Proof of Proposition 5.2.4",
-      "start": 209652
+      "start": 212957
     },
     {
       "level": 3,
       "title": "5.4.1.",
-      "start": 210273
+      "start": 213595
     },
     {
       "level": 3,
       "title": "5.4.2.",
-      "start": 210968
+      "start": 214307
     },
     {
       "level": 3,
       "title": "5.4.4.",
-      "start": 215350
+      "start": 218723
     },
     {
       "level": 3,
       "title": "5.4.5.",
-      "start": 217749
+      "start": 221139
     },
     {
       "level": 2,
       "title": "5.5. The Betti context",
-      "start": 219309
+      "start": 222728
     },
     {
       "level": 3,
       "title": "5.5.1.",
-      "start": 219661
+      "start": 223097
     },
     {
       "level": 3,
       "title": "5.5.4.",
-      "start": 222278
+      "start": 225765
     },
     {
       "level": 3,
       "title": "5.5.5.",
-      "start": 223874
+      "start": 227378
     },
     {
       "level": 1,
       "title": "6. The structure of Hecke eigensheaves",
-      "start": 225560
+      "start": 229072
     },
     {
       "level": 2,
       "title": "6.1. Statement of the main result",
-      "start": 226029
+      "start": 229553
     },
     {
       "level": 3,
       "title": "6.1.1. The Hecke eigensheaf",
-      "start": 226148
+      "start": 229689
     },
     {
       "level": 3,
       "title": "6.1.2.",
-      "start": 228923
+      "start": 232481
     },
     {
       "level": 2,
       "title": "6.2. Characteristic cycles for eigensheaves",
-      "start": 240080
+      "start": 243737
     },
     {
       "level": 3,
       "title": "6.2.1. Idea of the proof",
-      "start": 240327
+      "start": 244001
     },
     {
       "level": 2,
       "title": "6.3. Proof of Theorem 6.2.2",
-      "start": 242119
+      "start": 245839
     },
     {
       "level": 3,
       "title": "6.3.1. Review of microstalks",
-      "start": 242545
+      "start": 246282
     },
     {
       "level": 3,
       "title": "6.3.3. Microstalks and the Langlands equivalence",
-      "start": 245840
+      "start": 249611
     },
     {
       "level": 3,
       "title": "6.3.4.",
-      "start": 247112
+      "start": 250900
     },
     {
       "level": 1,
       "title": "References",
-      "start": 249755
+      "start": 253552
     }
   ]
 }

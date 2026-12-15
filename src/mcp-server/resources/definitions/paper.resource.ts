@@ -7,12 +7,12 @@ import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import {
-  doiAndAr5ivClause,
   noSuchPaperMessage,
   PAPER_SEARCH_HINT,
   paperIdForms,
   paperIdFromInput,
 } from '@/services/arxiv/paper-id.js';
+import type { MetadataProvenance } from '@/services/arxiv/types.js';
 
 /**
  * Percent-decode a URI-template variable. Template matching yields the raw text
@@ -32,7 +32,8 @@ function decodeUriSegment(raw: string): string {
 
 export const paperResource = resource('arxiv://paper/{paperId}', {
   name: 'arXiv Paper Metadata',
-  description: 'Paper metadata by arXiv ID. Returns PaperMetadata as JSON.',
+  description:
+    "Paper metadata by arXiv ID, as JSON: the fields arxiv_get_metadata returns for a paper, plus metadata_source, which is arxiv_api (arXiv's live API) or mirror (this server's local copy of arXiv's metadata). With mirror, mirror_harvested_at says when that copy last finished harvesting arXiv; a paper changed on arXiv since then, or while that harvest ran, may be older here.",
   mimeType: 'application/json',
   params: z.object({
     paperId: z
@@ -42,7 +43,7 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
       .meta({
         get description() {
-          return `arXiv paper ID, every slash in it percent-encoded: "2401.12345", "2401.12345v2", or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL${doiAndAr5ivClause()}.`;
+          return `arXiv paper ID, percent-encoded as one URI segment ("hep-th%2F9901001"): ${paperIdForms()}.`;
         },
       }),
   }),
@@ -58,7 +59,7 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The decoded paper ID is not an arXiv identifier in an accepted form.',
-      recovery: `Read the URI with an ID like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it; percent-encode the slash). ${PAPER_SEARCH_HINT}`,
+      recovery: `Read the URI with an ID like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it; percent-encode the slash). ${PAPER_SEARCH_HINT}`,
     },
     {
       reason: 'no_match',
@@ -145,6 +146,9 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       }
       throw ctx.fail('no_match', noSuchPaperMessage(paperId), { paperId });
     }
-    return paper;
+    const provenance: MetadataProvenance = result.from_mirror
+      ? { metadata_source: 'mirror', mirror_harvested_at: result.from_mirror.harvested_at }
+      : { metadata_source: 'arxiv_api' };
+    return { ...paper, ...provenance };
   },
 });

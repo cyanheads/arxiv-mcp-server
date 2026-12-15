@@ -354,13 +354,25 @@ const parser = new XMLParser({
   entityDecoder: newArxivEntityDecoder(),
   isArray: (_name, jpath) =>
     typeof jpath === 'string' &&
-    ['OAI-PMH.ListRecords.record', 'OAI-PMH.ListRecords.record.metadata.arXivRaw.version'].includes(
-      jpath,
-    ),
+    [
+      'OAI-PMH.ListRecords.record',
+      'OAI-PMH.ListRecords.record.metadata.arXivRaw.version',
+      'OAI-PMH.GetRecord.record.metadata.arXivRaw.version',
+    ].includes(jpath),
 });
 
-/** Parse a `ListRecords` response. Exported for tests. */
-export function parseListRecords(xml: string): OaiPage {
+/**
+ * A response's `OAI-PMH` root element.
+ *
+ * @throws `ServiceUnavailable` for a response cut short, as for a connection that
+ *   drops mid-body: the parser closes what is left open, so a list page would
+ *   read as the last one and a record as having fewer versions. Also the protocol
+ *   error a response carries in place of records.
+ */
+function parseOaiRoot(xml: string): Record<string, unknown> {
+  if (xml.includes('<OAI-PMH') && !xml.trimEnd().endsWith('</OAI-PMH>')) {
+    throw serviceUnavailable('arXiv OAI-PMH response was cut short', {});
+  }
   const parsed = parser.parse(xml) as Record<string, unknown>;
   const root = parsed['OAI-PMH'] as Record<string, unknown> | undefined;
   if (!root) throw serializationError('OAI-PMH response missing OAI-PMH root', {});
@@ -370,6 +382,48 @@ export function parseListRecords(xml: string): OaiPage {
     const message = err['#text'] ?? 'OAI-PMH error';
     throw oaiProtocolError(code, message);
   }
+  return root;
+}
+
+/**
+ * The versions the `arXivRaw` record of a `GetRecord` response for `paperId`
+ * lists, in arXiv's order, each with the epoch ms it was submitted at. Empty when
+ * the record lists none. Nothing is filled in, unlike {@link parseListRecords},
+ * which invents a v1 for such a record because every mirror row needs a version.
+ *
+ * @throws `SerializationError` for the record of another paper and for a version
+ *   whose label or date does not read as one; `ServiceUnavailable` for a response
+ *   cut short; and an error carrying the OAI code as `data.code` for a protocol
+ *   error (`idDoesNotExist` for an ID arXiv has no record of).
+ */
+export function parseRecordVersions(
+  xml: string,
+  paperId: string,
+): { submittedAt: number; version: string }[] {
+  const { GetRecord } = parseOaiRoot(xml) as {
+    GetRecord?: { record?: { metadata?: { arXivRaw?: ArxivRawXml } } };
+  };
+  const { id, version: listed = [] } = GetRecord?.record?.metadata?.arXivRaw ?? {};
+  if (listed.length > 0 && id?.trim() !== paperId) {
+    throw serializationError('OAI-PMH answered with the record of another paper', { paperId, id });
+  }
+  return listed.map((entry) => {
+    const version = entry['@_version'];
+    // arXivRaw writes each date as an IMF-fixdate: Thu, 27 Nov 1997 23:53:13 GMT
+    const submittedAt = parseHttpDate(entry.date ?? '');
+    if (version === undefined || !/^v\d+$/.test(version) || submittedAt === undefined) {
+      throw serializationError('OAI-PMH record lists a version with no readable label or date', {
+        version,
+        date: entry.date,
+      });
+    }
+    return { version, submittedAt };
+  });
+}
+
+/** Parse a `ListRecords` response. Exported for tests. */
+export function parseListRecords(xml: string): OaiPage {
+  const root = parseOaiRoot(xml);
   const list = root.ListRecords as
     | {
         record?: Array<{

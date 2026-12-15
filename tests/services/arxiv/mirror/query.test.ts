@@ -22,10 +22,13 @@ import {
   SEARCHABLE_CATEGORY_CODES,
 } from '@/services/arxiv/categories.js';
 import {
+  dateRangeOperands,
   expandCategoryOperands,
   foldCategoryOperands,
+  leadingWildcard,
   type MirrorQuery,
   translateQuery,
+  wordlessOperands,
 } from '@/services/arxiv/mirror/query.js';
 import { MirrorStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
@@ -1621,6 +1624,13 @@ describe('translateQuery — linear on caller-sized input (issue #65)', () => {
     ['a hyphen run in an author value', (n: number) => `au:${'a-'.repeat(n / 2)}`],
     ['separators throughout an author value', (n: number) => `au:"${'. '.repeat(n / 2)}"`],
     ['many one-word author operands', (n: number) => `${'au:hinton AND '.repeat(n / 14)}x`],
+    // Issue #132 — the date range patterns, each bound and gap unclosed in turn.
+    ['a date range of one digit run', (n: number) => `submittedDate:[${'1'.repeat(n)}`],
+    ['a date range opening on a gap', (n: number) => `lastUpdatedDate:[${' '.repeat(n)}1`],
+    ['a date range with a gap for TO', (n: number) => `lastUpdatedDate:[1${' '.repeat(n)}TO`],
+    ['a date range with no close', (n: number) => `submittedDate:[1 TO 2${' '.repeat(n)}`],
+    ['repeated date range openers', (n: number) => 'submittedDate:[1 TO '.repeat(n / 20)],
+    ['complete date ranges', (n: number) => 'lastUpdatedDate:[2024 TO 2025] '.repeat(n / 31)],
   ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
     // Warm the JIT so the first size is not charged for compilation.
     for (let i = 0; i < 3; i++) translateQuery(build(5_000));
@@ -2538,5 +2548,291 @@ describe('submittedDate: window extraction (issue #27)', () => {
 
   it('reports no window when the query has none', () => {
     expect(mirrored('all:transformer').published).toEqual({});
+  });
+});
+
+// Every search runs the date and wildcard checks, and an empty one the third. The
+// bounds are thread CPU, so no wall-clock timeout applies.
+describe('the query checks — linear on caller-sized input (issues #132, #136, #140)', {
+  timeout: 0,
+}, () => {
+  /** CPU ms one run of the three checks takes: the least of three samples of 10 ms or more. */
+  const cpuMs = (input: string): number => {
+    let best = Number.POSITIVE_INFINITY;
+    for (let sample = 0; sample < 3; sample++) {
+      const start = process.threadCpuUsage();
+      let runs = 0;
+      let usedMs = 0;
+      do {
+        dateRangeOperands(input);
+        leadingWildcard(input);
+        wordlessOperands(input);
+        runs++;
+        const used = process.threadCpuUsage(start);
+        usedMs = (used.user + used.system) / 1000;
+      } while (usedMs < 10);
+      best = Math.min(best, usedMs / runs);
+    }
+    return best;
+  };
+
+  it.each<[string, (n: number) => string]>([
+    ['one long run of punctuation', (n) => '!'.repeat(n)],
+    ['adjacent wordless operands', (n) => '! '.repeat(n / 2)],
+    ['wordless operands AND-ed', (n) => '! AND '.repeat(n / 6)],
+    ['nested wordless groups', (n) => `${'(! AND '.repeat(n / 8)}!${')'.repeat(n / 8)}`],
+    ['one long value of dropped parts', (n) => `ti:${'of-'.repeat(n / 3)}`],
+    ['a quoted phrase of dropped words', (n) => `ti:"${'of the '.repeat(n / 7)}"`],
+    ['an unclosed phrase of punctuation', (n) => `"${'. '.repeat(n / 2)}`],
+    ['prefixes with no value', (n) => 'ti: '.repeat(n / 4)],
+    ['nested groups under a prefix', (n) => `${'ti:('.repeat(n / 5)}*${')'.repeat(n / 5)}`],
+    ['openers with no closer', (n) => 'ti:('.repeat(n / 4)],
+    ['a long digit run', (n) => `submittedDate:[${'7'.repeat(n)}`],
+    ['date ranges', (n) => 'submittedDate:[2024 TO *] '.repeat(n / 26)],
+    ['a long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+  ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
+    for (let size = 5_000; size < 320_000; size *= 2) {
+      // Each size meets its bound before the next runs.
+      const ms = cpuMs(build(size));
+      expect(ms, `${size} characters took ${ms.toFixed(3)} ms`).toBeLessThan(5 + size / 400);
+    }
+    const growth = Math.min(
+      ...Array.from({ length: 3 }, () => cpuMs(build(320_000)) / cpuMs(build(5_000))),
+    );
+    expect(growth).toBeLessThan(256);
+  });
+});
+
+describe('wordlessOperands (issue #136)', () => {
+  it.each([
+    '!!!',
+    '...',
+    '"!!!"',
+    'ti:...',
+    'au:...',
+    'all:"- -"',
+    'ti:--',
+    '…',
+    // Only words arXiv's index drops.
+    'the',
+    'ti:The',
+    'of.',
+    'ti:of-the',
+    'ti:"of the"',
+    'co:"to be or not to be"',
+    'jr:"a the"',
+  ])('names %j', (operand) => {
+    expect(wordlessOperands(operand)).toEqual([operand]);
+  });
+
+  it.each([
+    'C++',
+    'C#',
+    'c',
+    'a',
+    'au:J',
+    'ti:量子',
+    'ti:квант',
+    'ti:_',
+    'ti:state-of-the-art',
+    // A stop word is a name in au:, and a wildcard is no word.
+    'au:An',
+    'au:"of the"',
+    'ti:*',
+    'the*',
+    // Outside ti:, co:, and jr:, arXiv also matches the phrase as written.
+    'abs:"to be or not to be"',
+    'all:"of the"',
+    '"of the"',
+    'ti:"theory of the"',
+    // One word to arXiv, not two stop words.
+    'ti:and.or',
+    // arXiv leaves an empty phrase out: live `"" AND cat:cs.CL` is all of cs.CL.
+    '""',
+    'ti:" "',
+    // Not text.
+    'cat:...',
+    'doi:...',
+    'submittedDate:[2023 TO 2024]',
+    'submittedDate:[202301010000 TO 202401010000]',
+    'AU:"!!!"',
+    '',
+    '()',
+  ])('names nothing for %j', (query) => {
+    expect(wordlessOperands(query)).toEqual([]);
+  });
+
+  // `...` matches no paper, so the search is empty wherever it needs one.
+  it.each([
+    ['ti:... AND ti:transformer', ['ti:...']],
+    ['ti:transformer AND ti:...', ['ti:...']],
+    ['... ANDNOT x', ['...']],
+    ['... AND NOT x', ['...']],
+    ['... !!!', ['...', '!!!']],
+    ['... OR !!!', ['...', '!!!']],
+    ['cat:cs.CL AND (x AND ((...)))', ['...']],
+    // Right-grouped: `... AND (x OR y)`, and `x OR (... AND y)`, which x can match.
+    ['... AND x OR y', ['...']],
+    ['x OR ... AND y', []],
+    ['... OR x', []],
+    ['x !!!', []],
+    ['x ANDNOT ...', []],
+    ['x AND (y ANDNOT ...)', []],
+    ['!!! transformer AND cat:cs.CL', []],
+    // Only the ones that empty it: y can match beside the first.
+    ['(... OR y) AND !!!', ['!!!']],
+    ['(x ANDNOT ...) AND !!!', ['!!!']],
+    ['... AND x AND ...', ['...']],
+    // A prefix with no value takes the term or group after it.
+    ['ti: ... AND x', ['...']],
+    ['au:(An) AND x', []],
+    ['ti:("of the") AND x', ['"of the"']],
+    ['(... AND x', []],
+    ['...) AND x', []],
+  ])('reads %s as emptied by %j', (query, operands) => {
+    expect(wordlessOperands(query)).toEqual(operands);
+  });
+});
+
+// Issue #140. arXiv answers HTTP 500 to a value that starts with `*` in each
+// field refused here, and to one that starts with `?` in ti:, abs:, and bare
+// text (live, 2026-12-15); the other combinations follow from those.
+describe('leadingWildcard (issue #140)', () => {
+  const FIELDS = ['ti', 'au', 'abs', 'co', 'jr', 'all', 'doi', 'rn', 'id'];
+
+  it.each(FIELDS)('refuses a %s: value that starts with a wildcard', (field) => {
+    for (const value of ['*x', '?x', '?', '**']) {
+      expect(leadingWildcard(`${field}:${value}`)).toEqual({
+        field,
+        term: `${field}:${value}`,
+        value,
+      });
+    }
+  });
+
+  it.each(['*x', '?x', '*', '?', '**bold**', '*-algebra'])('refuses a bare %s', (term) => {
+    expect(leadingWildcard(term)).toEqual({ field: undefined, term, value: term });
+  });
+
+  it('refuses a lone * where arXiv does, and allows it where it matches every paper with the field', () => {
+    expect(FIELDS.filter((field) => leadingWildcard(`${field}:*`))).toEqual(['all', 'doi']);
+    // rn:* and id:* were not measured, so they are sent.
+  });
+
+  it.each([
+    ['x AND ti:*y', 'ti:*y'],
+    ['x OR (y ANDNOT (au:?z))', 'au:?z'],
+    ['x *y', '*y'],
+    ['(*x) AND cat:cs.CL', '*x'],
+    ['ti:*-algebra', 'ti:*-algebra'],
+    // The wildcard after a closing quote is a term of its own.
+    ['ti:"neural network"* AND cat:cs.CL', '*'],
+    ['abs:*one AND ti:*two', 'abs:*one'],
+    ['a) AND *b', '*b'],
+  ])('finds the term in %s', (query, term) => {
+    expect(leadingWildcard(query)?.term).toBe(term);
+  });
+
+  // arXiv reads a prefix with no value into what follows: live `ti: *` is `ti:*`,
+  // and `ti:(graph OR *)` is echoed as `(ti:graph OR ti:*)`.
+  it.each(['ti: *', 'ti:(*)', 'ti:(graph OR *)', 'ti: ((graph) OR *)', 'cat: *x', 'cat:(?s.LG)'])(
+    'reads the term in %s under its prefix, and allows it',
+    (query) => {
+      expect(leadingWildcard(query)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['ti: *x', 'ti'],
+    ['doi: *', 'doi'],
+    // The prefix covers one term or group, and no more.
+    ['ti: graph OR *', undefined],
+    ['ti:(graph) OR *', undefined],
+    ['ti:graph OR *', undefined],
+    ['ti: AND *', undefined],
+    ['all:(graph OR *)', 'all'],
+  ])('refuses the term in %s', (query, field) => {
+    expect(leadingWildcard(query)).toMatchObject({ field });
+  });
+
+  it.each([
+    'superconduct*',
+    'ti:superconduct*',
+    'what?',
+    'ti:super-*conduct',
+    'ti:-*x',
+    '"*x"',
+    'ti:"*x"',
+    'doi:"*x"',
+    'foo:"*x"',
+    'cat:cs.*',
+    'cat:*',
+    'cat:?s.LG',
+    // Unmeasured: an unrecognized prefix, which is text, and a date field.
+    'Ti:*x',
+    'submittedDate:*',
+    // An open date bound is no term.
+    'submittedDate:[* TO 202301010000]',
+    'ti:graph AND lastUpdatedDate:[202301010000 TO *]',
+    '2 ANDNOT x',
+    '',
+  ])('allows %j', (query) => {
+    expect(leadingWildcard(query)).toBeUndefined();
+  });
+});
+
+describe('dateRangeOperands (issue #132)', () => {
+  const submitted = (from: string, to: string) => ({ field: 'submittedDate', from, to });
+  const updated = (from: string, to: string) => ({ field: 'lastUpdatedDate', from, to });
+
+  it.each([
+    ['submittedDate:[202301010000 TO 202312310000]', [submitted('202301010000', '202312310000')]],
+    ['SUBMITTEDDATE:[ 202301010000 to 202312310000 ]', [submitted('202301010000', '202312310000')]],
+    [
+      'lastUpdatedDate:[ 202301010000  TO 202312310000 ]',
+      [updated('202301010000', '202312310000')],
+    ],
+    ['submittedDate:[2023 TO 20240131]', [submitted('2023', '20240131')]],
+    // Bounds as written, no date included.
+    ['submittedDate:[2021 TO *]', [submitted('2021', '*')]],
+    ['lastUpdatedDate:[2021-01-01 TO today]', [updated('2021-01-01', 'today')]],
+    // In order, under every operator and inside groups.
+    [
+      '(a OR submittedDate:[2021 TO 2022]) ANDNOT ((lastUpdatedDate:[2023 TO 2024])) submittedDate:[2025 TO 2026]',
+      [submitted('2021', '2022'), updated('2023', '2024'), submitted('2025', '2026')],
+    ],
+  ])('reads the ranges of %s', (query, ranges) => {
+    expect(dateRangeOperands(query)).toEqual(ranges);
+  });
+
+  it.each([
+    'ti:"submittedDate:[2021 TO 2022]"',
+    'foo:"lastUpdatedDate:[2021 TO 2022]"',
+    'LASTUPDATEDDATE:[202101010000 TO 202201010000]',
+    'SUBMITTEDDATE:[2021 TO 2022]',
+    'submittedDate:[2021 to 2022]',
+    'submittedDate:[2021 TO]',
+    'submittedDate:[2021 TO 2022]x',
+    'submittedDate:[2021 TO 2022',
+    'submittedDate:2021',
+    'xsubmittedDate:[2021 TO 2022]',
+    'ti:graph',
+    '',
+  ])('reads none in %j', (query) => {
+    expect(dateRangeOperands(query)).toEqual([]);
+  });
+
+  it('leaves every other reading of an unserved range as it was', () => {
+    // The stamps and the `TO` between them are no operands of their own, and a
+    // cat: after the range still expands.
+    const query = 'submittedDate:[20240101 TO 20240131] AND cat:cs.NA';
+    expect(translateQuery(query)).toEqual({ route: 'live', reason: 'field_not_in_mirror' });
+    expect(expandCategoryOperands(query)).toBe(
+      'submittedDate:[20240101 TO 20240131] AND cat:math.NA',
+    );
+    expect(foldCategoryOperands('lastUpdatedDate:[2024 TO 2025] cat:CS.lg').query).toBe(
+      'lastUpdatedDate:[2024 TO 2025] cat:cs.LG',
+    );
   });
 });

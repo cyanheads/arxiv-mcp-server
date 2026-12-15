@@ -35,12 +35,25 @@ import {
   suggestCategories,
 } from './categories.js';
 import {
+  apiInstant,
   intersectBounds,
   isCalendarDate,
+  isReadableStamp,
+  SUBMITTED_DATE_CEILING,
+  SUBMITTED_DATE_FLOOR,
+  startsAfterEnd,
   submittedDateBounds,
   submittedDateClause,
 } from './date-window.js';
 import { findPassages } from './find-passages.js';
+import {
+  buildOutline,
+  isConversionFailurePage,
+  isPlaceholderRender,
+  resolveRelativeUrls,
+  stripHtmlHead,
+  stripLatexmlNoise,
+} from './html-body.js';
 import { newArxivEntityDecoder } from './mirror/harvester.js';
 import {
   expandCategoryOperands,
@@ -57,12 +70,14 @@ import {
   searchInWorker,
   translateQuery,
 } from './mirror/index.js';
+import { dateRangeOperands, leadingWildcard } from './mirror/query.js';
 import { splitAuthors } from './mirror/tex2utf.js';
 import { noSuchPaperMessage } from './paper-id.js';
 import { extractInWorker, type PdfTextExtractor } from './pdf-text.js';
 import {
   ARXIV_API_RESULT_LIMIT,
-  type OutlineEntry,
+  type MetadataProvenance,
+  type MirrorProvenance,
   type PaperContent,
   type PaperContentSource,
   type PaperLookupMiss,
@@ -70,9 +85,20 @@ import {
   type PaperMetadata,
   type ReadContentOptions,
   type SearchOptions,
+  type SearchPage,
   type SearchResult,
   SORT_BY_MAP,
+  type VersionHistory,
 } from './types.js';
+import {
+  type HistoryTarget,
+  historyTargets,
+  historyUnavailable,
+  isNoSuchRecord,
+  readVersionRecord,
+  stripVersion,
+  versionRecordUrl,
+} from './version-history.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -84,6 +110,23 @@ import {
  * arXiv operators can identify and contact maintainers if a client misbehaves.
  */
 const USER_AGENT = 'arxiv-mcp-server (+https://github.com/cyanheads/arxiv-mcp-server)';
+
+/** An arXiv service whose requests share the API queue: what it is asked for, and its name in failures. */
+interface QueuedService {
+  readonly accept: string;
+  readonly label: string;
+}
+
+const ARXIV_API: QueuedService = {
+  accept: 'application/atom+xml, application/xml',
+  label: 'arXiv API',
+};
+
+/** The OAI-PMH host, asked for one paper's record at a time (#139). */
+const ARXIV_OAI: QueuedService = {
+  accept: 'application/xml, text/xml',
+  label: 'arXiv OAI-PMH',
+};
 
 /**
  * Cap on server-side cooldown derived from a `Retry-After` header. Prevents a
@@ -141,6 +184,20 @@ function parseRetryAfter(value: string): number | null {
 }
 
 /**
+ * Whether `err` is arXiv throttling or refusing this server rather than failing
+ * one request: an explicit throttle, a hang, or an HTTP 403. Whatever is asked
+ * next meets the same answer. {@link isArxivTransient} says why for each.
+ */
+function isArxivRefusal(err: unknown): boolean {
+  return (
+    err instanceof McpError &&
+    (err.code === JsonRpcErrorCode.RateLimited ||
+      err.code === JsonRpcErrorCode.Timeout ||
+      err.data?.reason === 'access_denied')
+  );
+}
+
+/**
  * Retry predicate for arXiv calls. Excludes both `RateLimited` and `Timeout`
  * from the framework's default transient set:
  *
@@ -164,15 +221,7 @@ function parseRetryAfter(value: string): number | null {
  * `data.retryable === false` opt-out — reaches these calls too.
  */
 function isArxivTransient(err: unknown): boolean {
-  if (
-    err instanceof McpError &&
-    (err.code === JsonRpcErrorCode.RateLimited ||
-      err.code === JsonRpcErrorCode.Timeout ||
-      err.data?.reason === 'access_denied')
-  ) {
-    return false;
-  }
-  return defaultIsTransient(err);
+  return !isArxivRefusal(err) && defaultIsTransient(err);
 }
 
 /**
@@ -182,7 +231,8 @@ function isArxivTransient(err: unknown): boolean {
  * lookup and up to three content requests, retries the lookup, and replays the
  * content chain once. Every request and wait the read makes carries `signal`, so
  * it settles once `ARXIV_READ_TIMEOUT_MS` has passed, inside the request timeout
- * of the client waiting on it. See #69.
+ * of the client waiting on it. See #69. `getPapersWithVersions` runs its lookup
+ * and the history requests after it on one too (#139).
  */
 interface ReadDeadline {
   /** The `Timeout` the read fails with once `signal` has fired; `detail` says what was pending. */
@@ -191,17 +241,26 @@ interface ReadDeadline {
   readonly signal: AbortSignal;
 }
 
-function startReadDeadline(paperId: string, timeoutMs: number): ReadDeadline {
+/** Start a call's deadline; `call` and `data` are how its `Timeout` names the call. */
+function startDeadline(
+  call: string,
+  data: Record<string, unknown>,
+  timeoutMs: number,
+): ReadDeadline {
   const signal = AbortSignal.timeout(timeoutMs);
   return {
     signal,
     exceeded: (detail) =>
       timeout(
-        `Reading arXiv paper '${paperId}' timed out after ${timeoutMs}ms; ${detail}.`,
-        { paperId, timeoutMs },
+        `${call} timed out after ${timeoutMs}ms; ${detail}.`,
+        { ...data, timeoutMs },
         { cause: signal.reason },
       ),
   };
+}
+
+function startReadDeadline(paperId: string, timeoutMs: number): ReadDeadline {
+  return startDeadline(`Reading arXiv paper '${paperId}'`, { paperId }, timeoutMs);
 }
 
 /** The signal a call's waits end on: the caller's, joined by the read's deadline when it has one. */
@@ -280,9 +339,7 @@ async function serverErrorFailure(
  * when the PDF has no text layer.
  */
 type PdfRungOutcome =
-  | { kind: 'absent' }
-  | { cause: McpError; kind: 'unparseable' }
-  | { kind: 'text'; text: string };
+  { kind: 'absent' } | { cause: McpError; kind: 'unparseable' } | { kind: 'text'; text: string };
 
 // ---------------------------------------------------------------------------
 // Raw XML types (fast-xml-parser output shapes)
@@ -327,524 +384,6 @@ function buildApiUrl(baseUrl: string, params: Record<string, string>): string {
     )
     .join('&');
   return `${baseUrl}/query?${query}`;
-}
-
-/**
- * Strip HTML boilerplate (head, site shell, nav chrome, site footer) so
- * truncation targets paper content. Tries to find the LaTeXML article element;
- * falls back to stripping just <head>.
- *
- * The article runs to the last `</article>`, tag kept: everything after it is
- * the site footer on both HTML rungs (build-log links, logos, error-reporting
- * instructions, scripts), while appendices and the bibliography sit inside it.
- * See issue #43.
- */
-export function stripHtmlHead(html: string): string {
-  // Best: find <article> which wraps the actual paper in arXiv/ar5iv HTML. An
-  // opener counts once a `>` follows it: one literal search plus one `>`
-  // lookup, linear in page length. See issue #52.
-  const articleStart = html.search(/<article\b/i);
-  if (articleStart !== -1 && html.indexOf('>', articleStart) !== -1) {
-    const articleClose = html.lastIndexOf('</article>');
-    return articleClose > articleStart
-      ? html.slice(articleStart, articleClose + '</article>'.length)
-      : html.slice(articleStart);
-  }
-
-  // Fallback: find LaTeXML page main content
-  const ltxMain = html.match(/<div\s+class="ltx_page_main"/i);
-  if (ltxMain) return html.slice(html.indexOf(ltxMain[0]));
-
-  // Last resort: strip <head> and <body> tag
-  const headEnd = html.indexOf('</head>');
-  if (headEnd === -1) return html;
-  let bodyStart = headEnd + '</head>'.length;
-  const bodyTagMatch = html.slice(bodyStart, bodyStart + 200).match(/^\s*<body[^>]*>/i);
-  if (bodyTagMatch) bodyStart += bodyTagMatch[0].length;
-  return html.slice(bodyStart);
-}
-
-/** The notice LaTeXML leaves in a page whose conversion aborted. */
-const CONVERSION_FAILURE_NOTICE = 'Conversion to HTML had a Fatal error';
-/** An `ltx_ERROR` span and its text — the span ar5iv writes the notice into. */
-const ERROR_SPAN = /<span class="ltx_ERROR\b[^"<>]*">([^<]*)<\/span>/g;
-
-/**
- * Whether an HTML page is a converter's failure notice rather than a render:
- * the article carries LaTeXML's fatal-error notice and no other text. ar5iv
- * answers an aborted conversion with HTTP 200 and an empty `<article>` followed
- * by the notice; a partial render that keeps the notice beside paper text, or a
- * paper whose prose quotes it, still counts as a render. See issue #54.
- *
- * Only a page holding the notice is scanned further. The `ltx_ERROR` span that
- * carries the notice is dropped, then every tag, and whatever text is left is
- * paper content. Each span scan and each tag scan stops at the next `<`, so the
- * check stays linear in page length.
- */
-export function isConversionFailurePage(html: string): boolean {
-  if (!html.includes(CONVERSION_FAILURE_NOTICE)) return false;
-  const text = stripHtmlHead(html)
-    .replace(ERROR_SPAN, (span, spanText: string) =>
-      spanText.includes(CONVERSION_FAILURE_NOTICE) ? '' : span,
-    )
-    .replace(/<[^<>]*>/g, '');
-  return !/\S/.test(text);
-}
-
-/** Heading classes that mark document structure; theorem, proof, abstract, and contents titles do not. */
-const OUTLINE_HEADING_CLASS =
-  /\bltx_title_(?:part|chapter|section|subsection|subsubsection|paragraph|appendix|bibliography)\b/;
-/** An `<hN>` opener whose class marks document structure: a heading `buildOutline` lists. */
-const STRUCTURAL_HEADING = new RegExp(`<h[1-6]\\s[^<>]*${OUTLINE_HEADING_CLASS.source}`);
-/**
- * LaTeXML's rendering of a `pdfpages` `\includepdf`: "See pages R of", or a
- * bare "See", then a link to the included file. The file's pages never reach
- * the HTML. Group 1 is the link's attributes.
- */
-const INCLUDEPDF_PLACEHOLDER = /See (?:pages [^<>]{0,200} of )?<a\s([^<>]*)>[^<>]*<\/a>/g;
-/** The class LaTeXML gives the placeholder's link (`ltx:ref`). */
-const LTX_REF_CLASS = /\bclass="ltx_ref"/;
-
-/**
- * Whether an HTML page is a render that holds none of the paper: its article
- * has no structural heading (none of the headings `buildOutline` lists) and
- * either carries an `\includepdf` placeholder or has no text at all. LaTeXML
- * renders each included PDF as one placeholder sentence, so a paper whose
- * source wraps PDFs comes back from both HTML rungs as HTTP 200 with those
- * sentences, at most beside front matter, while its PDF holds the pages. Both
- * rungs also answer 200 with an empty article, ar5iv's "No content available"
- * page among them. A page with a structural heading is a render whatever
- * placeholders it holds, like a thesis whose cover is an included page. See
- * issue #57.
- *
- * Each scan stops at the next `<` or `>`, or after a bounded run, so the check
- * stays linear in page length.
- */
-export function isPlaceholderRender(html: string): boolean {
-  const article = stripHtmlHead(html);
-  if (STRUCTURAL_HEADING.test(article)) return false;
-  for (const [, attributes = ''] of article.matchAll(INCLUDEPDF_PLACEHOLDER)) {
-    if (LTX_REF_CLASS.test(attributes)) return true;
-  }
-  return !/\S/.test(article.replace(/<[^<>]*>/g, ''));
-}
-
-/**
- * Class tokens that mark document structure (sections, headings, bibliography,
- * abstract, etc.). The `ltx_*` classes generally carry no information a reader
- * benefits from, but these specific tokens identify section boundaries: the
- * outline (`buildOutline`) reads them from the cleaned body, and a caller can
- * navigate the paper by them without re-fetching from upstream.
- */
-const LATEXML_STRUCTURAL_CLASS =
-  /\bltx_(?:section|subsection|subsubsection|paragraph|subparagraph|appendix|bibliography|abstract|acknowledgements?|title|part|chapter)\b/;
-
-/**
- * Collapse `<math>…</math>` elements to their LaTeX source, preserving the
- * inline-vs-block distinction. A typical inline `70%` expands to ~250 chars of
- * presentation MathML; the same content is present in the
- * `<annotation encoding="application/x-tex">` child as ~4 chars. On math-heavy
- * papers the MathML markup consumes the majority of the response budget while
- * carrying no incremental signal for a reader who can parse LaTeX. See issue #4.
- *
- * Preference order for the LaTeX source:
- *   1. `<annotation encoding="application/x-tex">…</annotation>` child
- *   2. `alttext="…"` attribute on the `<math>` element
- * If neither is present, the math element is dropped entirely.
- *
- * References in the LaTeX source are decoded so the downstream consumer sees the
- * raw TeX literally: `&lt;`, `&gt;`, and `&amp;` in an annotation, the only ones
- * LaTeXML writes there, and every reference `decodeCharacterReferences` knows in
- * an alttext, whose value can also hold `&quot;` and numeric references (#119).
- *
- * A single forward pass: an element runs from `<math` to the first `>` and on to
- * the first `</math>` after it, and the scan resumes past that closer. An opener
- * with no `>` or no closer after it means none of the later ones has either, so
- * the pass stops there and leaves the rest as written. Linear in page length.
- * See issue #52.
- */
-export function collapseMathML(html: string): string {
-  const parts: string[] = [];
-  let copied = 0;
-  let from = 0;
-  for (;;) {
-    const open = html.indexOf('<math', from);
-    if (open === -1) break;
-    const attrsStart = open + '<math'.length;
-    if (/\w/.test(html.charAt(attrsStart))) {
-      from = attrsStart; // `<mathvariant`, not a <math> element
-      continue;
-    }
-    const tagEnd = html.indexOf('>', attrsStart);
-    if (tagEnd === -1) break;
-    const close = html.indexOf('</math>', tagEnd + 1);
-    if (close === -1) break;
-    parts.push(
-      html.slice(copied, open),
-      mathToTex(html.slice(attrsStart, tagEnd), html.slice(tagEnd + 1, close)),
-    );
-    copied = from = close + '</math>'.length;
-  }
-  parts.push(html.slice(copied));
-  return parts.join('');
-}
-
-/**
- * A `<math>` element's `alttext` value, inside the quote that opened it: a
- * double-quoted value can hold `'` (`f'(x)`), a single-quoted one `"`. The scan
- * stops at the closing quote, so it stays linear.
- */
-const ALTTEXT = /\balttext=(?:"([^"]*)"|'([^']*)')/;
-
-/** The TeX one `<math>` element collapses to, from its attributes and inner markup. */
-function mathToTex(attrs: string, inner: string): string {
-  const block = /\bdisplay=["']block["']/i.test(attrs);
-  const annotation = texAnnotation(inner);
-  let tex: string | undefined;
-  if (annotation !== undefined) {
-    tex = annotation.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  } else {
-    const alttext = ALTTEXT.exec(attrs);
-    const value = alttext?.[1] ?? alttext?.[2];
-    tex = value === undefined ? undefined : decodeCharacterReferences(value);
-  }
-  if (!tex) return '';
-  return block ? `$$${tex}$$` : `$${tex}$`;
-}
-
-const TEX_ENCODING = /encoding=["']application\/x-tex["']/;
-
-/**
- * Content of the first `<annotation …encoding="application/x-tex"…>` in `inner`,
- * up to its `</annotation>`. Forward pass on the same terms as `collapseMathML`:
- * an opener whose tag lacks the x-tex encoding is skipped past its `>` (any
- * opener inside that tag sees a suffix of it, so it lacks the encoding too).
- */
-function texAnnotation(inner: string): string | undefined {
-  let from = 0;
-  for (;;) {
-    const open = inner.indexOf('<annotation', from);
-    if (open === -1) return;
-    const tagEnd = inner.indexOf('>', open + '<annotation'.length);
-    if (tagEnd === -1) return;
-    if (TEX_ENCODING.test(inner.slice(open + '<annotation'.length, tagEnd))) {
-      const close = inner.indexOf('</annotation>', tagEnd + 1);
-      return close === -1 ? undefined : inner.slice(tagEnd + 1, close);
-    }
-    from = tagEnd + 1;
-  }
-}
-
-/** A `<span>` or `</span>` tag, group 1 the closing slash, group 2 the attributes. */
-const SPAN_TAG = /<(\/?)span(\s[^<>]*)?>/g;
-/** A tag's class value. */
-const CLASS_VALUE = /\sclass="([^"]*)"/;
-/** The table element each part of a span-built tabular stands for; `ltx_th` first, since a header cell carries `ltx_td` too. */
-const SPAN_TABULAR_PARTS = [
-  ['table', /\bltx_tabular\b/],
-  ['tr', /\bltx_tr\b/],
-  ['th', /\bltx_th\b/],
-  ['td', /\bltx_td\b/],
-] as const;
-
-/**
- * Rename the parts of a span-built LaTeXML tabular (`ltx_tabular`, `ltx_tr`,
- * `ltx_th`, and `ltx_td` spans, which LaTeXML writes for a tabular set inline)
- * to `<table>`, `<tr>`, `<th>`, and `<td>`, attributes kept, each closer renamed
- * with its opener. Runs before the class pass drops the classes that mark them,
- * so unwrapping bare spans afterwards leaves the rows and cells standing. See
- * issue #94.
- *
- * One forward pass with a stack of open spans; each tag scan stops at the next
- * `<` or `>`, so the pass is linear in page length.
- */
-function renameSpanTabulars(html: string): string {
-  const open: string[] = [];
-  return html.replace(SPAN_TAG, (tag, closing: string, attrs = '') => {
-    if (closing) {
-      const name = open.pop();
-      return name === undefined || name === 'span' ? tag : `</${name}>`;
-    }
-    const classes = CLASS_VALUE.exec(attrs)?.[1] ?? '';
-    const part = SPAN_TABULAR_PARTS.find(([, token]) => token.test(classes))?.[0];
-    open.push(part ?? 'span');
-    return part ? `<${part}${attrs}>` : tag;
-  });
-}
-
-/**
- * An HTML tag: group 1 the closing slash, 2 the name, 3 the attributes. The
- * attribute scan stops at the next `<` or `>`, so tag scans never overlap.
- */
-const TAG = /<(\/?)([a-zA-Z][\w-]*)(\s[^<>]*)?>/g;
-/** A `style` attribute and the whitespace run before it, matched only where the run starts. */
-const STYLE_ATTRIBUTE = /(?<!\s)\s+style="[^"]*"/g;
-/** A `title` attribute and the whitespace run before it, matched only where the run starts. */
-const TITLE_ATTRIBUTE = /(?<!\s)\s+title="[^"]*"/g;
-/** A style that hides its element: LaTeX `\phantom`, which LaTeXML renders to align table digits. */
-const HIDDEN_STYLE = /\sstyle="[^"]*visibility:\s*hidden/;
-
-/** What the presentation pass does with one `<span>` and its matching closer. */
-type SpanDisposition = 'drop' | 'keep' | 'unwrap';
-
-/**
- * Drop the presentation markup the class and id passes leave: every `style`
- * attribute, the `title` LaTeXML puts on each link (a cross-reference breadcrumb
- * or empty), a `visibility:hidden` span with all its content, and the opener
- * and matching closer of each span left with no attribute. All other text stays
- * as written, in order. A hidden span drops only when it closes; an unclosed
- * one loses its style like any other. See issue #94.
- *
- * Acts only on `span` and `a` tags and `style` attributes: collapsed TeX keeps
- * its `<` and `>` raw (`$a<b$`), so a TeX run that reads as some other tag
- * passes through untouched. A first pass pairs span openers with closers on a
- * stack, the way the second pass reads them; each tag scan stops at the next
- * `<` or `>`, so both passes are linear in page length.
- */
-function stripPresentationMarkup(html: string): string {
-  const tags = [...html.matchAll(TAG)];
-  const closes = new Uint8Array(tags.length);
-  const openers: number[] = [];
-  tags.forEach(([, closing, name], i) => {
-    if (name !== 'span') return;
-    if (!closing) {
-      openers.push(i);
-      return;
-    }
-    const opener = openers.pop();
-    if (opener !== undefined) closes[opener] = 1;
-  });
-
-  const out: string[] = [];
-  const spans: SpanDisposition[] = [];
-  let dropDepth = 0;
-  let copied = 0;
-  tags.forEach((match, i) => {
-    const [tag, closing, name, attrs = ''] = match;
-    if (dropDepth === 0) out.push(html.slice(copied, match.index));
-    copied = match.index + tag.length;
-    if (name === 'span') {
-      if (closing) {
-        const disposition = spans.pop();
-        if (disposition === 'drop') dropDepth--;
-        else if (disposition !== 'unwrap' && dropDepth === 0) out.push(tag);
-        return;
-      }
-      if (dropDepth > 0 || (closes[i] === 1 && HIDDEN_STYLE.test(attrs))) {
-        spans.push('drop');
-        dropDepth++;
-        return;
-      }
-      const kept = attrs.replace(STYLE_ATTRIBUTE, '');
-      if (kept.trim() === '') {
-        spans.push('unwrap');
-        return;
-      }
-      spans.push('keep');
-      out.push(kept === attrs ? tag : `<span${kept}>`);
-      return;
-    }
-    if (dropDepth > 0) return;
-    let kept = attrs.replace(STYLE_ATTRIBUTE, '');
-    if (name === 'a') kept = kept.replace(TITLE_ATTRIBUTE, '');
-    out.push(kept === attrs ? tag : `<${closing}${name}${kept}>`);
-  });
-  out.push(html.slice(copied));
-  return out.join('');
-}
-
-/**
- * Strip LaTeXML-generated class/id noise, collapse MathML to LaTeX, and collapse
- * redundant break runs. LaTeXML emits `class="ltx_..."` and generated `id="..."`
- * on nearly every element, and renders inline math as full MathML trees whose
- * `<annotation encoding="application/x-tex">` child already carries the same
- * content in a fraction of the bytes. Stripping these typically shrinks a
- * math-heavy paper's HTML by an order of magnitude with zero content loss.
- * Span-built tabulars become table markup before the class pass
- * (`renameSpanTabulars`), and the presentation markup left after it goes last
- * (`stripPresentationMarkup`): styles, link titles, `\phantom` spans, and bare
- * spans.
- *
- * Exception: class attributes containing a structural marker (see
- * LATEXML_STRUCTURAL_CLASS) are preserved verbatim so section boundaries remain
- * identifiable for downstream tooling.
- *
- * The class and id passes start a match only at the first character of a
- * whitespace run (`(?<!\s)`), which keeps them linear in page length. The
- * leftmost match already starts there, so the output is the same either way.
- * See issue #52.
- */
-export function stripLatexmlNoise(html: string): string {
-  return stripPresentationMarkup(
-    renameSpanTabulars(collapseMathML(html))
-      .replace(/(?<!\s)\s+class="(ltx_[^"]*)"/gi, (match, value) =>
-        LATEXML_STRUCTURAL_CLASS.test(value) ? match : '',
-      )
-      .replace(/(?<!\s)\s+id="[^"]*"/gi, '')
-      // Collapse runs of 2+ <br> tags (LaTeXML emits these around display math)
-      .replace(/(?:<br\s*\/?>\s*){2,}/gi, '<br>\n'),
-  );
-}
-
-/** A URL that names its own scheme (`https:`, `mailto:`) — already absolute. */
-const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
-
-/**
- * Rewrite each relative `src`, `href`, and `data` value to an absolute URL,
- * resolved against `baseUrl` — the URL that served the page — the way a browser
- * resolves it. LaTeXML figure paths are relative to the page
- * (`1706.03762v7/Figures/x.png` on arxiv.org, `/html/1706.03762/assets/x.png` on
- * ar5iv), so a caller holding only the body cannot fetch them. Fragment links
- * (`#bib.bib13`) stay as written: they read as citation and section keys, not
- * anything fetchable. See issue #43.
- *
- * `<[a-zA-Z][^<>]*>` stops each tag scan at the next `<` or `>`, so tag scans
- * never overlap and the pass stays linear in body length.
- */
-export function resolveRelativeUrls(html: string, baseUrl: string): string {
-  return html.replace(/<[a-zA-Z][^<>]*>/g, (tag) =>
-    tag.replace(/(\s(?:src|href|data)=")([^"]*)"/g, (attr, prefix: string, value: string) => {
-      if (value === '' || value.startsWith('#') || URL_SCHEME.test(value)) return attr;
-      const resolved = URL.parse(value, baseUrl);
-      return resolved ? `${prefix}${resolved.href}"` : attr;
-    }),
-  );
-}
-
-/** Most entries an outline carries; past it, the deepest heading levels are dropped whole. */
-const OUTLINE_MAX_ENTRIES = 200;
-/** Longest outline title, in characters. */
-const OUTLINE_TITLE_MAX = 120;
-/** Longest heading markup read for a title; a longer span is a heading that never closes. */
-const HEADING_SOURCE_MAX = 4000;
-
-/**
- * A cleaned LaTeXML heading opener, `<hN …>`, group 2 its attributes.
- * `stripLatexmlNoise` drops the `id` and the `style` LaTeXML gives a resized
- * heading (`<h4 class="ltx_title ltx_title_section" style="font-size:90%;">`)
- * but keeps a structural class and any other attribute beside it, so the class
- * need not be the opener's only attribute. The attribute scan stops at the
- * next `<` or `>`. See issues #66 and #94.
- */
-const HEADING_OPENER = /<h([1-6])(\s[^<>]*)?>/y;
-
-/** A `Map`, since the name comes from upstream text: `&constructor;` is no reference. */
-const NAMED_CHARACTER_REFERENCES = new Map([
-  ['amp', '&'],
-  ['apos', "'"],
-  ['gt', '>'],
-  ['lt', '<'],
-  ['nbsp', '\u00a0'],
-  ['quot', '"'],
-]);
-
-/** Decode numeric references and the six named ones above in one left-to-right pass; any other stays as written. */
-function decodeCharacterReferences(text: string): string {
-  return text.replace(
-    /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([a-zA-Z]+));/g,
-    (ref, dec?: string, hex?: string, name?: string) => {
-      if (name) return NAMED_CHARACTER_REFERENCES.get(name) ?? ref;
-      const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex ?? '', 16);
-      return code <= 0x10ffff ? String.fromCodePoint(code) : ref;
-    },
-  );
-}
-
-/**
- * An HTML tag as LaTeXML writes one: a name, then every attribute
- * `name="value"`. Collapsed TeX keeps its `<` and `>` raw (`$0<h<1$`,
- * `$p<q + 1$ when $r>0$`), and none of it reads as a tag: HTML's own
- * attribute-name rules would take `+` and `$r` as names, LaTeXML's form does
- * not. A bare `<name>` inside TeX (`$a<b>c$`) still reads as one. The scan stops
- * at the next `<` or `>`, so it stays linear. See issue #119.
- */
-const HTML_TAG = /<\/?[a-zA-Z][\w-]*(?:\s+[a-zA-Z_:][-\w:.]*="[^"<>]*")*\s*\/?>/g;
-/** A heading opener tag, `<h1`–`<h6` then whitespace or `>`. */
-const HEADING_TAG = /<h[1-6][\s>]/g;
-
-/** Heading markup to its title: tags stripped, references decoded, whitespace collapsed. */
-function headingTitle(markup: string): string {
-  const text = decodeCharacterReferences(markup.replace(HTML_TAG, ' ')).replace(/\s+/g, ' ').trim();
-  return text.length > OUTLINE_TITLE_MAX ? `${text.slice(0, OUTLINE_TITLE_MAX - 1)}…` : text;
-}
-
-/**
- * Section outline of a cleaned HTML body: each part, chapter, section,
- * subsection, subsubsection, paragraph, appendix, and bibliography heading, in
- * document order, with the offset of its `<hN` tag. `level` follows the tag
- * (h2 = 1), not the class — a paper with no `\section` renders its subsections
- * as `<h2>`. Past `OUTLINE_MAX_ENTRIES`, the deepest level is dropped whole until
- * the rest fit, and the dropped levels are returned. The shallowest level is
- * never dropped: when it alone passes the cap, its first `OUTLINE_MAX_ENTRIES`
- * entries are kept and `continuesAt` is the offset of the first one left out.
- * See issue #44.
- *
- * One forward pass. Each candidate `<h` is matched against a sticky opener
- * that stops at the next `<` or `>`, so no two candidates scan the same
- * characters, and the closer lookup is cached — a heading's closer is the first
- * `</h` after its content, which later headings reuse until they pass it — so
- * the scan stays linear in body length.
- */
-export function buildOutline(body: string): {
-  continuesAt?: number;
-  entries: OutlineEntry[];
-  omittedLevels: number[];
-} {
-  let entries: OutlineEntry[] = [];
-  let close = -1;
-  let pos = 0;
-  for (;;) {
-    pos = body.indexOf('<h', pos);
-    if (pos === -1) break;
-    HEADING_OPENER.lastIndex = pos;
-    const opener = HEADING_OPENER.exec(body);
-    if (!opener?.[1] || !OUTLINE_HEADING_CLASS.test(opener[2] ?? '')) {
-      pos += 2;
-      continue;
-    }
-    const contentStart = pos + opener[0].length;
-    if (close < contentStart) {
-      close = body.indexOf('</h', contentStart);
-      if (close === -1) break; // nothing after this point closes a heading
-    }
-    // A heading whose span holds another heading tag never closed; that one takes the closer.
-    HEADING_TAG.lastIndex = contentStart;
-    const nextOpener = HEADING_TAG.exec(body)?.index ?? -1;
-    if (
-      close - contentStart <= HEADING_SOURCE_MAX &&
-      (nextOpener === -1 || nextOpener > close) &&
-      body.startsWith(`</h${opener[1]}>`, close)
-    ) {
-      entries.push({
-        level: Number(opener[1]) - 1,
-        title: headingTitle(body.slice(contentStart, close)),
-        start: pos,
-      });
-    }
-    if (nextOpener === -1) break;
-    pos = nextOpener;
-  }
-
-  const omittedLevels: number[] = [];
-  const shallowest = Math.min(...entries.map((entry) => entry.level));
-  while (entries.length > OUTLINE_MAX_ENTRIES) {
-    const deepest = entries.reduce((max, entry) => Math.max(max, entry.level), 0);
-    const firstLeftOut = entries[OUTLINE_MAX_ENTRIES];
-    if (deepest === shallowest && firstLeftOut) {
-      return {
-        entries: entries.slice(0, OUTLINE_MAX_ENTRIES),
-        omittedLevels,
-        continuesAt: firstLeftOut.start,
-      };
-    }
-    omittedLevels.push(deepest);
-    entries = entries.filter((entry) => entry.level < deepest);
-  }
-  return { entries, omittedLevels };
-}
-
-function stripVersion(id: string): string {
-  return id.replace(/v\d+$/, '');
 }
 
 /**
@@ -930,13 +469,6 @@ function extractPaperId(idUrl: string): string {
 }
 
 /**
- * An instant as the arXiv API writes it, `YYYY-MM-DDTHH:MM:SSZ`. The mirror
- * stores `toISOString()` output (`.000Z`), which its date-window bounds compare
- * against; arXiv's dates carry whole seconds, so only the empty fraction goes.
- */
-const apiInstant = (stored: string) => stored.replace(/\.000Z$/, 'Z');
-
-/**
  * Convert a mirror `PaperRow` to the canonical `PaperMetadata` shape, reading
  * as the live API returns the same paper (issue #89). The mirror stores the
  * latest version only — the returned `id` reflects that. The stored author
@@ -970,6 +502,12 @@ function rowToMetadata(row: PaperRow): PaperMetadata {
     // whichever revision is current, contradicting the `id` beside it. See #34.
     abstract_url: `https://arxiv.org/abs/${versionedId}`,
   };
+}
+
+/** A mirror row, and the provenance of metadata built from it. */
+interface StoredPaper {
+  provenance: MirrorProvenance;
+  row: PaperRow;
 }
 
 /**
@@ -1067,10 +605,10 @@ function reportMirrorOpenFailed(ctx: Context, err: unknown): void {
 }
 
 /**
- * Open the mirror store lazily and verify it has usable data. Returns the store
- * and its path when the mirror is enabled and a full harvest has ever
- * completed; otherwise returns undefined so the caller falls through to the
- * live API.
+ * Open the mirror store lazily and verify it has usable data. Returns the store,
+ * its path, and when its last completed harvest ended when the mirror is enabled
+ * and a full harvest has ever completed; otherwise returns undefined so the
+ * caller falls through to the live API.
  *
  * The open is query-only and never writes (issue #55). A file it cannot serve —
  * missing, with no recorded schema, or on an older schema version — is not
@@ -1116,7 +654,7 @@ async function tryReadyMirror(
       });
       return;
     }
-    return { path: config.mirrorPath, store };
+    return { harvestedAt: state.completed_at, path: config.mirrorPath, store };
   } catch (err) {
     reportMirrorOpenFailed(ctx, err);
     return;
@@ -1305,6 +843,10 @@ export class ArxivService {
     }
 
     this.assertValidDateWindow(options);
+    if (query !== undefined) {
+      this.assertValidDateRanges(query);
+      this.assertNoLeadingWildcard(query);
+    }
 
     // Built before the path split so the mirror echoes the same string the live
     // API would have received — one definition of "what was actually searched".
@@ -1371,6 +913,7 @@ export class ArxivService {
             papers: feed.entries,
             effective_query: searchQuery,
             result_limit: ARXIV_API_RESULT_LIMIT,
+            metadata_source: 'arxiv_api' as const,
           };
         },
         {
@@ -1402,15 +945,14 @@ export class ArxivService {
       ctx.log.warning('Live API failed on recency bypass; answered from mirror', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return mirrored;
+      return { ...mirrored, mirror_fallback: true };
     }
   }
 
   /**
    * Reject a submitted-date window the caller could not have meant: a bound that
-   * is not a real UTC calendar date, or a range that starts after it ends. Both
-   * would otherwise reach arXiv as a syntactically valid clause that silently
-   * matches nothing.
+   * is not a real UTC calendar date, which arXiv answers with HTTP 500, or a
+   * range that starts after it ends, which silently matches nothing.
    */
   private assertValidDateWindow(options: SearchOptions): void {
     const bounds = [
@@ -1442,6 +984,54 @@ export class ArxivService {
         },
       );
     }
+  }
+
+  /**
+   * The same rejection for a `submittedDate:` or `lastUpdatedDate:` range
+   * written in the query, wherever it sits. arXiv answers HTTP 500 to a range
+   * holding a date that does not exist, which reads as an outage, and the mirror
+   * would compare the stamp as text and return a plausible count (issue #132).
+   */
+  private assertValidDateRanges(query: string): void {
+    for (const { field, from, to } of dateRangeOperands(query)) {
+      const range = `${field}:[${from} TO ${to}]`;
+      const unreadable = [from, to].find((stamp) => !isReadableStamp(stamp));
+      if (unreadable !== undefined) {
+        const openEnd =
+          from === '*' || to === '*'
+            ? ` For an open end, write ${SUBMITTED_DATE_FLOOR} as the first bound or ${SUBMITTED_DATE_CEILING} as the second.`
+            : '';
+        throw validationError(
+          `'${unreadable}' in ${range} is not a date arXiv can read. Write each bound as YYYYMMDDHHMM in UTC, with a day that exists, hour 00-23, and minute 00-59, e.g. ${field}:[202401010000 TO 202401312359].${openEnd}`,
+          { range, bound: unreadable, reason: 'invalid_date_range' },
+        );
+      }
+      if (startsAfterEnd(from, to)) {
+        throw validationError(
+          `${range} starts after it ends. Put the earlier bound first: ${field}:[${to} TO ${from}].`,
+          { range, bound: from, reason: 'invalid_date_range' },
+        );
+      }
+    }
+  }
+
+  /**
+   * Reject a term that starts with `*` or `?`. arXiv answers one with HTTP 500
+   * every time, which would be retried and reported as an outage (issue #140).
+   */
+  private assertNoLeadingWildcard(query: string): void {
+    const found = leadingWildcard(query);
+    if (!found) return;
+    const { field, term, value } = found;
+    const before = 'at least one letter or digit before the wildcard';
+    let fix = `Put ${before}, as in ti:transform*.`;
+    if (field === 'doi') {
+      fix = 'Give the DOI from its start, as in doi:10.1103/PhysRevD.50.4079.';
+    } else if (/^[*?]+$/.test(value)) fix = `Remove it, or put ${before}.`;
+    throw invalidRequest(
+      `arXiv cannot search '${term}': it starts with a * or ? wildcard. ${fix}`,
+      { term, reason: 'invalid_request' },
+    );
   }
 
   /**
@@ -1483,7 +1073,7 @@ export class ArxivService {
     effectiveQuery: string,
     options: SearchOptions,
     ctx: Context,
-  ): Promise<SearchResult | undefined> {
+  ): Promise<(SearchPage & MirrorProvenance) | undefined> {
     const categoryGroups = [
       ...translated.categoryGroups,
       options.category ? categorySubtree(options.category) : [],
@@ -1575,13 +1165,110 @@ export class ArxivService {
       start: offset,
       papers: papers.map(rowToMetadata),
       effective_query: effectiveQuery,
+      metadata_source: 'mirror',
+      mirror_harvested_at: mirror.harvestedAt,
     };
   }
 
   /** Get full metadata for one or more papers by arXiv ID. */
   async getPapers(ids: string[], ctx: Context): Promise<PaperLookupResult> {
+    const { result } = await this.lookUpPapers(ids, ctx);
+    return result;
+  }
+
+  /**
+   * {@link getPapers}, then the dated versions of each distinct paper `ids` name
+   * (`historyTargets` says which), one OAI-PMH request per paper in the queue
+   * every arXiv API request waits in. The mirror stores only each paper's latest
+   * version, so the requests go out whether or not it is enabled.
+   *
+   * The whole call runs on one deadline (`ARXIV_READ_TIMEOUT_MS`), since it
+   * chains the lookup, its retry, and a spaced request per paper behind whatever
+   * other callers have queued. The histories start only once the lookup has
+   * settled, and a history the deadline or arXiv stops comes back
+   * `history_unavailable` beside the papers already found. See issue #139.
+   */
+  async getPapersWithVersions(ids: string[], ctx: Context): Promise<PaperLookupResult> {
+    const deadline = startDeadline(
+      'Looking up arXiv papers',
+      { ids },
+      getServerConfig().readTimeoutMs,
+    );
+    const { result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
+    const histories = await this.fetchVersionHistories(
+      historyTargets(ids, result),
+      isArxivRefusal(liveFailure),
+      ctx,
+      deadline,
+    );
+    return { ...result, ...(histories.length > 0 ? { version_history: histories } : {}) };
+  }
+
+  /**
+   * Read each target's version record, one request at a time, so other callers'
+   * requests take their turns in between. A record that cannot be read leaves
+   * its paper `history_unavailable`, with no retry: the papers are already
+   * found, and a later call can read it. Once arXiv throttles, hangs, or refuses
+   * (`refused` when it already did during the lookup), or the deadline passes,
+   * the rest are not sent. A paper arXiv has no record of gets no entry unless
+   * the lookup found it. A cancelled call fails as cancelled.
+   */
+  private async fetchVersionHistories(
+    targets: readonly HistoryTarget[],
+    refused: boolean,
+    ctx: Context,
+    deadline: ReadDeadline,
+  ): Promise<VersionHistory[]> {
+    const { mirrorOaiBaseUrl } = getServerConfig();
+    const histories: VersionHistory[] = [];
+    let stopped = refused;
+    for (const { id, known } of targets) {
+      if (stopped) {
+        histories.push(historyUnavailable(id));
+        continue;
+      }
+      try {
+        const url = versionRecordUrl(mirrorOaiBaseUrl, id);
+        histories.push(readVersionRecord(id, await this.fetchApi(url, ctx, deadline, ARXIV_OAI)));
+      } catch (err) {
+        if (ctx.signal.aborted) throw ctx.signal.reason;
+        if (isNoSuchRecord(err) && !known) continue;
+        stopped = deadline.signal.aborted || isArxivRefusal(err);
+        ctx.log.warning('Version history unavailable', {
+          paperId: id,
+          error: err instanceof Error ? err.message : String(err),
+          stopped,
+        });
+        histories.push(historyUnavailable(id));
+      }
+    }
+    ctx.signal.throwIfAborted();
+    return histories;
+  }
+
+  /**
+   * The lookup behind {@link getPapers}: the mirror's rows when it is ready, the
+   * live API for the rest. `liveFailure` is the outage that left some of a
+   * mirror-served batch as `live_lookup_failed`. With a `deadline`, every live
+   * request and wait draws on it.
+   */
+  private async lookUpPapers(
+    ids: string[],
+    ctx: Context,
+    deadline?: ReadDeadline,
+  ): Promise<{ liveFailure?: McpError; result: PaperLookupResult }> {
+    const lookUpLive = async (wanted: string[]) => {
+      try {
+        return await this.fetchLivePapers(wanted, ctx, deadline);
+      } catch (err) {
+        // A wait for the API queue or a retry ends with the deadline's own reason.
+        throw deadline && err === deadline.signal.reason
+          ? deadline.exceeded('its arXiv API lookup had not finished')
+          : err;
+      }
+    };
     const ready = await tryReadyMirror(ctx, this.options.onMirrorSchemaOutdated);
-    if (!ready) return this.fetchLivePapers(ids, ctx);
+    if (!ready) return { result: await lookUpLive(ids) };
 
     const config = getServerConfig();
     // The mirror is keyed by base ID and stores the latest version only, so the
@@ -1597,26 +1284,30 @@ export class ArxivService {
       // mirror that cannot answer.
       if (!isDriverError(err)) throw err;
       ctx.log.warning('Mirror lookup failed; using live API', { error: err.message });
-      return this.fetchLivePapers(ids, ctx);
+      return { result: await lookUpLive(ids) };
     }
     const slots = resolveRequestedIds(ids, rows.map(rowToMetadata), (p) => p.id);
+    // Taken before the live lookup below fills the empty slots.
+    const mirrorIds = [...new Set(slots.flatMap((p) => (p ? [p.id] : [])))];
 
     const missingIndices = slots.flatMap((p, i) => (p === undefined ? [i] : []));
     // A live miss keeps the reason the live lookup gave it: the mirror's view
     // of an ID it could not serve says nothing about why arXiv did not.
     let liveMisses = new Map<string, PaperLookupMiss>();
+    let liveFailure: McpError | undefined;
     if (missingIndices.length > 0 && config.mirrorFallbackLive) {
       const missing = missingIndices.map((i) => ids[i] ?? '');
       ctx.log.info('Mirror miss; falling back to live', { missing });
       let live: PaperLookupResult;
       try {
-        live = await this.fetchLivePapers(missing, ctx);
+        live = await lookUpLive(missing);
       } catch (err) {
         // An outage on the live patch-up leaves the mirror's answers standing
         // and names the IDs it left unanswered. A cancelled call, a lookup arXiv
         // rejected, and a call the mirror answered none of still fail. See #67.
         if (ctx.signal.aborted) throw ctx.signal.reason;
         if (!isLiveOutage(err) || missing.length === ids.length) throw err;
+        liveFailure = err;
         ctx.log.warning('Live fallback failed; returning the papers the mirror served', {
           missing,
           error: err.message,
@@ -1638,8 +1329,14 @@ export class ArxivService {
       slots[i] === undefined ? [liveMisses.get(id) ?? describeLookupMiss(id, rows)] : [],
     );
     return {
-      papers,
-      ...(notFound.length > 0 ? { not_found: notFound } : {}),
+      result: {
+        papers,
+        ...(mirrorIds.length > 0 && {
+          from_mirror: { harvested_at: ready.harvestedAt, ids: mirrorIds },
+        }),
+        ...(notFound.length > 0 ? { not_found: notFound } : {}),
+      },
+      ...(liveFailure && { liveFailure }),
     };
   }
 
@@ -1655,8 +1352,8 @@ export class ArxivService {
    * returns. Every other failure keeps the one identical retry, so a lookup
    * sends at most two requests. See issue #53.
    *
-   * A read passes its `deadline`, which the requests and the wait between them
-   * draw on.
+   * A read, and a lookup that reads version histories after it, passes its
+   * `deadline`, which the requests and the wait between them draw on.
    */
   private async fetchLivePapers(
     ids: string[],
@@ -1763,7 +1460,7 @@ export class ArxivService {
     ctx: Context,
   ): Promise<PaperContent> {
     const deadline = startReadDeadline(paperId, getServerConfig().readTimeoutMs);
-    const { paper, fromMirror } = await this.readMetadata(paperId, ctx, deadline);
+    const { paper, provenance } = await this.readMetadata(paperId, ctx, deadline);
 
     // Body fetch with its own retry (2s base delay for heavier pages).
     // Same fail-fast-on-rate-limit policy as API calls — see isArxivTransient.
@@ -1803,7 +1500,11 @@ export class ArxivService {
     // last refresh. See issues #63, #79.
     const revisionUnconfirmed =
       source === 'ar5iv' &&
-      !(!fromMirror && parseVersion(paperId) === undefined && parseVersion(paper.id) === 1);
+      !(
+        provenance.metadata_source === 'arxiv_api' &&
+        parseVersion(paperId) === undefined &&
+        parseVersion(paper.id) === 1
+      );
     const metadata = {
       paper_id: paper.id,
       title: paper.title,
@@ -1813,6 +1514,7 @@ export class ArxivService {
       body_characters: bodyCharacters,
       pdf_url: paper.pdf_url,
       abstract_url: paper.abstract_url,
+      ...provenance,
       ...(revisionUnconfirmed ? { revision_unconfirmed: true as const } : {}),
     };
     if (options.find !== undefined) {
@@ -1852,8 +1554,10 @@ export class ArxivService {
   }
 
   /**
-   * The metadata a read fetches its body for, and whether the mirror supplied
-   * it. The mirror stores one version per paper, the latest as of its last
+   * The metadata a read fetches its body for, and where it came from: a mirror
+   * row that answers in place of a live lookup, at the cap or on its failure, is
+   * marked `mirror_fallback`, and one that answers with no lookup sent is not.
+   * The mirror stores one version per paper, the latest as of its last
    * refresh, so the live lookup goes first for every read but a pin of that
    * version.
    *
@@ -1883,11 +1587,11 @@ export class ArxivService {
     paperId: string,
     ctx: Context,
     deadline: ReadDeadline,
-  ): Promise<{ fromMirror: boolean; paper: PaperMetadata }> {
+  ): Promise<{ paper: PaperMetadata; provenance: MetadataProvenance }> {
     const config = getServerConfig();
     const pinned = parseVersion(paperId) !== undefined;
     // A pin's first read, the cap, and the failure fallback share one mirror read.
-    let stored: Promise<PaperRow | undefined> | undefined;
+    let stored: Promise<StoredPaper | undefined> | undefined;
     const readStored = () => {
       stored ??= this.readMirrorRow(paperId, ctx);
       return stored;
@@ -1895,9 +1599,11 @@ export class ArxivService {
 
     if (pinned && config.mirrorEnabled) {
       if (ctx.signal.aborted) throw ctx.signal.reason;
-      const row = await readStored();
-      const paper = row && rowToMetadata(row);
-      if (paper?.id === paperId) return { paper, fromMirror: true };
+      const held = await readStored();
+      if (held) {
+        const paper = rowToMetadata(held.row);
+        if (paper.id === paperId) return { paper, provenance: held.provenance };
+      }
     }
 
     const withdraw = new AbortController();
@@ -1919,8 +1625,8 @@ export class ArxivService {
       ]);
       clearTimeout(cap);
       if (capReached && !ctx.signal.aborted && !deadline.signal.aborted) {
-        const row = await readStored();
-        if (row) {
+        const held = await readStored();
+        if (held) {
           withdraw.abort();
           ctx.log.info(
             'Live API lookup still pending; answering readContent metadata from mirror',
@@ -1929,7 +1635,10 @@ export class ArxivService {
               apiTimeoutMs: config.apiTimeoutMs,
             },
           );
-          return { paper: rowToMetadata(row), fromMirror: true };
+          return {
+            paper: rowToMetadata(held.row),
+            provenance: { ...held.provenance, mirror_fallback: true },
+          };
         }
       }
     }
@@ -1948,11 +1657,12 @@ export class ArxivService {
           ? deadline.exceeded('its arXiv API lookup had not finished')
           : err;
       }
-      const row = await readStored();
+      const held = await readStored();
       // A paper the mirror does not hold says nothing about arXiv: the live
       // failure stands, as it does with no mirror, rather than reading as an
       // ID that does not exist. So does a mirror read that failed. See #68, #76.
-      if (!row) throw err;
+      if (!held) throw err;
+      const { row, provenance } = held;
       ctx.log.warning('Live API failed for readContent metadata; falling back to mirror', {
         paperId,
         error: err instanceof Error ? err.message : String(err),
@@ -1974,11 +1684,11 @@ export class ArxivService {
           { cause: err },
         );
       }
-      return { paper: match, fromMirror: true };
+      return { paper: match, provenance: { ...provenance, mirror_fallback: true } };
     }
 
     const [paper] = result.papers;
-    if (paper) return { paper, fromMirror: false };
+    if (paper) return { paper, provenance: { metadata_source: 'arxiv_api' } };
     // The version exists upstream, so `no_match` would have the caller doubt
     // a valid ID. Name the version that can be read instead. See issue #53.
     const liveMiss = result.not_found?.[0];
@@ -1992,16 +1702,23 @@ export class ArxivService {
   }
 
   /**
-   * The ready mirror's row for `paperId`, or `undefined` when there is none. A
-   * read the SQLite driver fails (a corrupt page, an I/O error) is logged and
-   * counts as a miss, so the read keeps its live lookup's outcome and the store's
-   * error never reaches the caller. See issue #76.
+   * The ready mirror's row for `paperId` with the provenance of an answer built
+   * from it, or `undefined` when there is none. A read the SQLite driver fails (a
+   * corrupt page, an I/O error) is logged and counts as a miss, so the read keeps
+   * its live lookup's outcome and the store's error never reaches the caller. See
+   * issue #76.
    */
-  private async readMirrorRow(paperId: string, ctx: Context): Promise<PaperRow | undefined> {
+  private async readMirrorRow(paperId: string, ctx: Context): Promise<StoredPaper | undefined> {
     const ready = await tryReadyMirror(ctx, this.options.onMirrorSchemaOutdated);
     if (!ready) return;
     try {
-      return ready.store.getPapersByIds([stripVersion(paperId)])[0];
+      const [row] = ready.store.getPapersByIds([stripVersion(paperId)]);
+      return (
+        row && {
+          provenance: { metadata_source: 'mirror', mirror_harvested_at: ready.harvestedAt },
+          row,
+        }
+      );
     } catch (err) {
       if (!isDriverError(err)) throw err;
       ctx.log.warning('Mirror read failed for readContent metadata; using the live lookup', {
@@ -2016,17 +1733,23 @@ export class ArxivService {
   // Private — API fetching with rate limiting
   // -------------------------------------------------------------------------
 
-  private fetchApi(url: string, ctx: Context, deadline?: ReadDeadline): Promise<string> {
+  private fetchApi(
+    url: string,
+    ctx: Context,
+    deadline?: ReadDeadline,
+    service: QueuedService = ARXIV_API,
+  ): Promise<string> {
+    const { accept, label } = service;
     return this.enqueueApiCall(callSignal(ctx, deadline), async () => {
       const config = getServerConfig();
-      const site = { label: 'arXiv API', timeoutMs: config.apiTimeoutMs, data: { url } };
+      const site = { label, timeoutMs: config.apiTimeoutMs, data: { url } };
 
       let response: Response;
       let text: string;
       try {
         response = await fetch(url, {
           signal: requestSignal(ctx, config.apiTimeoutMs, deadline),
-          headers: { 'user-agent': USER_AGENT, accept: 'application/atom+xml, application/xml' },
+          headers: { 'user-agent': USER_AGENT, accept },
         });
         // The request's timeout covers the body, which can stall after the headers.
         text = await response.text();
@@ -2048,14 +1771,17 @@ export class ArxivService {
         // 403: arXiv refusing this server, whatever the input — ServiceUnavailable
         // `access_denied`, never replayed within the call (#124).
         // Other 4xx: InvalidRequest — permanent client error, no retry.
-        if (response.status >= 500 && response.status < 600) {
-          throw serviceUnavailable(`arXiv API returned HTTP ${response.status}`, {
+        const retryAfter = response.headers.get('retry-after');
+        // OAI-PMH's own flow control is a 503 naming its Retry-After.
+        const isOaiThrottle =
+          service === ARXIV_OAI && response.status === 503 && retryAfter !== null;
+        if (response.status >= 500 && response.status < 600 && !isOaiThrottle) {
+          throw serviceUnavailable(`${label} returned HTTP ${response.status}`, {
             url,
             status: response.status,
           });
         }
-        if (response.status === 429) {
-          const retryAfter = response.headers.get('retry-after');
+        if (response.status === 429 || isOaiThrottle) {
           const parsedMs = retryAfter !== null ? parseRetryAfter(retryAfter) : null;
           const cooldownAppliedMs = this.recordRateLimit(parsedMs ?? undefined);
           throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
@@ -2074,7 +1800,7 @@ export class ArxivService {
             { url, status: response.status, reason: 'access_denied' },
           );
         }
-        throw invalidRequest(`arXiv API returned HTTP ${response.status}`, {
+        throw invalidRequest(`${label} returned HTTP ${response.status}`, {
           url,
           status: response.status,
           reason: 'invalid_request',
@@ -2088,7 +1814,7 @@ export class ArxivService {
       // ahead of the content-type branch because an empty XML-typed body is the
       // same failure. See issue #30.
       if (text.trim() === '') {
-        throw serviceUnavailable('arXiv API returned an empty response', {
+        throw serviceUnavailable(`${label} returned an empty response`, {
           url,
           status: response.status,
           contentType,
@@ -2115,15 +1841,16 @@ export class ArxivService {
         // A non-empty body under an unexpected content-type indicates an
         // upstream behavior change or proxy interference — non-transient, so
         // withRetry doesn't waste cycles on a body that won't change.
-        throw serializationError(`arXiv API returned unexpected content-type: ${contentType}`, {
+        throw serializationError(`${label} returned unexpected content-type: ${contentType}`, {
           url,
           contentType,
         });
       }
 
       // Successful response — clear any active backoff so the next rate-limit
-      // event (if it ever recurs) starts from the 5s base again.
-      this.consecutiveRateLimits = 0;
+      // event (if it ever recurs) starts from the 5s base again. The OAI host
+      // answering says nothing about a throttle on the API host.
+      if (service === ARXIV_API) this.consecutiveRateLimits = 0;
       return text;
     });
   }
@@ -2153,7 +1880,7 @@ export class ArxivService {
   /**
    * Serializes API requests with a delay between each to respect arXiv's
    * 3-second crawl policy. A queued request whose `signal` aborts — cancelled,
-   * or its read out of time — fails at once rather than at its turn, and its
+   * or its call out of time — fails at once rather than at its turn, and its
    * turn is skipped: a cancelled request shouldn't consume a 3s slot. Honors any
    * server-side cooldown set by `applyCooldown` so a `Retry-After` from arXiv
    * propagates to every subsequent queued caller, not just the one that hit

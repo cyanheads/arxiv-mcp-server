@@ -274,12 +274,18 @@ describe('arxivGetMetadata input validation', () => {
     expect(() => arxivGetMetadata.input.parse({ paper_ids: [] })).toThrow();
   });
 
-  // Issues #51, #120: the schema ceiling is 100, and every ID under it is
-  // looked up in one call.
-  it('accepts up to 100 IDs and rejects 101', () => {
-    const ids = Array.from({ length: 101 }, (_, i) => `2401.${String(i).padStart(5, '0')}`);
-    expect(() => arxivGetMetadata.input.parse({ paper_ids: ids.slice(0, 100) })).not.toThrow();
-    expect(() => arxivGetMetadata.input.parse({ paper_ids: ids })).toThrow();
+  // Issue #137: a call looks up the first 100 distinct IDs and returns the rest,
+  // so the schema takes a list longer than one call serves, up to 1,000.
+  it('accepts 101 and 1,000 IDs and rejects 1,001', () => {
+    const ids = Array.from({ length: 1001 }, (_, i) => `2401.${String(i).padStart(5, '0')}`);
+    for (const count of [100, 101, 1000]) {
+      const input = arxivGetMetadata.input.parse({ paper_ids: ids.slice(0, count) });
+      expect(input.paper_ids).toEqual(ids.slice(0, count));
+    }
+    const over = arxivGetMetadata.input.safeParse({ paper_ids: ids });
+    expect(over.error?.issues.map(({ code, path }) => ({ code, path }))).toEqual([
+      { code: 'too_big', path: ['paper_ids'] },
+    ]);
   });
 
   it('accepts exactly 10 IDs', () => {

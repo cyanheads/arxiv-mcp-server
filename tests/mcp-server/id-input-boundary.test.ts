@@ -11,7 +11,11 @@
 import { readFileSync } from 'node:fs';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { paperResource } from '@/mcp-server/resources/definitions/paper.resource.js';
 import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
@@ -33,6 +37,7 @@ const config = vi.hoisted(() => ({
   mirrorFallbackLive: true,
   mirrorRecentDaysLive: 0,
   acceptDoiAndAr5ivIds: true,
+  clampLimits: true,
 }));
 
 vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => config }));
@@ -270,6 +275,14 @@ describe('every ID surface normalizes one-reading spellings before the lookup (#
     ['HEP-TH/9901001', 'hep-th/9901001'],
     ['https://arxiv.org/abs/1706.03762', '1706.03762'],
     ['https://arxiv.org/pdf/1706.03762v7.pdf', '1706.03762v7'],
+    // A prefix without its colon, and the citations arXiv prints (#141).
+    ['arXiv 1706.03762', '1706.03762'],
+    ['arxiv 1706.03762v7', '1706.03762v7'],
+    ['arXiv hep-th/9901001', 'hep-th/9901001'],
+    ['arXiv:1706.03762 [cs.CL]', '1706.03762'],
+    ['arXiv:1501.00001v1 [hep-th] 1 Jan 2015', '1501.00001v1'],
+    ['arXiv:math/9901001v1 [math.GT] 1 Jan 1999', 'math/9901001v1'],
+    ['arXiv:hep-th/9901001v2 10 May 1999', 'hep-th/9901001v2'],
   ];
 
   for (const [input, canonical] of spellings) {
@@ -384,10 +397,15 @@ describe('every ID surface reads an arXiv DOI or an ar5iv URL as its arXiv ID (#
     for (const text of on) {
       expect(text).toContain('"10.48550/arXiv.2401.12345"');
       expect(text).toContain('ar5iv.labs.arxiv.org');
+      // Each input lists the forms in the words its invalid_id message uses.
+      expect(text).toContain(paperIdForms());
+      expect(text).toContain('versions count from v1');
+      expect(text).toContain('"arXiv:2401.12345v2 [cs.CL] 1 Jan 2024"');
     }
     config.acceptDoiAndAr5ivIds = false;
     const off = described();
     for (const text of off) {
+      expect(text).toContain(paperIdForms());
       expect(text).toContain('"hep-th/9901001"');
       expect(text).not.toContain('10.48550');
       expect(text).not.toContain('ar5iv');
@@ -445,6 +463,16 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
     '9999.99999',
     '2400.00001',
     'hep-th/9913001',
+    // Papers and versions are counted from 1 (#135).
+    'hep-th/9901000',
+    'hep-th/9901001v0',
+    'https://arxiv.org/abs/1706.03762v0',
+    '10.48550/arXiv.2401.00000',
+    // Only arXiv's own class and date may follow an ID, and neither a URL (#141).
+    'arXiv1706.03762',
+    'biorxiv 1706.03762',
+    'arXiv:1706.03762 attention',
+    'https://arxiv.org/abs/1706.03762 [cs.CL]',
     // A versioned arXiv DOI is no registered DOI; nor is another DOI, ar5iv path, or host (#122).
     '10.48550/arXiv.1706.03762v7',
     '10.48550/arXiv.2400.00001',
@@ -495,6 +523,25 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
     ]);
     expect(textOf(result)).toContain('biorxiv:10.64898/2026.07.22.740050 (invalid_id)');
     expect(idLists()).toEqual(['1706.03762']);
+  });
+
+  it('a batch looks up the real versions of a paper and reports version zero, a padded version, and sequence zero (#135)', async () => {
+    serveArxiv();
+    const result = await runToolContract(arxivGetMetadata, {
+      paper_ids: ['1706.03762v0', '1706.03762v01', '1706.03762v1', '2401.00000', '1706.03762v7'],
+    });
+    const output = arxivGetMetadata.output.parse(result.structuredContent) as MetadataOutput;
+    expect(output.papers.map((paper) => paper.id)).toEqual(['1706.03762v1', '1706.03762v7']);
+    expect(output.not_found?.map((miss) => [miss.id, miss.reason])).toEqual([
+      ['1706.03762v0', 'invalid_id'],
+      ['1706.03762v01', 'invalid_id'],
+      ['2401.00000', 'invalid_id'],
+    ]);
+    expect(output.not_found?.[0]?.detail).toContain('versions count from v1');
+    const text = readCommonMarkText(textOf(result));
+    expect(text).toContain('1706.03762v0 (invalid_id): Not an arXiv ID.');
+    expect(text).toContain('versions count from v1');
+    expect(idLists()).toEqual(['1706.03762v1,1706.03762v7']);
   });
 
   it('keeps not_found in input order across malformed IDs and arXiv misses', async () => {
@@ -580,6 +627,9 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
       ['\n2401.12345', '2401.12345'],
       [' arXiv:1706.03762v7 \r\n', '1706.03762v7'],
       ['\u20282401.12345\u2029', '2401.12345'],
+      // A citation's bracketed class and its date read as no list (#141).
+      ['arXiv:1706.03762 [cs.CL]', '1706.03762'],
+      ['arXiv:1706.03762v7  [cs.CL]  2 Aug 2023\n', '1706.03762v7'],
     ];
     serveArxiv();
     for (const [input, canonical] of edges) {
@@ -648,13 +698,13 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
     expect(shape).toEqual({
       type: 'array',
       minItems: 1,
-      maxItems: 100,
+      maxItems: 1000,
       items: { type: 'string', minLength: 1 },
     });
-    expect(description).toEqual(expect.stringContaining('arXiv paper IDs, up to 100.'));
+    expect(description).toEqual(expect.stringContaining('arXiv paper IDs, up to 1000.'));
   });
 
-  it('advertises paper_ids as its one key, required, with no other key allowed', () => {
+  it('advertises paper_ids as its one required key, beside include_versions, with no other key allowed', () => {
     // The inputSchema tools/list carries; a key alias must not change it (#102).
     const schema = arxivGetMetadata.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
@@ -664,11 +714,16 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
       type: 'object',
       properties: {
         paper_ids: {
-          description: expect.stringContaining('arXiv paper IDs, up to 100.'),
+          description: expect.stringContaining('arXiv paper IDs, up to 1000.'),
           type: 'array',
           minItems: 1,
-          maxItems: 100,
+          maxItems: 1000,
           items: { type: 'string', minLength: 1 },
+        },
+        include_versions: {
+          description: expect.stringContaining('version_history'),
+          type: 'boolean',
+          default: false,
         },
       },
       required: ['paper_ids'],
@@ -818,35 +873,17 @@ describe('arxiv_get_metadata looks up every well-formed ID in one request (#51, 
     expect(textOf(result)).not.toContain('Remaining');
   });
 
-  it('a single remaining ID reads in the singular', () => {
-    const text = (
-      (arxivGetMetadata.format?.({
-        papers: [],
-        totalSucceeded: 0,
-        not_found: wellFormedIds(10).map((id) => ({ id, reason: 'not_in_arxiv' as const })),
-        remaining_ids: ['2401.99999'],
-      }) ?? [])[0] as { text: string }
-    ).text;
-    expect(text.split('\n')[0]).toBe(
-      'Found 0 of 10 papers. Looked up the first 100 distinct well-formed IDs; 1 more ID is listed under Remaining IDs below.',
-    );
-  });
-
-  it('100 IDs go out as one id_list request with no remaining_ids; 101 IDs are rejected before any fetch', async () => {
+  it('100 IDs go out as one id_list request with no remaining_ids', async () => {
     serveArxiv();
-    const ids = wellFormedIds(101);
-    const hundred = await runToolContract(arxivGetMetadata, { paper_ids: ids.slice(0, 100) });
+    const ids = wellFormedIds(100);
+    const hundred = await runToolContract(arxivGetMetadata, { paper_ids: ids });
     expect(hundred.isError, JSON.stringify(hundred)).not.toBe(true);
     const output = arxivGetMetadata.output.parse(hundred.structuredContent) as MetadataOutput;
     expect(output.papers).toHaveLength(100);
     expect(output.remaining_ids).toBeUndefined();
-    expect(idLists()).toEqual([ids.slice(0, 100).join(',')]);
+    expect(idLists()).toEqual([ids.join(',')]);
     expect(textOf(hundred).split('\n')[0]).toBe('Found 100 of 100 papers.');
-
-    const over = await runToolContract(arxivGetMetadata, { paper_ids: ids });
-    expect(over.isError).toBe(true);
-    expect(errorOf(over)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(textOf(hundred)).not.toContain('Remaining');
   });
 
   it('a malformed ID among them is reported invalid_id; the well-formed ones go out in one request', async () => {
@@ -867,7 +904,7 @@ describe('arxiv_get_metadata looks up every well-formed ID in one request (#51, 
   });
 
   it('returns the one paper found beside ten misses, all from one request', async () => {
-    const misses = Array.from({ length: 10 }, (_, i) => `hep-th/990100${i}`);
+    const misses = Array.from({ length: 10 }, (_, i) => `hep-th/99010${i + 10}`);
     serveArxiv(misses);
     const result = await runToolContract(arxivGetMetadata, {
       paper_ids: [...misses, '2401.00001'],
@@ -920,6 +957,207 @@ describe('arxiv_get_metadata looks up every well-formed ID in one request (#51, 
       ['bad one', 'invalid_id'],
       ['2401.00003', 'not_in_arxiv'],
     ]);
+  });
+});
+
+describe('arxiv_get_metadata looks up the first 100 distinct IDs and returns the rest (#137)', () => {
+  const COUNTER = 'arxiv.get_metadata.ids_left';
+
+  /** A call that must succeed, with its parsed output and its text. */
+  async function lookUp(paper_ids: string[]) {
+    const result = await runToolContract(arxivGetMetadata, { paper_ids });
+    expect(result.isError, JSON.stringify(result).slice(0, 2000)).not.toBe(true);
+    const output = arxivGetMetadata.output.parse(result.structuredContent) as MetadataOutput;
+    return { output, text: textOf(result), summary: textOf(result).split('\n')[0] };
+  }
+
+  /** The text line naming the IDs to send next, as `content[]` must carry `ids`. */
+  const remainingLine = (ids: string[]) =>
+    `Remaining IDs (not looked up; pass as paper_ids in the next call): ${JSON.stringify(ids)}`;
+
+  afterEach(() => {
+    config.clampLimits = true;
+  });
+
+  it('101 IDs: one request with the first 100, the last in remaining_ids on both surfaces', async () => {
+    serveArxiv();
+    const ids = wellFormedIds(101);
+    const { output, text, summary } = await lookUp(ids);
+
+    expect(idLists()).toEqual([ids.slice(0, 100).join(',')]);
+    expect(output.papers.map((paper) => paper.id)).toEqual(
+      ids.slice(0, 100).map((id) => `${id}v1`),
+    );
+    expect(output.not_found).toBeUndefined();
+    expect(output.remaining_ids).toEqual(['2401.00101']);
+    expect(summary).toBe(
+      'Found 100 of 100 papers. Looked up 100 distinct well-formed IDs; 1 more ID is listed under Remaining IDs below.',
+    );
+    expect(text).toContain(remainingLine(['2401.00101']));
+  });
+
+  it('1,000 IDs: one request, and ten calls on the remainder reach every ID in order', async () => {
+    serveArxiv();
+    const ids = wellFormedIds(1000);
+    const found: string[] = [];
+    let next: string[] | undefined = ids;
+    for (let call = 0; next && call < 11; call += 1) {
+      const { output }: { output: MetadataOutput } = await lookUp(next);
+      found.push(...output.papers.map((paper) => paper.id));
+      next = output.remaining_ids;
+    }
+
+    expect(idLists()).toHaveLength(10);
+    expect(found).toEqual(ids.map((id) => `${id}v1`));
+  });
+
+  it('150 entries that name 90 distinct IDs are all looked up, with no remaining_ids', async () => {
+    serveArxiv();
+    const ids = wellFormedIds(90);
+    const { output, text, summary } = await lookUp([
+      ...ids,
+      ...ids.slice(0, 60).map((id) => `https://arxiv.org/abs/${id}`),
+    ]);
+
+    expect(idLists()).toEqual([ids.join(',')]);
+    expect(output.papers).toHaveLength(90);
+    expect(output.remaining_ids).toBeUndefined();
+    expect(summary).toBe('Found 90 of 90 papers.');
+    expect(text).not.toContain('Remaining');
+  });
+
+  it('1,000 entries of one ID are one lookup', async () => {
+    serveArxiv();
+    const { output, summary } = await lookUp(Array.from({ length: 1000 }, () => '2401.00001'));
+
+    expect(idLists()).toEqual(['2401.00001']);
+    expect(output.papers.map((paper) => paper.id)).toEqual(['2401.00001v1']);
+    expect(output.remaining_ids).toBeUndefined();
+    expect(summary).toBe('Found 1 of 1 papers.');
+  });
+
+  it('a malformed ID in any position is invalid_id, spends no slot, and never remains; repeats and spellings of the rest collapse', async () => {
+    serveArxiv(['2401.00002']);
+    const ids = wellFormedIds(102);
+    const { output, summary } = await lookUp([
+      'bad first',
+      ids[0]!,
+      `arXiv:${ids[0]}`,
+      ...ids.slice(1, 50),
+      'bad middle',
+      ...ids.slice(50),
+      `https://arxiv.org/abs/${ids[101]}`,
+      'bad last',
+    ]);
+
+    expect(idLists()).toEqual([ids.slice(0, 100).join(',')]);
+    expect(output.papers).toHaveLength(99);
+    expect(output.not_found?.map((miss) => [miss.id, miss.reason])).toEqual([
+      ['bad first', 'invalid_id'],
+      ['2401.00002', 'not_in_arxiv'],
+      ['bad middle', 'invalid_id'],
+      ['bad last', 'invalid_id'],
+    ]);
+    expect(output.remaining_ids).toEqual(['2401.00101', '2401.00102']);
+    // 99 papers and one miss are the 100 looked up; the malformed ones are not.
+    expect(summary).toBe(
+      'Found 99 of 103 papers. Looked up 100 distinct well-formed IDs; 2 more IDs are listed under Remaining IDs below.',
+    );
+  });
+
+  it('an all-miss page with IDs left is a result that names them, not a no_match failure', async () => {
+    const ids = wellFormedIds(101);
+    serveArxiv(ids);
+    const { output, text, summary } = await lookUp(ids);
+
+    expect(output.papers).toEqual([]);
+    expect(output.not_found).toHaveLength(100);
+    expect(output.remaining_ids).toEqual(['2401.00101']);
+    expect(summary).toBe(
+      'Found 0 of 100 papers. Looked up 100 distinct well-formed IDs; 1 more ID is listed under Remaining IDs below.',
+    );
+    expect(text).toContain(remainingLine(['2401.00101']));
+  });
+
+  it('1,000 malformed entries fail invalid_id before any fetch, every one named', async () => {
+    const bad = Array.from({ length: 1000 }, (_, i) => `bad ${i}`);
+    const result = await runToolContract(arxivGetMetadata, { paper_ids: bad });
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_id', ids: bad },
+    });
+    expect(textOf(result)).toContain("'bad 0'");
+    expect(textOf(result)).toContain("'bad 999'");
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('1,001 entries fail with -32602 before any fetch, repeats included', async () => {
+    for (const paper_ids of [
+      wellFormedIds(1001),
+      Array.from({ length: 1001 }, () => '2401.00001'),
+    ]) {
+      const result = await runToolContract(arxivGetMetadata, { paper_ids });
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+      expect(textOf(result)).toContain('<=1000');
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('writes one info line and adds to a counter when IDs are left, and neither when none are', async () => {
+    serveArxiv();
+    const metrics = recordMetrics();
+    try {
+      const run = async (count: number) => {
+        const ctx = createMockContext({ errors: arxivGetMetadata.errors! }) as Parameters<
+          typeof arxivGetMetadata.handler
+        >[1];
+        const input = arxivGetMetadata.input.parse({ paper_ids: wellFormedIds(count) });
+        await arxivGetMetadata.handler(input, ctx);
+        return (ctx.log as unknown as MockContextLogger).calls.filter((call) =>
+          call.msg.includes('left for the next call'),
+        );
+      };
+
+      expect(await run(100)).toEqual([]);
+      expect(metrics.adds(COUNTER)).toEqual([]);
+      expect(await run(103)).toEqual([
+        expect.objectContaining({
+          level: 'info',
+          data: expect.objectContaining({ lookedUp: 100, remaining: 3 }),
+        }),
+      ]);
+      expect(metrics.adds(COUNTER)).toEqual([
+        { value: 1, attributes: { include_versions: false } },
+      ]);
+    } finally {
+      metrics.restore();
+    }
+  });
+
+  it('with ARXIV_CLAMP_LIMITS=false, advertises 100 and rejects 101 with -32602 before any fetch', async () => {
+    config.clampLimits = false;
+    serveArxiv();
+    const paperIds = arxivGetMetadata.input['~standard'].jsonSchema.input({
+      target: 'draft-2020-12',
+    }) as { properties: { paper_ids: { description: string; maxItems: number } } };
+    expect(paperIds.properties.paper_ids).toMatchObject({ type: 'array', minItems: 1 });
+    expect(paperIds.properties.paper_ids.maxItems).toBe(100);
+    expect(paperIds.properties.paper_ids.description).toContain('arXiv paper IDs, up to 100.');
+    expect(paperIds.properties.paper_ids.description).not.toContain('first 100');
+
+    const over = await runToolContract(arxivGetMetadata, { paper_ids: wellFormedIds(101) });
+    expect(over.isError).toBe(true);
+    expect(errorOf(over)).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    expect(textOf(over)).toContain('<=100');
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    const { output, summary } = await lookUp(wellFormedIds(100));
+    expect(output.papers).toHaveLength(100);
+    expect(output.remaining_ids).toBeUndefined();
+    expect(summary).toBe('Found 100 of 100 papers.');
   });
 });
 
@@ -1106,9 +1344,9 @@ describe('a well-formed ID arXiv has no paper for is never told to check its for
 const SEARCH_ROUTE = 'To find a paper by title, author, or topic, search with arxiv_search_papers.';
 
 describe('invalid_id sends a title, author, or query to arxiv_search_papers on all three surfaces (#104)', () => {
-  const metadataRecovery = `Send IDs like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); an arXiv: prefix or an arxiv.org abs, pdf, or html URL also works. ${SEARCH_ROUTE}`;
-  const readRecovery = `Send an ID like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); an arXiv: prefix or an arxiv.org abs, pdf, or html URL also works. ${SEARCH_ROUTE}`;
-  const resourceRecovery = `Read the URI with an ID like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it; percent-encode the slash). ${SEARCH_ROUTE}`;
+  const metadataRecovery = `Send IDs like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); a citation like "arXiv:2401.12345v2 [cs.CL] 1 Jan 2024" or an arxiv.org abs, pdf, or html URL also works. ${SEARCH_ROUTE}`;
+  const readRecovery = `Send an ID like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); a citation like "arXiv:2401.12345v2 [cs.CL] 1 Jan 2024" or an arxiv.org abs, pdf, or html URL also works. ${SEARCH_ROUTE}`;
+  const resourceRecovery = `Read the URI with an ID like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it; percent-encode the slash). ${SEARCH_ROUTE}`;
 
   it('declares the accepted forms, then the search route, as each invalid_id recovery', () => {
     const recoveryOf = (errors: readonly { reason: string; recovery: string }[] | undefined) =>
@@ -1166,8 +1404,9 @@ describe('every reason but no_match and invalid_id keeps its recovery wording on
       {
         version_unavailable:
           'Request the version named in the error detail, or drop the version suffix to get the latest.',
+        // This tool alone can date a version it cannot serve (#139).
         version_not_served:
-          'Request the latest version each not_found detail names, or drop the version suffix; a version whose detail says to request it alone may be served that way.',
+          'Request the latest version each not_found detail names, or drop the version suffix; a version whose detail says to request it alone may be served that way. For the date each version was submitted, call with include_versions: true.',
         invalid_request: 'Verify the ID format (e.g., "2401.12345" or "2401.12345v2") and retry.',
       },
     ],

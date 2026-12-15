@@ -66,6 +66,56 @@ describe('normalizePaperId', () => {
     }
   });
 
+  it('counts versions from v1 with no leading zero, in every spelling (#135)', () => {
+    for (const id of ['1706.03762v1', '1706.03762v10', '1706.03762v100', 'hep-th/9901001v3']) {
+      expect(normalizePaperId(id), id).toBe(id);
+    }
+    for (const raw of [
+      '1706.03762v0',
+      '1706.03762v00',
+      '1706.03762v01',
+      '1706.03762v007',
+      '1706.03762V0',
+      'hep-th/9901001v0',
+      'math.GT/0309136v01',
+      'arXiv:1706.03762v0',
+      'https://arxiv.org/abs/1706.03762v0',
+      'https://arxiv.org/pdf/1706.03762v01.pdf',
+      'https://ar5iv.labs.arxiv.org/html/1706.03762v0',
+      '10.48550/arXiv.1706.03762v0',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
+  });
+
+  it('rejects a sequence number of zeros alone, in every spelling (#135)', () => {
+    for (const id of [
+      '2401.00001',
+      '2401.10000',
+      '0704.0001',
+      '0704.1000',
+      'hep-th/9901100',
+      'cs/0001001v1',
+    ]) {
+      expect(normalizePaperId(id), id).toBe(id);
+    }
+    for (const raw of [
+      '2401.00000',
+      '2401.00000v1',
+      '0704.0000',
+      'hep-th/9901000',
+      'hep-th/9901000v2',
+      'math.GT/0309000',
+      'arXiv: 2401.00000',
+      'https://arxiv.org/abs/hep-th/9901000',
+      'ar5iv.org/abs/2401.00000',
+      '10.48550/arXiv.2401.00000',
+      'https://doi.org/10.48550/arXiv.hep-th/9901000',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
+  });
+
   it('trims surrounding whitespace', () => {
     expect(normalizePaperId(' \t1706.03762v7\n')).toBe('1706.03762v7');
   });
@@ -76,6 +126,98 @@ describe('normalizePaperId', () => {
     expect(normalizePaperId('arXiv: 1706.03762')).toBe('1706.03762');
     expect(normalizePaperId('arxiv:hep-th/9901001')).toBe('hep-th/9901001');
     expect(normalizePaperId('arXiv:2401.12345v2')).toBe('2401.12345v2');
+  });
+
+  it('strips an arXiv prefix set off by whitespace instead of a colon (#141)', () => {
+    for (const [raw, id] of [
+      ['arXiv 1706.03762', '1706.03762'],
+      ['arxiv 1706.03762v7', '1706.03762v7'],
+      ['ARXIV \t1706.03762', '1706.03762'],
+      ['arXiv hep-th/9901001', 'hep-th/9901001'],
+      ['arXiv math.GT/0309136v1', 'math/0309136v1'],
+    ] as const) {
+      expect(normalizePaperId(raw), raw).toBe(id);
+    }
+    for (const raw of [
+      'arXiv1706.03762',
+      'biorxiv 1706.03762',
+      'arXiv arXiv 1706.03762',
+      'arXiv https://arxiv.org/abs/1706.03762',
+      'arXiv 10.48550/arXiv.1706.03762',
+      'arXiv 1706 03762',
+      'arXiv ',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
+  });
+
+  // The documented examples, https://info.arxiv.org/help/arxiv_identifier_for_services.html
+  // and arxiv_identifier.html, then the abs page, the PDF margin stamp, and the HTML page.
+  it.each([
+    ['arXiv:hep-th/9901001v2 10 May 1999', 'hep-th/9901001v2'],
+    ['arXiv:gr-qc/0606006v1 6 Jun 2006', 'gr-qc/0606006v1'],
+    ['arXiv:math/9901001v1 [math.GT] 1 Jan 1999', 'math/9901001v1'],
+    ['arXiv:cs/0001002v1 [cs.AR] 2 Jan 2000', 'cs/0001002v1'],
+    ['arXiv:nlin/0201003v1 [nlin.AO] 3 Jan 2002', 'nlin/0201003v1'],
+    ['arXiv:q-bio/0401004v1 [q-bio.BM] 4 Jan 2004', 'q-bio/0401004v1'],
+    ['arXiv:cond-mat/9901001v1 [cond-mat.supr-con] 1 Jan 1999', 'cond-mat/9901001v1'],
+    ['arXiv:physics/9901001v1 [physics.optics] 1 Jan 1999', 'physics/9901001v1'],
+    ['arXiv:0706.0001v1 [cond-mat.soft] 1 Jun 2007', '0706.0001v1'],
+    ['arXiv:0706.0002v3 [astro-ph] 15 Mar 2008', '0706.0002v3'],
+    ['arXiv:1501.00001v1 [hep-th] 1 Jan 2015', '1501.00001v1'],
+    ['arXiv:0706.0001v1 [q-bio.CB] 1 Jun 2007', '0706.0001v1'],
+    ['arXiv:1706.03762 [cs.CL]', '1706.03762'],
+    ['arXiv:1706.03762v7  [cs.CL]  2 Aug 2023', '1706.03762v7'],
+    ['arXiv:1706.03762v7 [cs.CL] 02 Aug 2023', '1706.03762v7'],
+  ])('reads arXiv’s citation "%s" as %s (#141)', (raw, id) => {
+    expect(normalizePaperId(raw)).toBe(id);
+  });
+
+  it('reads a class or date after a bare ID and after either prefix, in any case (#141)', () => {
+    for (const [raw, id] of [
+      ['1706.03762v7 [cs.CL] 2 Aug 2023', '1706.03762v7'],
+      ['1706.03762 [cs.CL]', '1706.03762'],
+      ['arXiv 1706.03762 [cs.CL]', '1706.03762'],
+      ['arxiv:1706.03762V7 [CS.cl] 31 DEC 2023', '1706.03762v7'],
+      // An archive since merged into another still heads its own papers' citations.
+      ['arXiv:alg-geom/9701001v1 [alg-geom] 3 Jan 1997', 'alg-geom/9701001v1'],
+    ] as const) {
+      expect(normalizePaperId(raw), raw).toBe(id);
+    }
+  });
+
+  it('rejects any other text after an ID, and a class or date after a URL or DOI (#141)', () => {
+    for (const raw of [
+      'arXiv:1706.03762 attention',
+      'arXiv:1706.03762 [cs.CL] attention',
+      'arXiv:1706.03762 [cs.ZZ]',
+      'arXiv:1706.03762 [cs.*]',
+      'arXiv:1706.03762 [12]',
+      'arXiv:1706.03762 []',
+      'arXiv:1706.03762 [pdf]',
+      'arXiv:1706.03762 cs.CL',
+      'arXiv:1706.03762 (cs.CL)',
+      'arXiv:1706.03762[cs.CL]',
+      'arXiv:1706.03762 [cs.CL] [cs.LG]',
+      'arXiv:1706.03762 2 Aug 2023 [cs.CL]',
+      'arXiv:1706.03762 2023',
+      'arXiv:1706.03762 Aug 2023',
+      'arXiv:1706.03762 0 Aug 2023',
+      'arXiv:1706.03762 32 Aug 2023',
+      'arXiv:1706.03762 2 Foo 2023',
+      'arXiv:1706.03762 2 August 2023',
+      'arXiv:1706.03762 2 Aug 23',
+      'arXiv:1706.03762, 2 Aug 2023',
+      'arXiv:1706.03762 2401.12345',
+      'arXiv:[cs.CL]',
+      'https://arxiv.org/abs/1706.03762 [cs.CL]',
+      'https://arxiv.org/pdf/1706.03762v7 2 Aug 2023',
+      'https://ar5iv.labs.arxiv.org/html/1706.03762 [cs.CL]',
+      '10.48550/arXiv.1706.03762 [cs.CL]',
+      'https://doi.org/10.48550/arXiv.1706.03762 2 Aug 2023',
+    ]) {
+      expect(normalizePaperId(raw), raw).toBeUndefined();
+    }
   });
 
   it('lowercases the archive and the version marker', () => {
@@ -393,6 +535,25 @@ describe('normalizePaperId cost on caller-sized input', { timeout: 30_000 }, () 
   it('keeps the trim and arXiv: prefix strip linear in input length', () => {
     expectLinear((size) => `arxiv:${' '.repeat(size)}x`);
   });
+
+  it('keeps the citation match linear in input length (#141)', () => {
+    expectLinear((size) => `arxiv${' '.repeat(size)}x y`);
+    expectLinear((size) => `arxiv:1706.03762${' '.repeat(size)}x`);
+    expectLinear((size) => `arxiv:1706.03762 [cs.CL]${' '.repeat(size)}x`);
+    expectLinear((size) => `1706.03762 [${'a'.repeat(size)}`);
+    expectLinear((size) => `1706.03762 [${'a.'.repeat(size / 2)}]`);
+    expectLinear((size) => `1706.03762 2${' '.repeat(size)}x`);
+    expectLinear((size) => '1 '.repeat(size / 2));
+    expectLinear((size) => `${'[cs.CL] '.repeat(size / 8)}x`);
+    // One long line ending in a break, and breaks throughout.
+    expectLinear((size) => `arxiv:${'x'.repeat(size)}\ny`);
+    expectLinear((size) => `1706.03762${'  \r\n'.repeat(size / 4)}x`);
+  }, 0);
+
+  it('keeps the all-zero sequence check linear in input length (#135)', () => {
+    expectLinear((size) => `2401.${'0'.repeat(size)}`);
+    expectLinear((size) => `1706.03762v${'1'.repeat(size)}`);
+  }, 0);
 
   // #122: the doi: prefix, the DOI's ID part, and the ar5iv URL path, each as one
   // long line ending in a break and with breaks throughout.

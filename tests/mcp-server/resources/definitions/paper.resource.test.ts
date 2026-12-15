@@ -43,7 +43,23 @@ describe('paperResource', () => {
     >[1];
     const result = await paperResource.handler({ paperId: '2401.12345' }, ctx);
     expect(mockGetPapers).toHaveBeenCalledWith(['2401.12345'], ctx);
-    expect(result).toMatchObject({ id: '2401.12345v1', title: 'Test Paper' });
+    expect(result).toEqual({ ...MOCK_PAPER, metadata_source: 'arxiv_api' });
+  });
+
+  it('returns the paper with its harvest time when the mirror served it (#138)', async () => {
+    const harvested_at = '2026-12-14T04:12:09.123Z';
+    mockGetPapers.mockResolvedValue({
+      papers: [MOCK_PAPER],
+      from_mirror: { harvested_at, ids: [MOCK_PAPER.id] },
+    });
+    const ctx = createMockContext({ errors: paperResource.errors! }) as Parameters<
+      typeof paperResource.handler
+    >[1];
+    await expect(paperResource.handler({ paperId: '2401.12345' }, ctx)).resolves.toEqual({
+      ...MOCK_PAPER,
+      metadata_source: 'mirror',
+      mirror_harvested_at: harvested_at,
+    });
   });
 
   it('rejects an empty or whitespace-only paperId before the handler runs', () => {

@@ -132,7 +132,7 @@ describe('searchInWorker (#58)', () => {
       const path = join(dir, `${name}.db`);
       const opened = await MirrorStore.openReader(path);
       if (opened.status !== 'open') throw new Error(`${name} mirror did not open`);
-      return { path, store: opened.store };
+      return { harvestedAt: '2024-02-21T01:00:00Z', path, store: opened.store };
     };
     small = await open('small');
     bulk = await open('bulk');
@@ -436,7 +436,7 @@ describe('searchInWorker (#58)', () => {
       writer.close();
       const opened = await MirrorStore.openReader(path);
       if (opened.status !== 'open') throw new Error('rewound mirror did not open');
-      rewound = { path, store: opened.store };
+      rewound = { harvestedAt: '2024-02-21T01:00:00Z', path, store: opened.store };
     });
 
     afterEach(() => {

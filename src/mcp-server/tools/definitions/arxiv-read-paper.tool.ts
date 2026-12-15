@@ -7,13 +7,10 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
+import { PAPER_SEARCH_HINT, paperIdForms, paperIdFromInput } from '@/services/arxiv/paper-id.js';
 import {
-  doiAndAr5ivClause,
-  PAPER_SEARCH_HINT,
-  paperIdForms,
-  paperIdFromInput,
-} from '@/services/arxiv/paper-id.js';
-import {
+  MetadataSourceSchema,
+  MIRROR_HARVEST_TIME,
   type OutlineEntry,
   OutlineEntrySchema,
   PaperContentSourceSchema,
@@ -76,7 +73,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'paper_id is not an arXiv identifier in an accepted form.',
-      recovery: `Send an ID like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); an arXiv: prefix or an arxiv.org abs, pdf, or html URL also works. ${PAPER_SEARCH_HINT}`,
+      recovery: `Send an ID like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); a citation like "arXiv:2401.12345v2 [cs.CL] 1 Jan 2024" or an arxiv.org abs, pdf, or html URL also works. ${PAPER_SEARCH_HINT}`,
     },
     {
       reason: 'no_match',
@@ -157,7 +154,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
       .meta({
         get description() {
-          return `arXiv paper ID: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}.`;
+          return `arXiv paper ID: ${paperIdForms()}.`;
         },
       }),
     find: z
@@ -199,7 +196,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     content: z
       .string()
       .describe(
-        'Paper body for the requested slice — the article as cleaned HTML, with relative image, object, and link URLs made absolute (in-page #fragment links stay as written), when source is arxiv_html or ar5iv, plain text when source is pdf_text. Empty with find or when start reaches or passes body_characters.',
+        'Paper body for the requested slice — the article as cleaned HTML, with relative image, object, and link URLs made absolute, when source is arxiv_html or ar5iv, plain text when source is pdf_text. In-page #fragment links stay as written and the element each one points to keeps its id, so find with id="S1.E3" locates the target of href="#S1.E3". Empty with find or when start reaches or passes body_characters.',
       ),
     matches: z
       .array(
@@ -244,6 +241,21 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       ),
     pdf_url: z.string().describe('Direct PDF download URL.'),
     abstract_url: z.string().describe('arXiv abstract page URL for attribution.'),
+    metadata_source: MetadataSourceSchema.describe(
+      "Where the paper's metadata (paper_id, title, pdf_url, abstract_url) came from: arxiv_api is arXiv's live API, mirror is this server's local copy of arXiv's metadata. It says nothing about the body, whose origin is source.",
+    ),
+    mirror_harvested_at: z
+      .string()
+      .optional()
+      .describe(
+        `${MIRROR_HARVEST_TIME} Applies to the metadata, not the body. Present only when metadata_source is mirror.`,
+      ),
+    mirror_fallback: z
+      .literal(true)
+      .optional()
+      .describe(
+        "Present, true, when the mirror supplied the metadata because the live arXiv lookup failed or had not answered in time, so paper_id may be older than arXiv's latest version. Absent otherwise.",
+      ),
     revision_unconfirmed: z
       .literal(true)
       .optional()
@@ -312,6 +324,15 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       `arXiv:${paperId} | Source: ${result.source} | Raw: ${result.total_characters} chars | Body: ${result.body_characters} chars${result.truncated ? ' (truncated)' : ''}`,
       `Abstract: ${markdownLink(result.abstract_url, result.abstract_url)}`,
       `PDF: ${pdfUrl}`,
+      [
+        `Metadata source (not the body): ${result.metadata_source}`,
+        result.mirror_harvested_at &&
+          `, whose last harvest completed ${escapeMarkdownInline(result.mirror_harvested_at)}`,
+        result.mirror_fallback &&
+          '; used as a fallback because the live arXiv lookup failed or was too slow',
+      ]
+        .filter(Boolean)
+        .join(''),
     ];
     if (result.source === 'pdf_text') {
       lines.push(

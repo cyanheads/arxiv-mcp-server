@@ -6,6 +6,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
 import { paperIdForms } from '@/services/arxiv/paper-id.js';
 import type { PaperLookupResult, PaperMetadata } from '@/services/arxiv/types.js';
@@ -87,12 +88,138 @@ describe('arxivGetMetadata', () => {
     expect(result.papers).toEqual([MOCK_PAPER]);
   });
 
-  it('describes per-distinct-ID lookup of every ID on paper_ids (#120)', () => {
-    const description = arxivGetMetadata.input.shape.paper_ids.description ?? '';
-    expect(description).toContain('Every distinct well-formed ID is looked up in one request.');
-    expect(description).toContain('is looked up once');
-    expect(description).not.toContain('remaining_ids');
-    expect(arxivGetMetadata.description).not.toContain('remaining_ids');
+  // Issue #137: what paper_ids says about its limit follows ARXIV_CLAMP_LIMITS;
+  // remaining_ids is described once, in words that hold either way.
+  it('describes the limit of paper_ids by ARXIV_CLAMP_LIMITS, and remaining_ids the same under both', () => {
+    const described = () => ({
+      ids: arxivGetMetadata.input.shape.paper_ids.description ?? '',
+      remaining: arxivGetMetadata.output.shape.remaining_ids.description ?? '',
+    });
+    resetServerConfig();
+    const on = described();
+    vi.stubEnv('ARXIV_CLAMP_LIMITS', 'false');
+    resetServerConfig();
+    const off = described();
+    vi.unstubAllEnvs();
+    resetServerConfig();
+
+    expect(on.ids).toContain(
+      'arXiv paper IDs, up to 1000. A call looks up the first 100 distinct well-formed IDs in one request',
+    );
+    expect(off.ids).toContain('arXiv paper IDs, up to 100. Every distinct well-formed ID is');
+    for (const { ids } of [on, off]) {
+      // include_versions leaves IDs under either setting (#139).
+      expect(ids).toContain('every requested version of the first 5 distinct papers');
+      expect(ids).toContain('returns the rest in remaining_ids');
+      expect(ids).toContain('is looked up once');
+    }
+    expect(off.remaining).toBe(on.remaining);
+    expect(on.remaining).toContain('first 100 distinct well-formed IDs');
+    expect(on.remaining).toContain('every requested version of the first 5 distinct papers');
+    expect(on.remaining).not.toContain('so this field is absent');
+  });
+
+  it('renders version_history on content[] as structuredContent carries it (#139)', () => {
+    const output = arxivGetMetadata.output.parse({
+      papers: [],
+      totalSucceeded: 0,
+      not_found: [{ id: 'hep-th/9711200v1', reason: 'version_not_served' }],
+      version_history: [
+        {
+          id: 'hep-th/9711200',
+          versions: [
+            { id: 'hep-th/9711200v1', submitted: '1997-11-27T23:53:13Z' },
+            { id: 'hep-th/9711200v2', submitted: '1997-12-08T18:59:11Z' },
+          ],
+        },
+        { id: '1706.03762', reason: 'history_unavailable' },
+      ],
+      remaining_ids: ['2401.00002'],
+    });
+    const blocks = arxivGetMetadata.format?.(output) ?? [];
+    const text = (blocks[0] as { text: string }).text;
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkText(text, preset), preset).toBe(
+        [
+          'Found 0 of 1 papers. Looked up 1 distinct well-formed ID; 1 more ID is listed under Remaining IDs below.',
+          'Not found:',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200v1 (version_not_served)',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          'Version history (when each version was submitted):',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200v1: 1997-11-27T23:53:13Z',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200v2: 1997-12-08T18:59:11Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '1706.03762 (history_unavailable)',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          'Remaining IDs (not looked up; pass as paper_ids in the next call): ["2401.00002"]',
+        ].join('\n\n'),
+      );
+    }
+  });
+
+  it('lists the papers the mirror served in one line that reads back on content[] (#138)', async () => {
+    const harvested_at = '2026-12-14T04:12:09.123Z';
+    const old = { ...MOCK_PAPER, id: 'hep-th/9901001v3' };
+    mockGetPapers.mockResolvedValue({
+      papers: [old, MOCK_PAPER, { ...MOCK_PAPER, id: '2402.00001v2' }],
+      from_mirror: { harvested_at, ids: [old.id, MOCK_PAPER.id] },
+    });
+    const result = await runToolContract(arxivGetMetadata, {
+      paper_ids: ['hep-th/9901001', '2401.12345', '2402.00001'],
+    });
+
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      mirror_ids: [old.id, MOCK_PAPER.id],
+      mirror_harvested_at: harvested_at,
+    });
+    const [block] = result.content;
+    const text = block?.type === 'text' ? block.text : '';
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkText(text, preset).split('\n\n').slice(0, 2), preset).toEqual([
+        'Found 3 of 3 papers.',
+        `From the local mirror, whose last harvest completed ${harvested_at}: hep-th/9901001v3, 2401.12345v1. Any other paper came from arXiv.`,
+      ]);
+    }
+  });
+
+  it('asks the service for versions only with include_versions (#139)', async () => {
+    const getPapersWithVersions = vi.fn<() => Promise<PaperLookupResult>>();
+    vi.mocked(getArxivService).mockReturnValue({
+      getPapers: mockGetPapers,
+      getPapersWithVersions,
+    } as any);
+    mockGetPapers.mockResolvedValue({ papers: [MOCK_PAPER] });
+    getPapersWithVersions.mockResolvedValue({
+      papers: [MOCK_PAPER],
+      version_history: [{ id: '2401.12345', reason: 'history_unavailable' }],
+    });
+
+    const plain = await runToolContract(arxivGetMetadata, { paper_ids: ['2401.12345'] });
+    expect(plain.structuredContent).not.toHaveProperty('version_history');
+    expect(getPapersWithVersions).not.toHaveBeenCalled();
+
+    const dated = await runToolContract(arxivGetMetadata, {
+      paper_ids: ['2401.12345'],
+      include_versions: true,
+    });
+    expect(dated.structuredContent).toHaveProperty('version_history');
+    expect(getPapersWithVersions).toHaveBeenCalledWith(['2401.12345'], expect.anything());
+    expect(mockGetPapers).toHaveBeenCalledTimes(1);
   });
 
   it('passes array input directly', async () => {
@@ -315,25 +442,52 @@ describe('arxivGetMetadata', () => {
     expect(text).not.toContain('Remaining');
   });
 
-  // paper_ids takes at most 100 IDs, all of them looked up, so no call sets
-  // remaining_ids; the output schema keeps the field, and format() renders it.
-  it('renders remaining_ids on content[] as structuredContent would carry it', () => {
+  // The count line says how many IDs were looked up, read off the entries: each
+  // one is a paper or a miss, and a malformed ID is neither (#137).
+  it('renders remaining_ids on content[] as structuredContent carries it', () => {
     const blocks =
       arxivGetMetadata.format?.({
         papers: [],
         totalSucceeded: 0,
-        not_found: [{ id: '2401.00001', reason: 'not_in_arxiv' }],
+        not_found: [
+          { id: 'bad one', reason: 'invalid_id' },
+          { id: '2401.00001', reason: 'not_in_arxiv' },
+        ],
         remaining_ids: ['2401.00002', '2401.00003'],
       }) ?? [];
     const text = (blocks[0] as { text: string }).text;
     expect(text.split('\n')[0]).toBe(
-      'Found 0 of 1 papers. Looked up the first 100 distinct well-formed IDs; 2 more IDs are listed under Remaining IDs below.',
+      'Found 0 of 2 papers. Looked up 1 distinct well-formed ID; 2 more IDs are listed under Remaining IDs below.',
     );
     // One blank line between the summary and the not-found list, not two.
     expect(text).toContain('below.\n\nNot found:\n');
     expect(text).not.toContain('\n\n\n');
     expect(text).toContain(
       'Remaining IDs (not looked up; pass as paper_ids in the next call): ["2401.00002","2401.00003"]',
+    );
+  });
+
+  it('spells out the accepted forms on the first malformed ID alone (#137)', async () => {
+    mockGetPapers.mockResolvedValue({ papers: [MOCK_PAPER] });
+    const malformed = Array.from({ length: 999 }, (_, i) => `title ${i}`);
+    const result = await runToolContract(arxivGetMetadata, {
+      paper_ids: ['title a', MOCK_PAPER.id, ...malformed.slice(1)],
+    });
+
+    expect(result.isError, JSON.stringify(result).slice(0, 500)).not.toBe(true);
+    const output = arxivGetMetadata.output.parse(result.structuredContent);
+    const [first, ...rest] = output.not_found ?? [];
+    expect(first).toEqual({
+      id: 'title a',
+      reason: 'invalid_id',
+      detail: `Not an arXiv ID. Use ${paperIdForms()}. To find a paper by title, author, or topic, search with arxiv_search_papers.`,
+    });
+    expect(rest).toEqual(
+      malformed.slice(1).map((id) => ({
+        id,
+        reason: 'invalid_id',
+        detail: 'Not an arXiv ID. The first invalid_id entry lists the accepted forms.',
+      })),
     );
   });
 

@@ -53,6 +53,7 @@ const MOCK_CONTENT: PaperContent = {
   body_characters: 44,
   pdf_url: 'https://arxiv.org/pdf/2401.12345v1',
   abstract_url: 'https://arxiv.org/abs/2401.12345v1',
+  metadata_source: 'arxiv_api',
 };
 
 const mockReadContent = vi.fn<() => Promise<PaperContent>>();
@@ -611,7 +612,7 @@ describe('arxivReadPaper — the header title reads back as written (#87, #91)',
         '⟨heading_open⟩',
         '⟨code_inline:Sgr A* and <Fe>⟩',
         '⟨heading_close⟩',
-        'arXiv:2401.12345v1 | Source: ar5iv | Raw: 44 chars | Body: 44 chars\nAbstract: ⟨a href=https://arxiv.org/abs/2401.12345v1⟩https://arxiv.org/abs/2401.12345v1⟨/a⟩\nPDF: ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩',
+        'arXiv:2401.12345v1 | Source: ar5iv | Raw: 44 chars | Body: 44 chars\nAbstract: ⟨a href=https://arxiv.org/abs/2401.12345v1⟩https://arxiv.org/abs/2401.12345v1⟨/a⟩\nPDF: ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩\nMetadata source (not the body): arxiv_api',
         '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2401.12345v1. The PDF at ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩ is exactly arXiv:2401.12345v1.]',
         "Outline (pass an entry's start to read from that heading):",
         '⟨bullet_list_open⟩',
@@ -774,7 +775,7 @@ describe('arxivReadPaper — the body reads back byte-for-byte from its fence (#
     expect(readCommonMarkFences(text)).toEqual([]);
     expect(
       readCommonMarkText(text).endsWith(
-        'PDF: ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩',
+        'PDF: ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩\nMetadata source (not the body): arxiv_api',
       ),
     ).toBe(true);
   });
@@ -896,6 +897,28 @@ describe('arxivReadPaper — corpus bodies read back whole and page by page (#87
     expect(last.text).toContain(`0 of 0 matches from start=${start}`);
     expect(last.text).not.toMatch(/past end|continue|final chunk/);
     expect(readCommonMarkFences(last.text)).toEqual([]);
+  });
+
+  it('finds the target of an in-page link by its id, on both surfaces (#133)', async () => {
+    const { paperId } = await serveCorpusFixture('arxiv-2405.03599v3');
+    const whole = await readText({ paper_id: paperId, max_characters: null });
+    for (const body of [whole.structured.content, readCommonMarkFences(whole.text)[0]!.literal]) {
+      expect(body.match(/<a href="#S1\.E3">/g)).toHaveLength(4);
+      expect(body.match(/<table id="S1\.E3">/g)).toHaveLength(1);
+    }
+
+    const found = await readText({ paper_id: paperId, find: 'id="S1.E3"' });
+    const offset = whole.structured.content.indexOf('id="S1.E3"');
+    expect(found.structured).toMatchObject({ total_matches: 1, matches: [{ start: offset }] });
+    expect(found.text).toContain(`Match at start=${offset}\n`);
+    expect(readCommonMarkFences(found.text)[0]!.literal).toContain('<table id="S1.E3">');
+
+    const equation = await readText({ paper_id: paperId, start: offset, max_characters: 400 });
+    for (const text of [equation.structured.content, equation.text]) {
+      expect(text).toContain('(1.3)');
+      expect(text).toContain('$$');
+    }
+    expect(arxivReadPaper.output.shape.content.description).toContain('find with id="S1.E3"');
   });
 
   it.each([

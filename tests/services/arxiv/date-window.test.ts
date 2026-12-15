@@ -9,9 +9,11 @@ import { describe, expect, it } from 'vitest';
 import {
   intersectBounds,
   isCalendarDate,
+  isReadableStamp,
   SUBMITTED_DATE_CEILING,
   SUBMITTED_DATE_FLOOR,
   stampToIso,
+  startsAfterEnd,
   submittedDateBounds,
   submittedDateClause,
 } from '@/services/arxiv/date-window.js';
@@ -34,6 +36,85 @@ describe('isCalendarDate', () => {
     for (const value of ['2024-1-1', '20240101', '01/01/2024', '', 'yesterday', '2024-13-01']) {
       expect(isCalendarDate(value)).toBe(false);
     }
+  });
+
+  it('rejects the year 0000, which arXiv answers with HTTP 500 (#132)', () => {
+    expect(isCalendarDate('0000-01-01')).toBe(false);
+    expect(isCalendarDate('0001-01-01')).toBe(true);
+    expect(isCalendarDate('9999-12-31')).toBe(true);
+  });
+});
+
+// Issue #132. arXiv answers HTTP 500 to a range holding an unreadable stamp and
+// HTTP 200 to a readable one; each length and part was measured live on 2026-12-15.
+describe('isReadableStamp', () => {
+  it.each([
+    ['a month', ['202313', '202300', '2023130100', '202313010000', '20231301000000']],
+    ['a day', ['20230230', '20230100', '2023022900', '20230230000', '202302300000']],
+    ['a day in a 14-digit stamp', ['20230230000000']],
+    ['February 29 outside a leap year', ['20230229', '190002290000']],
+    ['an hour', ['202301012400', '202301012500', '202301019900', '20230101240000']],
+    ['a minute', ['202301010060', '202301010061', '20230101006000']],
+    ['a year', ['0000', '000001010000']],
+    ['a length that splits a month, day, or hour', ['20231', '2023011', '202301010']],
+  ])('refuses %s that does not exist', (_part, stamps) => {
+    for (const stamp of stamps) expect(isReadableStamp(stamp), stamp).toBe(false);
+  });
+
+  it.each([
+    ['every length arXiv reads', ['2023', '202312', '20230131', '2023013123', '20230131235']],
+    ['a minute and seconds', ['202301312359', '20230131235959']],
+    ['February 29 in a leap year', ['20240229', '200002290000']],
+    ['an hour arXiv ignores', ['2023010124', '2023010125']],
+    ['seconds arXiv ignores', ['20230101000061']],
+    ['the window sentinels', [SUBMITTED_DATE_FLOOR, '199101010000', SUBMITTED_DATE_CEILING]],
+    ['a length not measured, sent as written', ['1', '202', '2023023000000', '2023023000000000']],
+  ])('reads %s', (_part, stamps) => {
+    for (const stamp of stamps) expect(isReadableStamp(stamp), stamp).toBe(true);
+  });
+
+  it('refuses a bound that is not all digits, an open end included', () => {
+    for (const bound of ['*', '2023-01-31', '2023-01-31T00:00:00Z', 'NOW', '202301010000*']) {
+      expect(isReadableStamp(bound), bound).toBe(false);
+    }
+  });
+});
+
+describe('startsAfterEnd', () => {
+  it.each([
+    ['202312310000', '202301010000'],
+    ['202301010001', '202301010000'],
+    ['20230102', '20230101'],
+    ['2024', '2023'],
+    ['2024', '202312'],
+    ['202302', '202301312359'],
+    ['20230201000000', '202301'],
+    ['2023010323', '2023010300'],
+    ['2023010300', '20230102'],
+  ])('is true for [%s TO %s]', (from, to) => {
+    expect(startsAfterEnd(from, to)).toBe(true);
+  });
+
+  it.each([
+    ['202301010000', '202301010000'],
+    ['2023', '2023'],
+    // One stamp's period holds the other.
+    ['2023', '202301'],
+    ['202306', '2023'],
+    ['202301312359', '20230131'],
+    ['202306150000', '2023'],
+    // arXiv ignores the seconds, so both bounds are 03:39 and match a paper
+    // submitted in that minute.
+    ['20200116033930', '20200116033910'],
+    // It does not read the digits after the day here as a 12-digit hour.
+    ['2023010323', '202301030100'],
+    ['202301030100', '2023010300'],
+    // A length not measured, or a bound that is no stamp, is never judged.
+    ['2024010100000', '2023010100000'],
+    ['2024-01-01', '2023-01-01'],
+    ['202401010000', '*'],
+  ])('is false for [%s TO %s]', (from, to) => {
+    expect(startsAfterEnd(from, to)).toBe(false);
   });
 });
 
@@ -66,6 +147,34 @@ describe('submittedDateClause', () => {
     );
   });
 
+  it('opens an omitted lower bound before the 34 papers arXiv dates before 1991 (#132)', () => {
+    expect(submittedDateClause(undefined, '1990-12-31')).toBe(
+      'submittedDate:[190001010000 TO 199101010000]',
+    );
+  });
+
+  it('closes at the ceiling for an upper bound past it (#132)', () => {
+    const open = 'submittedDate:[202401010000 TO 300001010000]';
+    for (const to of ['2999-12-31', '3000-01-01', '9998-12-31', '9999-12-31']) {
+      expect(submittedDateClause('2024-01-01', to), to).toBe(open);
+    }
+    expect(submittedDateClause('2024-01-01', '2999-12-30')).toBe(
+      'submittedDate:[202401010000 TO 299912310000]',
+    );
+  });
+
+  it('never ends before it starts, wholly outside the sentinels included (#132)', () => {
+    expect(submittedDateClause(undefined, '1850-01-01')).toBe(
+      'submittedDate:[185001020000 TO 185001020000]',
+    );
+    expect(submittedDateClause('3500-01-01', undefined)).toBe(
+      'submittedDate:[350001010000 TO 350001010000]',
+    );
+    expect(submittedDateClause('3500-01-01', '9999-12-31')).toBe(
+      'submittedDate:[350001010000 TO 350001010000]',
+    );
+  });
+
   it('leaves adjacent windows meeting at one shared instant, never a gap', () => {
     const first = submittedDateClause('2024-01-01', '2024-01-15');
     const second = submittedDateClause('2024-01-16', '2024-01-31');
@@ -91,6 +200,13 @@ describe('submittedDateBounds', () => {
       from: '2020-01-01T00:00:00.000Z',
     });
     expect(submittedDateBounds(undefined, undefined)).toEqual({});
+  });
+
+  it('closes at the ceiling for an upper bound past it (#132)', () => {
+    expect(submittedDateBounds('2024-01-01', '9999-12-31')).toEqual({
+      from: '2024-01-01T00:00:00.000Z',
+      to: '3000-01-01T00:00:00.000Z',
+    });
   });
 });
 

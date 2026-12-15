@@ -34,6 +34,7 @@ const MOCK_SEARCH_RESULT: SearchResult = {
   start: 0,
   papers: [],
   effective_query: '',
+  metadata_source: 'arxiv_api',
 };
 const MOCK_CONTENT: PaperContent = {
   paper_id: '2401.12345v1',
@@ -46,6 +47,7 @@ const MOCK_CONTENT: PaperContent = {
   body_characters: 4,
   pdf_url: 'https://arxiv.org/pdf/2401.12345v1',
   abstract_url: 'https://arxiv.org/abs/2401.12345v1',
+  metadata_source: 'arxiv_api',
 };
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
@@ -100,6 +102,20 @@ describe('arxivSearchPapers — injection and oversized inputs', () => {
     // could silently drop or alter the injection string.
     expect(mockSearch).toHaveBeenCalledWith(injection, expect.anything(), ctx);
   });
+
+  // The empty-result notice is live Markdown in content[], and names operands
+  // that are often nothing but Markdown punctuation (#136).
+  it.each(['``', '<!--', '![]', '"# > |"', '~~~'])(
+    'names the operand %j in a notice that reads back as written',
+    async (query) => {
+      mockSearch.mockResolvedValue(MOCK_SEARCH_RESULT);
+      const result = await runToolContract(arxivSearchPapers, { query });
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(readCommonMarkText(text)).toContain(
+        `No papers found. ⟨code_inline:${query}⟩ holds no searchable word`,
+      );
+    },
+  );
 
   it('format output does not contain process env values', () => {
     // Set a recognizable env value and confirm it never appears in formatted output.
@@ -429,6 +445,7 @@ describe('paper text in content[] reads back as structuredContent carries it (#8
       start: 0,
       papers: [paper],
       effective_query: 'q',
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, { query: 'q' });
 
@@ -463,6 +480,7 @@ describe('paper text in content[] reads back as structuredContent carries it (#8
       start: 0,
       papers: [paper],
       effective_query: 'q',
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, { query: 'q' });
 

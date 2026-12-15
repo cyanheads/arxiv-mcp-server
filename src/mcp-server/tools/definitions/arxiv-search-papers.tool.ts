@@ -5,13 +5,16 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createCounter } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
+import { wordlessOperands } from '@/services/arxiv/mirror/query.js';
 import { MIRROR_SEARCH_MATCH_CAP } from '@/services/arxiv/mirror/store.js';
 import {
   ARXIV_API_RESULT_LIMIT,
   formatPaper,
+  MetadataSourceSchema,
+  MIRROR_HARVEST_TIME,
   PaperMetadataSchema,
   SORT_BY_MAP,
 } from '@/services/arxiv/types.js';
@@ -132,7 +135,7 @@ function canonicalSortBy(value: unknown): unknown {
  */
 function queryDescription(foldCase: boolean): string {
   const anyCase = foldCase ? ', its code read in any case' : '';
-  return `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category${anyCase} — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO. Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+  return `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category${anyCase} — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO; each bound must be a real UTC date and time, the earlier one first. An unquoted * or ? is a wildcard (ti:superconduct*) and needs a letter or digit before it, except that a lone * after ti:, au:, abs:, co: or jr: matches every paper with that field (jr:*). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
 }
 
 /**
@@ -250,6 +253,20 @@ function noMatchesWithoutQuery(filters: {
   return `No papers match these filters; ${steps.join(', or ')}.`;
 }
 
+/**
+ * The empty-result notice for a search emptied by operands with no searchable
+ * word: broader terms would not help, so it names them as the caller wrote them,
+ * in code spans, since the notice is Markdown in `content[]` (#136).
+ */
+function noSearchableWord(operands: readonly string[]): string {
+  const named = operands.map((operand) => markdown().inlineCode(operand).build()).join(', ');
+  const [holds, it] = operands.length === 1 ? ['holds', 'it'] : ['hold', 'them'];
+  const orOmit = optionalQuery
+    ? ', or omit query to search by category or submitted date alone'
+    : ' or use another word';
+  return `No papers found. ${named} ${holds} no searchable word: arXiv's index leaves out punctuation and common words such as "of" and "the", so a search that needs ${it} matches next to nothing. Remove ${it}${orOmit}.`;
+}
+
 /** Calls served with no query, on their category and submitted-date filters alone (#121). */
 const queryOmitted = createCounter(
   'arxiv.search.query_omitted',
@@ -282,9 +299,9 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     {
       reason: 'invalid_request',
       code: JsonRpcErrorCode.InvalidRequest,
-      when: 'arXiv rejected the request (HTTP 4xx other than 403 and 429), typically malformed query syntax.',
+      when: 'A term in query starts with a * or ? wildcard, which arXiv cannot search, or arXiv rejected the request (HTTP 4xx other than 403 and 429), typically malformed query syntax.',
       recovery:
-        'Check query syntax — use field prefixes ti:, au:, abs:, cat: and boolean operators AND, OR, ANDNOT.',
+        'Check query syntax — use field prefixes ti:, au:, abs:, cat: and boolean operators AND, OR, ANDNOT, and put at least one letter or digit before a * or ? wildcard.',
       thrownBy: 'service',
     },
     {
@@ -306,9 +323,9 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'submitted_from or submitted_to is not a real UTC calendar date, or the window starts after it ends.',
+      when: 'submitted_from, submitted_to, or a bound of a submittedDate: or lastUpdatedDate: range in query is not a real UTC date, or the window or range starts after it ends.',
       recovery:
-        'Give both bounds as real UTC calendar dates in YYYY-MM-DD form, with submitted_from on or before submitted_to.',
+        'Give real UTC dates, the earlier bound first: submitted_from and submitted_to as YYYY-MM-DD, a range in query as [YYYYMMDDHHMM TO YYYYMMDDHHMM] with hour 00-23 and minute 00-59.',
       thrownBy: 'service',
     },
     {
@@ -405,6 +422,19 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
         'Present when totalFound is a floor: at least that many papers match. Absent when totalFound is exact.',
       ),
     pageStart: z.number().describe('Pagination offset of this result page.'),
+    metadataSource: MetadataSourceSchema.describe(
+      "Where papers and totalFound came from: arxiv_api is arXiv's live API, mirror is this server's local copy of arXiv's metadata.",
+    ),
+    mirrorHarvestedAt: z
+      .string()
+      .optional()
+      .describe(`${MIRROR_HARVEST_TIME} Present only when metadataSource is mirror.`),
+    mirrorFallback: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Present, true, when the mirror answered this newest-first search because the live arXiv request failed, so the newest papers may be missing. Absent otherwise.',
+      ),
     truncated: z
       .boolean()
       .optional()
@@ -422,7 +452,7 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when results are empty or paging overshot. Absent on successful pages.',
+        'Recovery guidance when the page is empty or starts past the last match, or how to reach the rest when truncated is true. Absent otherwise.',
       ),
   },
 
@@ -431,6 +461,9 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
     totalFound: { label: 'Total Found' },
     totalFoundIsLowerBound: { label: 'Total Found Is Lower Bound' },
     pageStart: { label: 'Page Start' },
+    metadataSource: { label: 'Metadata Source' },
+    mirrorHarvestedAt: { label: 'Mirror Harvested At' },
+    mirrorFallback: { label: 'Mirror Fallback' },
   },
 
   async handler(input, ctx) {
@@ -482,6 +515,11 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       totalFound: result.total_results,
       ...(result.total_is_lower_bound && { totalFoundIsLowerBound: true }),
       pageStart: result.start,
+      metadataSource: result.metadata_source,
+      ...(result.metadata_source === 'mirror' && {
+        mirrorHarvestedAt: result.mirror_harvested_at,
+        ...(result.mirror_fallback && { mirrorFallback: true }),
+      }),
     });
     // A floor reads as one in the guidance too. It is at least the mirror's
     // match cap, past the deepest start plus a page, so no page under it is
@@ -521,8 +559,11 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       } else if (input.query === undefined) {
         ctx.enrich.notice(noMatchesWithoutQuery(filters));
       } else {
+        const wordless = result.total_results === 0 ? wordlessOperands(input.query) : [];
         ctx.enrich.notice(
-          'No papers found. Try broader search terms, remove field prefixes (ti:, au:), or check category codes with arxiv_list_categories.',
+          wordless.length > 0
+            ? noSearchableWord(wordless)
+            : 'No papers found. Try broader search terms, remove field prefixes (ti:, au:), or check category codes with arxiv_list_categories.',
         );
       }
     }

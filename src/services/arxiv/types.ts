@@ -31,6 +31,46 @@ export const PaperMetadataSchema = z
 
 export type PaperMetadata = z.infer<typeof PaperMetadataSchema>;
 
+/**
+ * Which backend answered with paper metadata. The tool layer advertises these
+ * verbatim, so a value added here widens its output schemas.
+ *
+ * - `arxiv_api` — arXiv's live API.
+ * - `mirror` — the local OAI-PMH mirror, which can trail arXiv.
+ */
+export const MetadataSourceSchema = z.enum(['arxiv_api', 'mirror']);
+
+/** Metadata the local mirror served. */
+export interface MirrorProvenance {
+  metadata_source: 'mirror';
+  /**
+   * Set when the mirror stood in for a live request that failed, or that had not
+   * answered by its time limit. Absent when the mirror was the first choice.
+   */
+  mirror_fallback?: true;
+  /**
+   * `harvest_state.completed_at` as stored, read before the rows it describes: a
+   * refresh finishing between the two reads can only make it too old.
+   */
+  mirror_harvested_at: string;
+}
+
+/**
+ * Where an answer's paper metadata came from, set by the path that produced the
+ * answer. Only the mirror has a harvest time and only the mirror is ever a
+ * fallback, so neither can be reported beside `arxiv_api`. See issue #138.
+ */
+export type MetadataProvenance = { metadata_source: 'arxiv_api' } | MirrorProvenance;
+
+/**
+ * What every harvest-time field tells a caller. The stored instant is when the
+ * last completed harvest ended. A harvest can miss a paper changed while it ran,
+ * and a refresh in progress may already have stored newer rows, so the text says
+ * only what may be missing or older, never how current the mirror is.
+ */
+export const MIRROR_HARVEST_TIME =
+  "When the local mirror last finished harvesting arXiv's metadata, ISO 8601 UTC. Papers changed on arXiv since then, or while that harvest ran, may be missing or older here.";
+
 export interface SearchOptions {
   category?: string;
   maxResults?: number;
@@ -53,7 +93,8 @@ export const SORT_BY_MAP = {
   updated: 'lastUpdatedDate',
 } as const satisfies Record<NonNullable<SearchOptions['sortBy']>, string>;
 
-export interface SearchResult {
+/** One page of search results, whichever backend answered. */
+export interface SearchPage {
   /**
    * The query carrying every filter the search actually applied — the category
    * subtree and the submitted-date window folded into arXiv syntax alongside the
@@ -79,6 +120,8 @@ export interface SearchResult {
   total_is_lower_bound?: true;
   total_results: number;
 }
+
+export type SearchResult = SearchPage & MetadataProvenance;
 
 /**
  * arXiv's API serves only the first 10,000 results of a query: a request whose
@@ -127,10 +170,60 @@ export interface PaperLookupMiss {
   reason: PaperNotFoundReason;
 }
 
+/**
+ * One paper's dated versions, or the reason there are none to give. The tool
+ * layer advertises it verbatim as its `version_history` entry. See issue #139.
+ */
+export const VersionHistorySchema = z
+  .union([
+    z
+      .object({
+        id: z.string().describe('arXiv paper ID without a version (e.g., "hep-th/9711200").'),
+        versions: z
+          .array(
+            z
+              .object({
+                id: z.string().describe('ID pinning this version (e.g., "hep-th/9711200v1").'),
+                submitted: z
+                  .string()
+                  .describe(
+                    'Instant this version was submitted to arXiv, ISO 8601 UTC (e.g., "1997-11-27T23:53:13Z"). arXiv announces a version after it is submitted.',
+                  ),
+              })
+              .describe('One version and when it was submitted.'),
+          )
+          .describe(
+            "Every version in arXiv's record of the paper, oldest first. arXiv serves the record from a cache that can be hours old, so a version submitted very recently may be missing.",
+          ),
+      })
+      .describe('A paper whose versions were read.'),
+    z
+      .object({
+        id: z.string().describe('arXiv paper ID without a version (e.g., "hep-th/9711200").'),
+        reason: z
+          .literal('history_unavailable')
+          .describe(
+            "arXiv's record of the paper's versions could not be read in this call. It says nothing about the paper or its versions, and a later call may read it.",
+          ),
+      })
+      .describe('A paper whose versions could not be read.'),
+  ])
+  .describe("One paper's dated versions, or history_unavailable in their place.");
+
+export type VersionHistory = z.infer<typeof VersionHistorySchema>;
+
 export interface PaperLookupResult {
+  /**
+   * The papers the mirror served: each `papers[].id` once, and the harvest time
+   * as {@link MirrorProvenance} reports it. Absent when it served none; every
+   * paper not named came from arXiv. One batch can draw on both.
+   */
+  from_mirror?: { harvested_at: string; ids: string[] };
   /** Requested IDs that returned no data, each with a stable reason the tool layer forwards verbatim. */
   not_found?: PaperLookupMiss[];
   papers: PaperMetadata[];
+  /** Dated versions per paper, set only by a lookup that asked for them. */
+  version_history?: VersionHistory[];
 }
 
 /**
@@ -197,7 +290,8 @@ export interface PassagePage {
   total_matches: number;
 }
 
-export interface PaperContent extends Partial<PassagePage> {
+/** One read of a paper's body, with the metadata it is served under. */
+export interface PaperRead extends Partial<PassagePage> {
   abstract_url: string;
   body_characters: number;
   content: string;
@@ -233,6 +327,9 @@ export interface PaperContent extends Partial<PassagePage> {
   total_characters: number;
   truncated: boolean;
 }
+
+/** `source` names where the body came from; the provenance covers the metadata alone. */
+export type PaperContent = PaperRead & MetadataProvenance;
 
 /**
  * Format a PaperMetadata into a Markdown block. Shared by search and get_metadata tools.

@@ -173,6 +173,35 @@ function atom(record: ArxivRawRecord): string {
 }
 
 describe('mirror and live search contract parity', () => {
+  /** When the mirror's one harvest completed. */
+  const HARVESTED_AT = '2024-01-23T00:00:00.000Z';
+
+  /**
+   * Both surfaces of a live answer as the mirror gives the same page: equal but
+   * for the fields that say which backend answered (#138).
+   */
+  function asMirrorServed(live: Awaited<ReturnType<typeof runToolContract>>) {
+    expect(live.structuredContent).toMatchObject({ metadataSource: 'arxiv_api' });
+    return {
+      structuredContent: {
+        ...(live.structuredContent as object),
+        metadataSource: 'mirror',
+        mirrorHarvestedAt: HARVESTED_AT,
+      },
+      content: live.content.map((block) =>
+        block.type === 'text'
+          ? {
+              ...block,
+              text: block.text.replace(
+                '**Metadata Source:** `arxiv_api`',
+                `**Metadata Source:** \`mirror\`\n**Mirror Harvested At:** \`${HARVESTED_AT}\``,
+              ),
+            }
+          : block,
+      ),
+    };
+  }
+
   let directory: string;
 
   beforeEach(async () => {
@@ -189,7 +218,7 @@ describe('mirror and live search contract parity', () => {
       store.applyBatch(records, []);
       store.writeHarvestState({
         status: 'complete',
-        completed_at: '2024-01-23T00:00:00.000Z',
+        completed_at: HARVESTED_AT,
         total_records: 3,
       });
     } finally {
@@ -454,7 +483,7 @@ describe('mirror and live search contract parity', () => {
     });
     const replayed = await runToolContract(arxivSearchPapers, { query: echo, ...order });
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(mirror.structuredContent).toEqual(live.structuredContent);
+    expect(mirror.structuredContent).toEqual(asMirrorServed(live).structuredContent);
     expect(ids(mirror)).toEqual(['2401.10005v1', '2401.10006v1', '2401.10007v1']);
     expect(ids(replayed)).toEqual(ids(mirror));
     expect(effectiveQuery(replayed)).toBe(sent[1]);
@@ -498,8 +527,9 @@ describe('mirror and live search contract parity', () => {
       const mirror = await runToolContract(arxivSearchPapers, input);
       expect(mirror.isError, JSON.stringify(mirror)).not.toBe(true);
       expect(fetch).toHaveBeenCalledTimes(1);
-      expect(mirror.structuredContent).toEqual(live.structuredContent);
-      expect(mirror.content).toEqual(live.content);
+      const expected = asMirrorServed(live);
+      expect(mirror.structuredContent).toEqual(expected.structuredContent);
+      expect(mirror.content).toEqual(expected.content);
       const papers = arxivSearchPapers.output.parse(mirror.structuredContent).papers;
       expect(papers.map((paper) => paper.id)).toEqual(
         page.map((record) => `${record.paper_id}${record.versions.at(-1)!.version}`),
@@ -594,6 +624,9 @@ describe('mirror and live metadata parity on arXiv-served record pairs (#89)', (
     );
   });
 
+  /** When the mirror's one harvest completed. */
+  const HARVESTED_AT = '2026-10-21T00:00:00.000Z';
+
   let directory: string;
 
   beforeEach(async () => {
@@ -610,7 +643,7 @@ describe('mirror and live metadata parity on arXiv-served record pairs (#89)', (
       store.applyBatch(parseListRecords(oai).records, []);
       store.writeHarvestState({
         status: 'complete',
-        completed_at: '2026-10-21T00:00:00.000Z',
+        completed_at: HARVESTED_AT,
         total_records: ids.length,
       });
     } finally {
@@ -673,10 +706,26 @@ describe('mirror and live metadata parity on arXiv-served record pairs (#89)', (
     expect(mirror.flatMap(papersOf).map((paper) => paper.id.replace(/v\d+$/, ''))).toEqual(
       compared,
     );
+    // Equal but for what says the mirror served every paper of the batch (#138).
     for (const [k, result] of mirror.entries()) {
       expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      expect(result.structuredContent).toEqual(live[k]?.structuredContent);
-      expect(result.content).toEqual(live[k]?.content);
+      const served = papersOf(result).map((paper) => paper.id);
+      expect(result.structuredContent).toEqual({
+        ...(live[k]?.structuredContent as object),
+        mirror_ids: served,
+        mirror_harvested_at: HARVESTED_AT,
+      });
+      const [block] = live[k]?.content ?? [];
+      const found = `Found ${served.length} of ${served.length} papers.`;
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: (block?.type === 'text' ? block.text : '').replace(
+            found,
+            `${found}\n\nFrom the local mirror, whose last harvest completed ${HARVESTED_AT}: ${served.join(', ')}. Any other paper came from arXiv.`,
+          ),
+        },
+      ]);
     }
   });
 

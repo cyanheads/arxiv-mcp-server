@@ -18,8 +18,10 @@ import type { MirrorReaderOpen, MirrorSearchPage, MirrorStore } from './store.js
 /** What `MirrorStore.search` takes. */
 export type MirrorSearchOptions = Parameters<MirrorStore['search']>[0];
 
-/** The mirror a search runs against: its file, and the calling thread's open store for it. */
+/** The mirror a call runs against: its file, and the calling thread's open store for it. */
 export interface ReadyMirror {
+  /** When the last completed harvest ended, as the readiness check read it, before any row. */
+  harvestedAt: string;
   path: string;
   store: MirrorStore;
 }

@@ -31,6 +31,7 @@ import {
 } from '@/services/arxiv/mirror/reader.js';
 import { MirrorStore, resetStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
+import type { ReadContentOptions, SearchOptions } from '@/services/arxiv/types.js';
 import { readCommonMarkText } from '../../helpers/commonmark-text.js';
 
 // Hoisted with the config mock: the search tool reads its config when it is
@@ -77,6 +78,9 @@ vi.mock('@/config/server-config.js', () => ({
 
 const mockFetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 vi.stubGlobal('fetch', mockFetch);
+
+const textOf = (result: { content: { type: string; text?: string }[] }): string =>
+  result.content.map((block) => block.text ?? '').join('\n');
 
 const mkRecord = (overrides: Partial<ArxivRawRecord> = {}): ArxivRawRecord => ({
   paper_id: '2401.00001',
@@ -999,8 +1003,6 @@ describe('ArxivService — mirror integration', () => {
       });
     const rateExceeded = (): Response =>
       new Response('Rate exceeded.', { status: 200, headers: { 'content-type': 'text/plain' } });
-    const textOf = (result: { content: { type: string; text?: string }[] }): string =>
-      result.content.map((block) => block.text ?? '').join('\n');
 
     // [failure, how the live API answers, what the detail names, requests sent]
     const failures: [string, () => void, string, number][] = [
@@ -1491,8 +1493,6 @@ describe('ArxivService — mirror integration', () => {
         status: 503,
         headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
       });
-    const textOf = (result: { content: { type: string; text?: string }[] }): string =>
-      result.content.map((block) => block.text ?? '').join('\n');
     /** The hostname of every request made so far, in order. */
     const hosts = (): string[] =>
       mockFetch.mock.calls.map(([request]) => new URL(String(request)).hostname);
@@ -1865,8 +1865,14 @@ describe('ArxivService — mirror integration', () => {
         pdf_url: 'https://arxiv.org/pdf/2401.10001v1',
         source: 'ar5iv',
         revision_unconfirmed: true,
+        metadata_source: 'mirror',
+        mirror_harvested_at: '2024-02-21T01:00:00Z',
+        mirror_fallback: true,
       });
       const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(readCommonMarkText(text)).toContain(
+        'Metadata source (not the body): mirror, whose last harvest completed 2024-02-21T01:00:00Z; used as a fallback because the live arXiv lookup failed or was too slow',
+      );
       expect(text).toContain('Mirror Paper One on Transformers');
       expect(text).toContain(
         '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2401.10001v1.',
@@ -1890,7 +1896,10 @@ describe('ArxivService — mirror integration', () => {
         const read = timed(service.readContent('2401.10001', {}, createMockContext()));
 
         await advance(14_999);
-        expect(read).toMatchObject({ at: 14_999, value: { paper_id: '2401.10001v9' } });
+        expect(read).toMatchObject({
+          at: 14_999,
+          value: { paper_id: '2401.10001v9', metadata_source: 'arxiv_api' },
+        });
         expect(contentRequests).toEqual(['https://arxiv.org/html/2401.10001v9']);
         await advance(20_000);
         expect(readSpy).not.toHaveBeenCalled();
@@ -2033,8 +2042,14 @@ describe('ArxivService — mirror integration', () => {
           abstract_url: 'https://arxiv.org/abs/2401.10002v3',
           source: 'ar5iv',
           revision_unconfirmed: true,
+          metadata_source: 'mirror',
+          mirror_harvested_at: '2024-02-21T01:00:00Z',
         });
+        expect(result.structuredContent).not.toHaveProperty('mirror_fallback');
         const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+        expect(readCommonMarkText(text)).toContain(
+          'Metadata source (not the body): mirror, whose last harvest completed 2024-02-21T01:00:00Z\n',
+        );
         expect(text).toContain('Mirror Paper Two on Astrophysics');
         expect(text).toContain('arXiv:2401.10002v3 | Source: ar5iv');
         expect(text).toContain('https://arxiv.org/abs/2401.10002v3');
@@ -2255,6 +2270,22 @@ describe('ArxivService — mirror integration', () => {
       expect(mockFetch).not.toHaveBeenCalled();
       expect(result.papers).toHaveLength(1);
       expect(result.papers[0]?.id).toBe('2401.10002v3');
+    });
+
+    it('refuses a term that starts with a wildcard before the mirror or arXiv is asked (#140)', async () => {
+      const searchSpy = vi.spyOn(MirrorStore.prototype, 'search');
+      try {
+        await expect(
+          service.search('cat:cs.LG AND ti:*ransformers', {}, createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.InvalidRequest,
+          data: { term: 'ti:*ransformers', reason: 'invalid_request' },
+        });
+        expect(searchSpy).not.toHaveBeenCalled();
+        expect(mockFetch).not.toHaveBeenCalled();
+      } finally {
+        searchSpy.mockRestore();
+      }
     });
 
     it('merges options.category into the structured filter', async () => {
@@ -3023,6 +3054,34 @@ describe('ArxivService — mirror integration', () => {
         }
       });
 
+      // An operand with no searchable word empties a conjunction on the mirror as
+      // it does on arXiv, and only there (#136).
+      it.each([
+        [{ query: '...', category: 'cs.LG' }, '`...` holds no searchable word'],
+        [{ query: 'ti:... AND ti:transformers' }, '`ti:...` holds no searchable word'],
+        [{ query: 'ti:xyzzy AND ti:transformers' }, 'Try broader search terms'],
+      ])('explains the empty mirror result of %j', async (args, notice) => {
+        initArxivService({ mirrorSearcher: searchInThread });
+        const result = await runToolContract(arxivSearchPapers, args);
+        expect(result.structuredContent).toMatchObject({
+          totalFound: 0,
+          papers: [],
+          notice: expect.stringContaining(notice),
+        });
+        const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+        expect(text).toContain(notice);
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it.each(['ti:... OR ti:transformers', 'ti:transformers ANDNOT ti:...'])(
+        'returns the papers of %s, whose other operand matches (#136)',
+        async (query) => {
+          const result = await service.search(query, {}, createMockContext());
+          expect(result.papers.map((p) => p.id)).toEqual(['2401.10001v1']);
+          expect(mockFetch).not.toHaveBeenCalled();
+        },
+      );
+
       it('clips a mixed phrase page at the live limit and reports the overshoot (#125)', async () => {
         initArxivService({ mirrorSearcher: searchInThread });
         mockFetch.mockResolvedValueOnce(
@@ -3540,9 +3599,6 @@ describe('ArxivService — mirror integration', () => {
     // A search without a free-text term, one category code aside, stops its
     // count at the cap and stays on the mirror, flagging the total as a floor.
     describe('a term-less count that stops at the cap (#78)', () => {
-      const textOf = (result: { content: { type: string; text?: string }[] }): string =>
-        result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
-
       it('flags a capped archive count on both surfaces of arxiv_search_papers, through start 10,000', async () => {
         seedBulk(50_000, 'ubiquitous');
         initArxivService();
@@ -3882,6 +3938,34 @@ describe('ArxivService — mirror integration', () => {
       // or "reproduces the result set" is passing for the wrong reason.
       const unfiltered = await service.search('ti:chronometry', { maxResults: 50 }, ctx);
       expect(replay.total_results).toBeLessThan(unfiltered.total_results);
+    });
+
+    // Issue #132: the mirror compared an impossible date as text and returned a
+    // plausible count for it.
+    it.each([
+      'ti:chronometry AND submittedDate:[202402300000 TO 202412310000]',
+      'ti:chronometry AND submittedDate:[202403100000 TO 202403102460]',
+      'ti:chronometry AND submittedDate:[202412310000 TO 202403100000]',
+      'ti:chronometry AND lastUpdatedDate:[202402300000 TO 202412310000]',
+    ])('refuses %s before the mirror or arXiv is asked (#132)', async (query) => {
+      const searchSpy = vi.spyOn(MirrorStore.prototype, 'search');
+      try {
+        await expect(service.search(query, {}, createMockContext())).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_date_range' },
+        });
+        expect(searchSpy).not.toHaveBeenCalled();
+        expect(mockFetch).not.toHaveBeenCalled();
+      } finally {
+        searchSpy.mockRestore();
+      }
+    });
+
+    it('reads a submitted_to past the ceiling as no upper bound (#132)', async () => {
+      const open = await idsOf({ submittedFrom: '2024-03-11' });
+      expect(open).toEqual(['2403.00004v1', '2403.00005v1', '2403.00006v1']);
+      expect(await idsOf({ submittedFrom: '2024-03-11', submittedTo: '9999-12-31' })).toEqual(open);
+      expect(await idsOf({ submittedTo: '9999-12-31' })).toEqual(await idsOf({}));
     });
   });
 
@@ -4650,8 +4734,6 @@ describe('ArxivService — mirror integration', () => {
     const rateLimited = () =>
       new Response('Rate exceeded.', { status: 200, headers: { 'content-type': 'text/plain' } });
     const recencyBypass = { maxResults: 5, sortBy: 'submitted', sortOrder: 'descending' } as const;
-    const textOf = (result: { content: { type: string; text?: string }[] }): string =>
-      result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
     /** A service whose every mirror search settles as `searcher` does. */
     const searchingWith = (searcher: MirrorSearcher) =>
       new ArxivService({ mirrorSearcher: searcher });
@@ -5058,6 +5140,656 @@ describe('ArxivService — mirror integration', () => {
         expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
         expect(textOf(bypassed)).toContain('arXiv rate limit exceeded');
         expect(JSON.stringify(bypassed)).not.toContain('malformed');
+      });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #138: every answer built from paper metadata says which backend
+  // served it, and a mirror answer says when the last completed harvest ended.
+  // -------------------------------------------------------------------------
+
+  describe('where the metadata came from (#138)', () => {
+    /** The `completed_at` the outer `beforeEach` seeds. */
+    const HARVESTED_AT = '2024-02-21T01:00:00Z';
+    const FROM_MIRROR = { metadata_source: 'mirror', mirror_harvested_at: HARVESTED_AT };
+    const FROM_ARXIV = { metadata_source: 'arxiv_api' };
+    const newestFirst = { sortBy: 'submitted', sortOrder: 'descending' } as const;
+
+    /** Every provenance key `result` carries, present-but-undefined ones included. */
+    const provenanceOf = (result: object) =>
+      Object.fromEntries(
+        Object.entries(result).filter(([key]) =>
+          ['metadata_source', 'mirror_harvested_at', 'mirror_fallback'].includes(key),
+        ),
+      );
+    const rateExceeded = (): Response =>
+      new Response('Rate exceeded.', { status: 200, headers: { 'content-type': 'text/plain' } });
+
+    /** Answer the arXiv API through `api` and every arxiv.org/html request with a short body. */
+    function serveHtmlAnd(api: () => Response): void {
+      mockFetch.mockImplementation(async (request) => {
+        const { hostname } = new URL(String(request));
+        if (hostname === 'export.arxiv.org') return api();
+        if (hostname !== 'arxiv.org') throw new Error(`Unexpected request: ${request}`);
+        return new Response('<html><body><article>Body text.</article></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      });
+    }
+
+    /** Point the service at a file holding papers whose first harvest never completed. */
+    async function useUnfinishedMirror(): Promise<void> {
+      resetStore();
+      configOverrides.mirrorPath = join(dir, 'unfinished.db');
+      const store = await MirrorStore.open(configOverrides.mirrorPath);
+      store.applyBatch([mkRecord({ paper_id: '2401.10001', title: 'Partial Cold Harvest' })], []);
+      store.writeHarvestState({ status: 'in_progress', started_at: '2024-02-22T00:00:00Z' });
+      store.close();
+    }
+
+    describe('search', () => {
+      // [path, what sets it up, query, options, requests sent, papers served, provenance]
+      const paths: [
+        string,
+        () => Promise<void> | void,
+        string,
+        SearchOptions,
+        number,
+        number,
+        object,
+      ][] = [
+        [
+          'the mirror off',
+          () => {
+            configOverrides.mirrorEnabled = false;
+            serveLivePaper();
+          },
+          'ti:transformers',
+          {},
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'a mirror whose first harvest has not completed',
+          async () => {
+            await useUnfinishedMirror();
+            serveLivePaper();
+          },
+          'ti:transformers',
+          {},
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        ['a mirror page', () => {}, 'ti:transformers', {}, 0, 1, FROM_MIRROR],
+        ['a mirror page with no matches', () => {}, 'ti:quasicrystal', {}, 0, 0, FROM_MIRROR],
+        [
+          'a mirror page past the end',
+          () => {},
+          'ti:transformers',
+          { start: 5 },
+          0,
+          0,
+          FROM_MIRROR,
+        ],
+        [
+          'a query the mirror cannot answer',
+          serveLivePaper,
+          'transformer ANDNOT cat:cs.AI',
+          {},
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'a term over the match cap',
+          () => {
+            vi.spyOn(MirrorStore.prototype, 'matchReachesCap').mockReturnValue(true);
+            serveLivePaper();
+          },
+          'transformers',
+          {},
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'a SQLite driver error',
+          () => {
+            vi.spyOn(MirrorStore.prototype, 'search').mockImplementation(() => {
+              throw sqliteDriverError();
+            });
+            serveLivePaper();
+          },
+          'transformers',
+          {},
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'a newest-first search arXiv answered',
+          () => {
+            configOverrides.mirrorRecentDaysLive = 2;
+            serveLivePaper();
+          },
+          'transformers',
+          newestFirst,
+          1,
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'a newest-first search arXiv answered with no matches',
+          () => {
+            configOverrides.mirrorRecentDaysLive = 2;
+            mockFetch.mockResolvedValue(atomResponse(ATOM_EMPTY));
+          },
+          'transformers',
+          newestFirst,
+          1,
+          0,
+          FROM_ARXIV,
+        ],
+        [
+          'a newest-first start past the results arXiv serves',
+          () => {
+            configOverrides.mirrorRecentDaysLive = 2;
+          },
+          'transformers',
+          { ...newestFirst, start: 10_000 },
+          0,
+          0,
+          FROM_MIRROR,
+        ],
+        [
+          'a newest-first search whose live request failed',
+          () => {
+            configOverrides.mirrorRecentDaysLive = 2;
+            mockFetch.mockResolvedValue(rateExceeded());
+          },
+          'transformers',
+          newestFirst,
+          1,
+          1,
+          { ...FROM_MIRROR, mirror_fallback: true },
+        ],
+        [
+          'a newest-first page past the end whose live request failed',
+          () => {
+            configOverrides.mirrorRecentDaysLive = 2;
+            mockFetch.mockResolvedValue(rateExceeded());
+          },
+          'transformers',
+          { ...newestFirst, start: 5 },
+          1,
+          0,
+          { ...FROM_MIRROR, mirror_fallback: true },
+        ],
+      ];
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it.each(paths)(
+        'reports what served %s',
+        async (_path, arrange, query, options, sent, served, expected) => {
+          await arrange();
+          const result = await service.search(query, options, createMockContext());
+
+          expect(mockFetch).toHaveBeenCalledTimes(sent);
+          expect(result.papers).toHaveLength(served);
+          expect(provenanceOf(result)).toEqual(expected);
+        },
+      );
+
+      it('carries a mirror answer on both surfaces of arxiv_search_papers, with no fallback', async () => {
+        initArxivService({ mirrorSearcher: searchInThread });
+        const result = await runToolContract(arxivSearchPapers, { query: 'ti:transformers' });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          metadataSource: 'mirror',
+          mirrorHarvestedAt: HARVESTED_AT,
+        });
+        expect(result.structuredContent).not.toHaveProperty('mirrorFallback');
+        expect(textOf(result)).toContain('**Metadata Source:** `mirror`');
+        expect(textOf(result)).toContain(`**Mirror Harvested At:** \`${HARVESTED_AT}\``);
+        expect(textOf(result)).not.toContain('Mirror Fallback');
+      });
+
+      it('carries an arXiv answer on both surfaces with nothing about a mirror', async () => {
+        configOverrides.mirrorEnabled = false;
+        serveLivePaper();
+        initArxivService();
+        const result = await runToolContract(arxivSearchPapers, { query: 'ti:transformers' });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({ metadataSource: 'arxiv_api' });
+        expect(result.structuredContent).not.toHaveProperty('mirrorHarvestedAt');
+        expect(result.structuredContent).not.toHaveProperty('mirrorFallback');
+        expect(textOf(result)).toContain('**Metadata Source:** `arxiv_api`');
+        expect(textOf(result)).not.toMatch(/Mirror (Harvested|Fallback)/);
+      });
+
+      it('reports the fallback beside the truncation guidance of a cut page, on both surfaces', async () => {
+        configOverrides.mirrorRecentDaysLive = 2;
+        seedBulk(3, 'ubiquitous');
+        mockFetch.mockResolvedValue(rateExceeded());
+        initArxivService({ mirrorSearcher: searchInThread });
+        const result = await runToolContract(arxivSearchPapers, {
+          query: 'ubiquitous',
+          max_results: 2,
+          sort_by: 'submitted',
+          sort_order: 'descending',
+        });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        const notice = '3 total matches. Page further with start=2, or refine the query.';
+        expect(result.structuredContent).toMatchObject({
+          metadataSource: 'mirror',
+          mirrorHarvestedAt: HARVESTED_AT,
+          mirrorFallback: true,
+          truncated: true,
+          notice,
+        });
+        const text = textOf(result);
+        expect(text).toContain('**Mirror Fallback:** true');
+        expect(text).toContain(`**Mirror Harvested At:** \`${HARVESTED_AT}\``);
+        expect(text).toContain(notice);
+      });
+
+      it('reports the source on an empty page beside its notice', async () => {
+        initArxivService({ mirrorSearcher: searchInThread });
+        const result = await runToolContract(arxivSearchPapers, { query: 'ti:quasicrystal' });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          papers: [],
+          metadataSource: 'mirror',
+          mirrorHarvestedAt: HARVESTED_AT,
+          notice: expect.stringContaining('No papers found.'),
+        });
+      });
+    });
+
+    describe('getPapers', () => {
+      const served = (...ids: string[]) => ({ harvested_at: HARVESTED_AT, ids });
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it.each<[string, string[], string[], ReturnType<typeof served>]>([
+        [
+          'each paper of an all-mirror batch',
+          ['2401.10002', '2401.10001'],
+          ['2401.10002v3', '2401.10001v1'],
+          served('2401.10002v3', '2401.10001v1'),
+        ],
+        [
+          'a paper named unversioned, pinned, and twice over once',
+          ['2401.10002', '2401.10002v3', '2401.10002'],
+          ['2401.10002v3', '2401.10002v3', '2401.10002v3'],
+          served('2401.10002v3'),
+        ],
+      ])('names %s', async (_label, ids, papers, expected) => {
+        const result = await service.getPapers(ids, createMockContext());
+
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(result.papers.map((p) => p.id)).toEqual(papers);
+        expect(result.from_mirror).toEqual(expected);
+      });
+
+      it('names the stored paper alone beside an ID only arXiv can serve', async () => {
+        serveLivePaper();
+        const result = await service.getPapers(['2402.99999', '2401.10001'], createMockContext());
+
+        expect(result.papers.map((p) => p.id)).toEqual(['2402.99999v1', '2401.10001v1']);
+        expect(result.from_mirror).toEqual(served('2401.10001v1'));
+      });
+
+      it('names the stored version alone beside another version of the paper served live', async () => {
+        mockFetch.mockResolvedValueOnce(atomResponse(ATOM_LIVE_V9));
+        const result = await service.getPapers(['2401.10001v9', '2401.10001'], createMockContext());
+
+        expect(idLists()).toEqual(['2401.10001v9']);
+        expect(result.papers.map((p) => p.id)).toEqual(['2401.10001v9', '2401.10001v1']);
+        expect(result.from_mirror).toEqual(served('2401.10001v1'));
+      });
+
+      it('names what the mirror served when the live lookup for the rest failed', async () => {
+        mockFetch.mockResolvedValueOnce(rateExceeded());
+        const result = await service.getPapers(['2402.99999', '2401.10001'], createMockContext());
+
+        expect(result.not_found).toMatchObject([{ reason: 'live_lookup_failed' }]);
+        expect(result.from_mirror).toEqual(served('2401.10001v1'));
+      });
+
+      it.each<[string, () => Promise<void> | void]>([
+        ['a ready mirror that holds none of the IDs', () => {}],
+        [
+          'the mirror off',
+          () => {
+            configOverrides.mirrorEnabled = false;
+          },
+        ],
+        ['a mirror whose first harvest has not completed', useUnfinishedMirror],
+        [
+          'a SQLite driver error',
+          () => {
+            vi.spyOn(MirrorStore.prototype, 'getPapersByIds').mockImplementation(() => {
+              throw sqliteDriverError();
+            });
+          },
+        ],
+      ])('names nothing with %s', async (_label, arrange) => {
+        await arrange();
+        serveLivePaper();
+        const result = await service.getPapers(['2402.99999'], createMockContext());
+
+        expect(result.papers.map((p) => p.id)).toEqual(['2402.99999v1']);
+        expect(result).not.toHaveProperty('from_mirror');
+      });
+
+      it('lists the mirror’s papers once on both surfaces of arxiv_get_metadata, beside a live and a malformed ID', async () => {
+        serveLivePaper();
+        initArxivService();
+        const result = await runToolContract(arxivGetMetadata, {
+          paper_ids: ['2401.10002', 'arXiv:2401.10002v3', 'not an id', '2402.99999', '2401.10001'],
+        });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(idLists()).toEqual(['2402.99999']);
+        const output = arxivGetMetadata.output.parse(result.structuredContent);
+        expect(output.papers.map((p) => p.id)).toEqual([
+          '2401.10002v3',
+          '2401.10002v3',
+          '2402.99999v1',
+          '2401.10001v1',
+        ]);
+        expect(output.mirror_ids).toEqual(['2401.10002v3', '2401.10001v1']);
+        expect(output.mirror_harvested_at).toBe(HARVESTED_AT);
+        expect(readCommonMarkText(textOf(result))).toContain(
+          `From the local mirror, whose last harvest completed ${HARVESTED_AT}: 2401.10002v3, 2401.10001v1. Any other paper came from arXiv.`,
+        );
+      });
+
+      it('says nothing about a mirror on either surface when arXiv served every paper', async () => {
+        configOverrides.mirrorEnabled = false;
+        serveLivePaper();
+        initArxivService();
+        const result = await runToolContract(arxivGetMetadata, { paper_ids: ['2402.99999'] });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(result.structuredContent).not.toHaveProperty('mirror_ids');
+        expect(result.structuredContent).not.toHaveProperty('mirror_harvested_at');
+        expect(textOf(result)).not.toContain('From the local mirror');
+      });
+
+      describe('with include_versions', () => {
+        /** Answer every version-record request with one `v1`, and refuse any other. */
+        function serveHistories(): void {
+          mockFetch.mockImplementation(async (request) => {
+            const url = new URL(String(request));
+            if (url.hostname !== 'oaipmh.arxiv.org') throw new Error(`Unexpected request: ${url}`);
+            const id = url.searchParams.get('identifier') ?? '';
+            return new Response(
+              `<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"><GetRecord><record>
+                <header><identifier>${id}</identifier><datestamp>2024-01-22</datestamp></header>
+                <metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                  <id>${id.replace('oai:arXiv.org:', '')}</id>
+                  <version version="v1"><date>Mon, 22 Jan 2024 00:00:00 GMT</date></version>
+                  <title>T</title><authors>A</authors><categories>cs.LG</categories><abstract>a</abstract>
+                </arXivRaw></metadata></record></GetRecord></OAI-PMH>`,
+              { headers: { 'content-type': 'text/xml' } },
+            );
+          });
+        }
+
+        it('names the mirror’s paper beside its history', async () => {
+          serveHistories();
+          initArxivService();
+          const result = await runToolContract(arxivGetMetadata, {
+            paper_ids: ['2401.10001'],
+            include_versions: true,
+          });
+
+          expect(result.isError, JSON.stringify(result)).not.toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            mirror_ids: ['2401.10001v1'],
+            mirror_harvested_at: HARVESTED_AT,
+            version_history: [{ id: '2401.10001', versions: [{ id: '2401.10001v1' }] }],
+          });
+        });
+
+        it('names nothing on an answer that holds a history and no paper', async () => {
+          configOverrides.mirrorFallbackLive = false;
+          serveHistories();
+          initArxivService();
+          const result = await runToolContract(arxivGetMetadata, {
+            paper_ids: ['2401.10001v9'],
+            include_versions: true,
+          });
+
+          expect(result.isError, JSON.stringify(result)).not.toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            papers: [],
+            not_found: [{ id: '2401.10001v9', reason: 'version_not_in_mirror' }],
+            version_history: [{ id: '2401.10001' }],
+          });
+          expect(result.structuredContent).not.toHaveProperty('mirror_ids');
+          expect(result.structuredContent).not.toHaveProperty('mirror_harvested_at');
+          expect(textOf(result)).not.toContain('From the local mirror');
+        });
+      });
+    });
+
+    describe('readContent', () => {
+      it.each<[string, string, ReadContentOptions, () => Response, number, object]>([
+        ['a live lookup', '2402.99999', {}, () => atomResponse(ATOM_LIVE_PAPER), 1, FROM_ARXIV],
+        [
+          'a pin of exactly the stored version, which sends no lookup',
+          '2401.10002v3',
+          {},
+          rateExceeded,
+          0,
+          FROM_MIRROR,
+        ],
+        [
+          'a pin of another version, answered live',
+          '2401.10001v9',
+          {},
+          () => atomResponse(ATOM_LIVE_V9),
+          1,
+          FROM_ARXIV,
+        ],
+        [
+          'an unversioned read whose live lookup failed',
+          '2401.10002',
+          {},
+          rateExceeded,
+          1,
+          { ...FROM_MIRROR, mirror_fallback: true },
+        ],
+        [
+          'the same read with find',
+          '2401.10002',
+          { find: 'body' },
+          rateExceeded,
+          1,
+          { ...FROM_MIRROR, mirror_fallback: true },
+        ],
+      ])('reports what served %s', async (_label, id, options, api, lookups, expected) => {
+        serveHtmlAnd(api);
+        const result = await service.readContent(id, options, createMockContext());
+
+        expect(idLists().filter(Boolean)).toHaveLength(lookups);
+        expect(provenanceOf(result)).toEqual(expected);
+        expect(result.source).toBe('arxiv_html');
+      });
+
+      it('reports arxiv_api with the mirror off', async () => {
+        configOverrides.mirrorEnabled = false;
+        serveHtmlAnd(() => atomResponse(ATOM_LIVE_PAPER));
+        const result = await service.readContent('2402.99999', {}, createMockContext());
+
+        expect(provenanceOf(result)).toEqual(FROM_ARXIV);
+      });
+
+      it('carries a find read’s fallback on both surfaces of arxiv_read_paper, apart from the body’s source', async () => {
+        serveHtmlAnd(rateExceeded);
+        initArxivService();
+        const result = await runToolContract(arxivReadPaper, {
+          paper_id: '2401.10002',
+          find: 'body',
+        });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          source: 'arxiv_html',
+          total_matches: 1,
+          metadata_source: 'mirror',
+          mirror_harvested_at: HARVESTED_AT,
+          mirror_fallback: true,
+        });
+        const text = readCommonMarkText(textOf(result));
+        expect(text).toContain('arXiv:2401.10002v3 | Source: arxiv_html |');
+        expect(text).toContain(
+          `Metadata source (not the body): mirror, whose last harvest completed ${HARVESTED_AT}; used as a fallback because the live arXiv lookup failed or was too slow`,
+        );
+      });
+    });
+
+    describe('arxiv://paper/{paperId}', () => {
+      const read = (paperId: string) =>
+        paperResource.handler(
+          { paperId },
+          createMockContext({ errors: paperResource.errors! }) as Parameters<
+            typeof paperResource.handler
+          >[1],
+        );
+
+      it('returns the paper with the mirror and its harvest time', async () => {
+        initArxivService();
+        const paper = (await read('2401.10001')) as object;
+
+        expect(paper).toMatchObject({
+          id: '2401.10001v1',
+          title: 'Mirror Paper One on Transformers',
+        });
+        expect(provenanceOf(paper)).toEqual(FROM_MIRROR);
+      });
+
+      it('returns the paper with arxiv_api alone when arXiv served it', async () => {
+        serveLivePaper();
+        initArxivService();
+        const paper = (await read('2402.99999')) as object;
+
+        expect(paper).toMatchObject({ id: '2402.99999v1', title: 'From Live API' });
+        expect(provenanceOf(paper)).toEqual(FROM_ARXIV);
+      });
+    });
+
+    describe('the harvest time around a refresh', () => {
+      const REFRESHED_AT = '2024-03-01T02:00:00.000Z';
+
+      /** Apply a refresh's page: one new paper, with the refresh still in progress or completed. */
+      async function refresh(state: 'in_progress' | 'complete'): Promise<void> {
+        const store = await MirrorStore.open(configOverrides.mirrorPath);
+        store.applyBatch(
+          [mkRecord({ paper_id: '2402.00001', title: 'Refreshed Transformers' })],
+          [],
+        );
+        store.writeHarvestState({
+          status: state,
+          started_at: '2024-03-01T00:00:00.000Z',
+          last_datestamp: '2024-02-29',
+          ...(state === 'complete' && { completed_at: REFRESHED_AT }),
+        });
+        store.close();
+      }
+
+      it('is the same before and during a refresh, and moves once it completes, on one open store', async () => {
+        serveHtmlAnd(rateExceeded);
+        const openSpy = vi.spyOn(MirrorStore, 'openReader');
+        try {
+          const harvestTimes = async () => {
+            const ctx = createMockContext();
+            const search = await service.search('ti:transformers', {}, ctx);
+            const lookup = await service.getPapers(['2401.10001'], ctx);
+            const read = await service.readContent('2401.10001v1', {}, ctx);
+            return {
+              found: search.total_results,
+              times: [
+                provenanceOf(search).mirror_harvested_at,
+                lookup.from_mirror?.harvested_at,
+                provenanceOf(read).mirror_harvested_at,
+              ],
+            };
+          };
+
+          expect(await harvestTimes()).toEqual({ found: 1, times: Array(3).fill(HARVESTED_AT) });
+          await refresh('in_progress');
+          // The refresh's page is already served; only a completed harvest moves the time.
+          expect(await harvestTimes()).toEqual({ found: 2, times: Array(3).fill(HARVESTED_AT) });
+          await refresh('complete');
+          expect(await harvestTimes()).toEqual({ found: 2, times: Array(3).fill(REFRESHED_AT) });
+          expect(openSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          openSpy.mockRestore();
+        }
+      });
+
+      it('is read before the rows, so a refresh completing in between never makes it too new', async () => {
+        const searching = new ArxivService({
+          mirrorSearcher: async (...search) => {
+            await refresh('complete');
+            return searchInThread(...search);
+          },
+        });
+        const result = await searching.search('ti:transformers', {}, createMockContext());
+
+        expect(result.total_results).toBe(2);
+        expect(provenanceOf(result)).toEqual(FROM_MIRROR);
+      });
+
+      it.each<[string, () => Promise<unknown>]>([
+        [
+          'a lookup',
+          async () =>
+            (await service.getPapers(['2401.10001'], createMockContext())).from_mirror
+              ?.harvested_at,
+        ],
+        [
+          'a read',
+          async () =>
+            provenanceOf(await service.readContent('2401.10001v1', {}, createMockContext()))
+              .mirror_harvested_at,
+        ],
+      ])('is read before the row of %s', async (_label, harvestTime) => {
+        serveHtmlAnd(rateExceeded);
+        const readRows = MirrorStore.prototype.getPapersByIds;
+        const rowsSpy = vi
+          .spyOn(MirrorStore.prototype, 'getPapersByIds')
+          .mockImplementation(function (this: MirrorStore, ids) {
+            const db = new Database(configOverrides.mirrorPath);
+            db.prepare('UPDATE harvest_state SET completed_at = ? WHERE id = 1').run(REFRESHED_AT);
+            db.close();
+            return readRows.call(this, ids);
+          });
+        try {
+          expect(await harvestTime()).toBe(HARVESTED_AT);
+          expect(rowsSpy).toHaveBeenCalledTimes(1);
+          expect(await harvestTime()).toBe(REFRESHED_AT);
+        } finally {
+          rowsSpy.mockRestore();
+        }
       });
     });
   });

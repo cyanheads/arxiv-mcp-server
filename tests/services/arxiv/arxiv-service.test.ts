@@ -15,19 +15,19 @@ import {
 import { pdfParser } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
+import { getArxivService, initArxivService } from '@/services/arxiv/arxiv-service.js';
 import {
   buildOutline,
   collapseMathML,
-  getArxivService,
-  initArxivService,
   isConversionFailurePage,
   isPlaceholderRender,
   resolveRelativeUrls,
   stripHtmlHead,
   stripLatexmlNoise,
-} from '@/services/arxiv/arxiv-service.js';
+} from '@/services/arxiv/html-body.js';
 import { extractInThread, extractInWorker } from '@/services/arxiv/pdf-text.js';
 import { PaperMetadataSchema, type SearchOptions } from '@/services/arxiv/types.js';
+import { readCommonMarkText } from '../../helpers/commonmark-text.js';
 import { type RecordedMetrics, recordMetrics } from '../../helpers/recorded-metrics.js';
 
 /** `ARXIV_NORMALIZE_CATEGORY_CASE`, on as shipped; a test turns it off to pin the old behavior (#118). */
@@ -1047,6 +1047,236 @@ describe('ArxivService.search', () => {
       service.search('q', { submittedFrom: '2024-05-01', submittedTo: '2024-04-01' }, ctx),
     ).rejects.toThrow(/is after submitted_to/);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  // Issue #132: arXiv answers HTTP 500 to a range holding a date that does not
+  // exist, and nothing to one that ends before it starts. Which stamps count as
+  // dates is tabled in date-window.test.ts; these prove the wiring.
+  describe('date ranges written in the query (#132)', () => {
+    const NOW_REFUSED = [
+      'ti:attention AND submittedDate:[201702300000 TO 201712310000]',
+      'submittedDate:[202301010000 TO 202301010061]',
+      'lastUpdatedDate:[201702300000 TO 201712310000]',
+      'lastUpdatedDate:[202301012400 TO 202301020000]',
+      'submittedDate:[20230230 TO 20230331]',
+      'submittedDate:[202312310000 TO 202301010000]',
+      'lastUpdatedDate:[202312310000 TO 202301010000]',
+      // Anywhere in the query, in any spelling arXiv is sent.
+      'ti:graph OR submittedDate:[201702300000 TO 201712310000]',
+      'ti:graph ANDNOT (cat:cs.CL AND (lastUpdatedDate:[201702300000 TO 201712310000]))',
+      'SUBMITTEDDATE:[ 201702300000 to 201712310000 ]',
+      // A bound that is not a stamp at all.
+      'submittedDate:[2023-01-01 TO 2023-12-31]',
+      'lastUpdatedDate:[2023-01-01T00:00:00Z TO NOW]',
+      'submittedDate:[* TO 202301010000]',
+    ];
+
+    it.each(NOW_REFUSED)('refuses %s before any request', async (query) => {
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+      await expect(getArxivService().search(query, {}, createMockContext())).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_date_range' },
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('names the range, the bound at fault, and a form that works', async () => {
+      const failure = (query: string) =>
+        getArxivService()
+          .search(query, {}, createMockContext())
+          .catch((err: unknown) => err as McpError);
+
+      const impossible = await failure('lastUpdatedDate:[ 201702280000 TO 201702300000 ]');
+      expect(impossible).toMatchObject({
+        message:
+          "'201702300000' in lastUpdatedDate:[201702280000 TO 201702300000] is not a date arXiv can read. Write each bound as YYYYMMDDHHMM in UTC, with a day that exists, hour 00-23, and minute 00-59, e.g. lastUpdatedDate:[202401010000 TO 202401312359].",
+        data: {
+          range: 'lastUpdatedDate:[201702280000 TO 201702300000]',
+          bound: '201702300000',
+          reason: 'invalid_date_range',
+        },
+      });
+      const open = await failure('submittedDate:[20230101 TO *]');
+      expect(open).toMatchObject({
+        message:
+          "'*' in submittedDate:[20230101 TO *] is not a date arXiv can read. Write each bound as YYYYMMDDHHMM in UTC, with a day that exists, hour 00-23, and minute 00-59, e.g. submittedDate:[202401010000 TO 202401312359]. For an open end, write 190001010000 as the first bound or 300001010000 as the second.",
+        data: { bound: '*', reason: 'invalid_date_range' },
+      });
+      // The first unreadable bound is named, and the open end beside it is still answered.
+      const both = await failure('submittedDate:[2023-01-01 TO *]');
+      expect(both).toMatchObject({
+        message:
+          "'2023-01-01' in submittedDate:[2023-01-01 TO *] is not a date arXiv can read. Write each bound as YYYYMMDDHHMM in UTC, with a day that exists, hour 00-23, and minute 00-59, e.g. submittedDate:[202401010000 TO 202401312359]. For an open end, write 190001010000 as the first bound or 300001010000 as the second.",
+        data: { bound: '2023-01-01', reason: 'invalid_date_range' },
+      });
+      const reversed = await failure('ti:x AND submittedDate:[2024 TO 202301]');
+      expect(reversed).toMatchObject({
+        message:
+          'submittedDate:[2024 TO 202301] starts after it ends. Put the earlier bound first: submittedDate:[202301 TO 2024].',
+        data: {
+          range: 'submittedDate:[2024 TO 202301]',
+          bound: '2024',
+          reason: 'invalid_date_range',
+        },
+      });
+    });
+
+    it('fails the tool call on both surfaces, with a recovery that covers the query', async () => {
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'submittedDate:[201702300000 TO 201712310000]',
+      });
+      const recovery = arxivSearchPapers.errors?.find(
+        (entry) => entry.reason === 'invalid_date_range',
+      )?.recovery;
+      expect(recovery).toContain('[YYYYMMDDHHMM TO YYYYMMDDHHMM]');
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining("'201702300000' in submittedDate:["),
+          data: {
+            bound: '201702300000',
+            reason: 'invalid_date_range',
+            recovery: { hint: recovery },
+          },
+        },
+      });
+      const text = readCommonMarkText(
+        result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      );
+      expect(text).toContain("'201702300000' in submittedDate:[201702300000 TO 201712310000]");
+      expect(text).toContain(`Recovery: ${recovery}`);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'submittedDate:[2023 TO 202301]',
+      'submittedDate:[20230101 TO 20230131]',
+      'submittedDate:[2023010125 TO 2023010300]',
+      'submittedDate:[20230101000061 TO 20230131000000]',
+      'submittedDate:[202301010000 TO 202301010000]',
+      'lastUpdatedDate:[202402290000 TO 202403010000]',
+      'submittedDate:[199101010000 TO 300001010000]',
+      // No date to check: quoted text, a name in another case, a range with text
+      // on its end, and a range arXiv's syntax does not close.
+      'ti:"submittedDate:[201702300000 TO 201712310000]"',
+      'LASTUPDATEDDATE:[201702300000 TO 201712310000]',
+      'submittedDate:[201702300000 TO 201712310000]x',
+      'submittedDate:[201702300000 TO',
+    ])('still sends %s as written', async (query) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(query, {}, createMockContext());
+      const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+      expect(url.searchParams.get('search_query')).toBe(query);
+      expect(result.effective_query).toBe(query);
+    });
+
+    it('closes a window at the ceiling when submitted_to lies past it', async () => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(
+        'ti:attention AND cat:cs.CL',
+        { submittedFrom: '2024-01-01', submittedTo: '9999-12-31' },
+        createMockContext(),
+      );
+      expect(result.effective_query).toBe(
+        '(ti:attention AND cat:cs.CL) AND submittedDate:[202401010000 TO 300001010000]',
+      );
+    });
+
+    // Whatever window the bounds name, the echo has to pass the check above.
+    it.each([
+      { submittedTo: '1850-01-01' },
+      { submittedTo: '1990-12-31' },
+      { submittedTo: '9999-12-31' },
+      { submittedFrom: '3500-01-01' },
+      { submittedFrom: '3500-01-01', submittedTo: '9999-12-31' },
+      { submittedFrom: '3000-01-02', submittedTo: '3000-01-02' },
+    ])('replays the echo of a window at the edge of the sentinels: %j', async (options) => {
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+      const first = await getArxivService().search(undefined, options, createMockContext());
+      const replay = await getArxivService().search(first.effective_query, {}, createMockContext());
+      expect(first.effective_query).toMatch(/^submittedDate:\[\d{12} TO \d{12}\]$/);
+      expect(replay.effective_query).toBe(first.effective_query);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // Issue #140: arXiv answers HTTP 500 to a term that starts with a wildcard.
+  // Which terms those are is tabled in query.test.ts; these prove the wiring.
+  describe('a term that starts with a wildcard (#140)', () => {
+    it.each([
+      'ti:*ransformer',
+      'ti:?ransformer',
+      '*',
+      '?',
+      'cat:cs.CL AND ti:*ransformer',
+      'ti:graph OR (au:hinton ANDNOT *ransformer)',
+      'doi:*PhysRevD',
+    ])('refuses %s before any request', async (query) => {
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+      await expect(getArxivService().search(query, {}, createMockContext())).rejects.toMatchObject({
+        code: JsonRpcErrorCode.InvalidRequest,
+        data: { reason: 'invalid_request' },
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'cat:cs.CL AND ti:*ransformer',
+        'ti:*ransformer',
+        "arXiv cannot search 'ti:*ransformer': it starts with a * or ? wildcard. Put at least one letter or digit before the wildcard, as in ti:transform*.",
+      ],
+      [
+        'what is attention ?',
+        '?',
+        "arXiv cannot search '?': it starts with a * or ? wildcard. Remove it, or put at least one letter or digit before the wildcard.",
+      ],
+      [
+        'doi:*PhysRevD.50.4079',
+        'doi:*PhysRevD.50.4079',
+        "arXiv cannot search 'doi:*PhysRevD.50.4079': it starts with a * or ? wildcard. Give the DOI from its start, as in doi:10.1103/PhysRevD.50.4079.",
+      ],
+    ])('names the term in %s and what to change', async (query, term, message) => {
+      const err = await getArxivService()
+        .search(query, {}, createMockContext())
+        .catch((caught: unknown) => caught as McpError);
+      expect(err).toMatchObject({ message, data: { term, reason: 'invalid_request' } });
+    });
+
+    it('fails the tool call on both surfaces, with a recovery that names the wildcard', async () => {
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'ti:*ransformer AND cat:cs.CL',
+      });
+      const recovery = arxivSearchPapers.errors?.find(
+        (entry) => entry.reason === 'invalid_request',
+      )?.recovery;
+      expect(recovery).toContain('before a * or ? wildcard');
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidRequest,
+          message: expect.stringContaining("arXiv cannot search 'ti:*ransformer'"),
+          data: { reason: 'invalid_request', recovery: { hint: recovery } },
+        },
+      });
+      const text = readCommonMarkText(
+        result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      );
+      expect(text).toContain("arXiv cannot search 'ti:*ransformer'");
+      expect(text).toContain(`Recovery: ${recovery}`);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['ti:*', 'jr: *', 'ti:superconduct*', 'what?', 'ti:"*ransformer"', 'cat:c?.CL'])(
+      'still sends %s as written',
+      async (query) => {
+        mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+        await getArxivService().search(query, {}, createMockContext());
+        const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+        expect(url.searchParams.get('search_query')).toBe(query);
+      },
+    );
   });
 
   it('wraps multi-word unprefixed queries so category scopes the whole expression', async () => {
@@ -3776,7 +4006,7 @@ describe('ArxivService.readContent', () => {
   it('pages the last chunk of article content, not footer chrome', async () => {
     const page = corpusPage('render/arxiv-2409.09856v3');
     // The cleaned body's length, as the fixture's expected.json records it.
-    const bodyCharacters = 349_957;
+    const bodyCharacters = 356_652;
     const result = await readPage('2409.09856v3', page, 'arxiv_html', {
       maxCharacters: 100_000,
       start: bodyCharacters - 5_000,
@@ -4193,12 +4423,144 @@ describe('HTML cleaning passes', { timeout: 30_000 }, () => {
 </section>`);
   });
 
+  it('keeps the id a fragment link points to on its element, and drops every other id (#133)', () => {
+    const article = `<section id="S1" class="ltx_section">
+<h2 class="ltx_title ltx_title_section">1 Introduction</h2>
+<div id="S1.p1" class="ltx_para"><p id="S1.p1.1" class="ltx_p">By (<a href="#S1.E3" title="In 1 Introduction" class="ltx_ref">3</a>) and <cite class="ltx_cite">[<a href="#bib.bib1" title="" class="ltx_ref">1</a>]</cite>, again (<a href="#S1.E3" class="ltx_ref">3</a>).</p></div>
+<table id="S1.E3" class="ltx_equation ltx_eqn_table"><tbody><tr id="S1.E3.r1" class="ltx_equation ltx_eqn_row"><td class="ltx_eqn_cell">x</td></tr></tbody></table>
+</section>
+<section id="bib" class="ltx_bibliography"><ul class="ltx_biblist"><li id="bib.bib1" class="ltx_bibitem">A. Author.</li><li id="bib.bib2" class="ltx_bibitem">B. Author.</li></ul></section>`;
+
+    expect(stripLatexmlNoise(article)).toBe(`<section class="ltx_section">
+<h2 class="ltx_title ltx_title_section">1 Introduction</h2>
+<div><p>By (<a href="#S1.E3">3</a>) and <cite>[<a href="#bib.bib1">1</a>]</cite>, again (<a href="#S1.E3">3</a>).</p></div>
+<table id="S1.E3"><tbody><tr><td>x</td></tr></tbody></table>
+</section>
+<section class="ltx_bibliography"><ul><li id="bib.bib1">A. Author.</li><li>B. Author.</li></ul></section>`);
+  });
+
+  it.each([
+    ['dots and colons', '#eq:a.b:c', 'eq:a.b:c'],
+    ['a percent-encoded fragment', '#caf%C3%A9%20%5B1%5D', 'café [1]'],
+    ['a character reference in the link', '#a&amp;b', 'a&#38;b'],
+    ['a character reference in the id', '#a&b', 'a&amp;b'],
+    ['a percent sign that encodes nothing', '#100%-x%zz', '100%-x%zz'],
+    ['percent-encoded bytes beside a stray percent sign', '#5%-%C3%A9', '5%-é'],
+    ['an id that itself reads as percent-encoded', '#x%41', 'x%41'],
+  ])('finds the target of a link spelled with %s (#133)', (_case, href, id) => {
+    const link = `<a href="${href}">1</a>`;
+    expect(stripLatexmlNoise(`${link}<li id="${id}">x</li><li id="other">y</li>`)).toBe(
+      `${link}<li id="${id}">x</li><li>y</li>`,
+    );
+  });
+
+  it('keeps no id for a link that names another page, nothing, or a target the article lacks (#133)', () => {
+    const links =
+      '<a href="https://example.org/a.html#S1">a</a><a href="b.html#S1">b</a><a href="#">c</a>' +
+      '<a href="">d</a><a href="#S9">e</a><a href="#s1">f</a><p>href="#S1"</p>';
+    expect(stripLatexmlNoise(`${links}<p id="S1">x</p><p id="">y</p>`)).toBe(
+      `${links}<p>x</p><p>y</p>`,
+    );
+  });
+
+  it('reads ids from tags only, so one quoted in the text stays and takes no link from its target (#133)', () => {
+    const quoted = '<pre>&lt;div id="S1"&gt; &lt;b id="b2"&gt;</pre>';
+    expect(stripLatexmlNoise(`<a href="#S1">1</a>${quoted}<p id="S1">x</p><p id="p2">y</p>`)).toBe(
+      `<a href="#S1">1</a>${quoted}<p id="S1">x</p><p>y</p>`,
+    );
+  });
+
+  it('strips classes from tags only, so one quoted in the text stays', () => {
+    const quoted = '<pre>&lt;i class="ltx_text"&gt; class="ltx_p"</pre>';
+    expect(
+      stripLatexmlNoise(`${quoted}<p class="ltx_p">x</p><i lang="en"  class="ltx_i">y</i>`),
+    ).toBe(`${quoted}<p>x</p><i lang="en">y</i>`);
+  });
+
+  it('keeps only the first of two elements with the linked id, the one a browser goes to (#133)', () => {
+    expect(
+      stripLatexmlNoise('<a href="#x">1</a><p id="x">first</p><p id="x">second</p><p id="y">z</p>'),
+    ).toBe('<a href="#x">1</a><p id="x">first</p><p>second</p><p>z</p>');
+    // The first copy sits in math, so the second is still no target.
+    expect(
+      stripLatexmlNoise(
+        '<a href="#x">1</a><math id="x"><annotation encoding="application/x-tex">a</annotation></math><p id="x">b</p>',
+      ),
+    ).toBe('<a href="#x">1</a><span id="x"></span>$a$<p>b</p>');
+  });
+
+  it('keeps a wrapper span a link points to, and an attribute-less one still unwraps (#133)', () => {
+    expect(
+      stripLatexmlNoise(
+        '<p><a href="#fn1" class="ltx_ref">1</a> <span id="fn1" class="ltx_note ltx_role_footnote"><sup class="ltx_note_mark">1</sup><span id="fn1.1" class="ltx_note_outer">Note.</span></span></p>',
+      ),
+    ).toBe('<p><a href="#fn1">1</a> <span id="fn1"><sup>1</sup>Note.</span></p>');
+  });
+
+  it('keeps a linked id on the table element its span tabular becomes (#133)', () => {
+    expect(
+      stripLatexmlNoise(
+        '<a href="#T1">1</a><span id="T1" class="ltx_tabular"><span id="T1.1" class="ltx_tr"><span class="ltx_td" id="T1.1.1">x</span></span></span><a href="#T1.1.1">x</a>',
+      ),
+    ).toBe(
+      '<a href="#T1">1</a><table id="T1"><tr><td id="T1.1.1">x</td></tr></table><a href="#T1.1.1">x</a>',
+    );
+  });
+
+  it('leaves an empty anchor before the TeX for each linked id on or inside a <math> (#133)', () => {
+    const tex = '<annotation encoding="application/x-tex">a&lt;b</annotation>';
+    const links = '<a href="#E1.m1">1</a><a href="#E1.r2">2</a>';
+    expect(
+      stripLatexmlNoise(
+        `${links}<p>Let <math id="E1.m1" class="ltx_Math"><semantics><mtable><mtr id="E1.r1"></mtr><mtr id="E1.r2"></mtr></mtable>${tex}</semantics></math> and <math id="E2.m1">${tex}</math>.</p>`,
+      ),
+    ).toBe(`${links}<p>Let <span id="E1.m1"></span><span id="E1.r2"></span>$a<b$ and $a<b$.</p>`);
+    // Text set inside math can hold math of its own: the outer element is the one that goes.
+    expect(
+      stripLatexmlNoise(
+        `<a href="#in">1</a>x<math><mtext>if <math id="in"><mi>y</mi></math></mtext>`,
+      ),
+    ).toBe('<a href="#in">1</a>x<span id="in"></span></mtext>');
+  });
+
+  it('leaves an empty anchor for each linked id a \\phantom span takes with it (#133)', () => {
+    const links = '<a href="#h">1</a><a href="#h.1">2</a><a href="#h.m">3</a>';
+    expect(
+      stripLatexmlNoise(
+        `${links}<td>a<span id="h" style="visibility:hidden">0<em id="h.1">1</em><em id="h.2">2</em><math id="h.m"><annotation encoding="application/x-tex">z</annotation></math></span>17.7</td>`,
+      ),
+    ).toBe(
+      `${links}<td>a<span id="h"></span><span id="h.1"></span><span id="h.m"></span>17.7</td>`,
+    );
+  });
+
+  it.each(RENDER_PAGES)(
+    'changes neither the text nor the outline of %s on %s by keeping link targets (#133)',
+    (_name, _rung, page) => {
+      const article = stripHtmlHead(page);
+      const body = stripLatexmlNoise(article);
+      // The same article with nothing linking into it, so no id has a reason to stay.
+      const unlinked = stripLatexmlNoise(article.replaceAll(' href="#', ' href="'));
+      const text = (html: string) => html.replace(/<[a-zA-Z/][^<>]*>/g, '');
+      const titles = (html: string) => {
+        const { entries, omittedLevels } = buildOutline(html);
+        return { omittedLevels, entries: entries.map(({ level, title }) => ({ level, title })) };
+      };
+
+      expect(unlinked).not.toMatch(/<[^<>]*\sid="/);
+      expect(text(body)).toBe(text(unlinked));
+      expect(titles(body)).toEqual(titles(unlinked));
+    },
+  );
+
   it('strips a noise attribute together with the whole whitespace run before it', () => {
     expect(stripLatexmlNoise('<p \n  class="ltx_p"  id="p1">x</p>')).toBe('<p>x</p>');
     expect(stripLatexmlNoise('<h2   class="ltx_title ltx_title_section"\tid="S1">')).toBe(
       '<h2   class="ltx_title ltx_title_section">',
     );
-    expect(stripLatexmlNoise('<span class="other">  class="ltx_x"')).toBe('<span class="other">');
+    expect(stripLatexmlNoise('<p class="other"  class="ltx_x">x</p>')).toBe(
+      '<p class="other">x</p>',
+    );
   });
 
   it('drops every style attribute and the title on links, keeping a title elsewhere and the structural class (#94)', () => {
@@ -4279,6 +4641,69 @@ describe('HTML cleaning passes', { timeout: 30_000 }, () => {
     expectLinear('\n', stripLatexmlNoise);
     expectLinear(' x', stripLatexmlNoise);
   });
+
+  it('keeps the link-target pass linear in page length, every link and id distinct (#133)', () => {
+    /** About `size` characters of `unit(n)` for n = 0, 1, 2, …, so no two ids or links repeat. */
+    const distinct = (size: number, unit: (n: number) => string) => {
+      const parts: string[] = [];
+      for (let n = 0, length = 0; length < size; n++) {
+        const part = unit(n);
+        parts.push(part);
+        length += part.length;
+      }
+      return parts.join('');
+    };
+    expectLinear('x', (s) =>
+      stripLatexmlNoise(distinct(s.length, (n) => `<a href="#S${n}">1</a><p id="S${n}">x</p>`)),
+    );
+    expectLinear('x', (s) =>
+      stripLatexmlNoise(
+        distinct(s.length, (n) => `<a href="#m${n}">1</a><math id="m${n}"><mi>x</mi></math>`),
+      ),
+    );
+    // One <math>, then one hidden span, holding every target.
+    expectLinear('x', (s) =>
+      stripLatexmlNoise(
+        `<math>${distinct(s.length, (n) => `<a href="#m${n}">1</a><mi id="m${n}">x</mi>`)}</math>`,
+      ),
+    );
+    expectLinear('x', (s) =>
+      stripLatexmlNoise(
+        `<span style="visibility:hidden">${distinct(s.length, (n) => `<a href="#h${n}">1</a><em id="h${n}">x</em>`)}</span>`,
+      ),
+    );
+  }, 0);
+
+  it('keeps the link-target pass linear on one id and link repeated, unclosed math, and one long tag (#133)', () => {
+    expectLinear('<a href="#x"><p id="x">', stripLatexmlNoise);
+    expectLinear('<math><mi id="x">', (s) => stripLatexmlNoise(`<a href="#x">${s}`));
+    expectLinear('<a href="#', stripLatexmlNoise);
+    expectLinear(' href="#x" id="x"', (s) => stripLatexmlNoise(`<p${s}>`));
+    expectLinear(' id="x', (s) => stripLatexmlNoise(`<a href="#x"><p${s}>`));
+    expectLinear(' ', (s) => stripLatexmlNoise(`<a href="#x"><p${s}id="x">`));
+    expectLinear('§1 x', (s) => stripLatexmlNoise(`<a href="#${s}\ny"><p id="${s}\ny">`));
+    expectLinear('  \r\n', (s) => stripLatexmlNoise(`<a${s}href="#x"><p${s}id="x">`));
+  }, 0);
+
+  it('keeps the fragment decode linear in fragment length (#133)', () => {
+    const link = (s: string) => stripLatexmlNoise(`<a href="#${s}"><p id="x">`);
+    expectLinear('%C3%A9', link);
+    expectLinear('%4', link);
+    expectLinear('%', link);
+    expectLinear('&#', link);
+    expectLinear('&a', link);
+    expectLinear('a', (s) => link(`&${s}`));
+  }, 0);
+
+  it('keeps the heading title linear over the link targets inside it (#133)', () => {
+    const headings = (run: string) =>
+      `<h2 class="ltx_title ltx_title_section">${run.repeat(Math.floor(3_900 / run.length))}</h2>`;
+    expectLinear(headings('<span id="x">'), buildOutline);
+    expectLinear(headings('<span id="x">a</span>'), buildOutline);
+    expectLinear(headings('<span id="'), buildOutline);
+    expectLinear(headings('<span id="x"  \r\n'), buildOutline);
+    expectLinear(headings(`<span${' '.repeat(3_800)}`), buildOutline);
+  }, 0);
 
   it('keeps the noise-attribute value read linear in page length', () => {
     expectLinear(' class="ltx_x ', stripLatexmlNoise);
@@ -4703,6 +5128,18 @@ describe('buildOutline', () => {
     );
 
     expect(buildOutline(body).entries.map((e) => e.title)).toEqual(['2 Results [1]']);
+  });
+
+  it('reads a title through the link targets inside it, adding no space (#133)', () => {
+    const titles = (body: string) => buildOutline(body).entries.map((e) => e.title);
+    expect(
+      titles(
+        heading(2, 'non<span id="S1.m1"></span>$p$-adic <span id="x">sub</span>groups') +
+          heading(2, 'A<span id="y">B<span lang="de">C</span>D</span>E <a href="#x">1</a>'),
+      ),
+    ).toEqual(['non$p$-adic subgroups', 'AB C DE 1']);
+    // Only a span kept for its id unwraps: any other tag still separates words.
+    expect(titles(heading(2, 'A<span>B</span>C<em id="z">D</em>E'))).toEqual(['A B C D E']);
   });
 
   it('decodes only the six named references it knows, never an object property (#119)', () => {

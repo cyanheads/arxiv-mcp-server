@@ -923,8 +923,7 @@ function answer(
 }
 
 type Answer =
-  | HostBehavior
-  | ((signal: AbortSignal | null | undefined) => Promise<Response> | Response);
+  HostBehavior | ((signal: AbortSignal | null | undefined) => Promise<Response> | Response);
 
 /** The host a request went to, told apart by hostname and, on arxiv.org, by path. */
 function hostOf(request: string): Host {

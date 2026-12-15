@@ -108,6 +108,7 @@ export type CheckName =
   | 'outline_cap'
   | 'outline_headings'
   | 'markup'
+  | 'link_targets'
   | 'urls'
   | 'article_end'
   | 'pdf_shape';
@@ -246,12 +247,35 @@ function reasonOf(error: unknown): unknown {
   return (error as { data?: { reason?: unknown } } | null)?.data?.reason;
 }
 
+/** The ids of the elements in `html`, in document order. */
+function elementIds(html: string): string[] {
+  return [...html.matchAll(/<[a-zA-Z][^<>]*\sid="([^"]*)"/g)].map((m) => m[1] ?? '');
+}
+
+/**
+ * The elements of a served page's article that its own `href="#…"` links point
+ * to, by id. Links and ids are compared as written: no fixture encodes either.
+ */
+function linkTargets(page: string): Set<string> {
+  const article = page.slice(page.indexOf('<article'), page.lastIndexOf('</article>'));
+  const fragments = new Set(
+    [...article.matchAll(/<[a-zA-Z][^<>]*\shref="#([^"]+)"/g)].map((m) => m[1]),
+  );
+  return new Set(elementIds(article).filter((id) => fragments.has(id)));
+}
+
 /**
  * The read invariants. A `render` or `pdf` fixture is served from its rung and
  * paged at 100,000 characters; an `empty` fixture is no render, so the chain
  * requests the next rung (served here as absent, ending in `content_unavailable`).
+ * `served` is the document the read was answered with.
  */
-export function readViolations(kind: string, meta: FixtureMeta, read: ReadOutcome): Violation[] {
+export function readViolations(
+  kind: string,
+  meta: FixtureMeta,
+  read: ReadOutcome,
+  served: Uint8Array,
+): Violation[] {
   const violations: Violation[] = [];
   const add = (check: CheckName, detail: string) => violations.push({ check, detail });
 
@@ -382,10 +406,17 @@ export function readViolations(kind: string, meta: FixtureMeta, read: ReadOutcom
     );
   }
 
-  // Cleaning: no MathML, ids, styles, link titles, bare spans, non-structural classes, or relative links.
+  // Links: every element the article links to keeps its id, once, and nothing else has one.
+  const targets = linkTargets(new TextDecoder().decode(served));
+  const ids = elementIds(body);
+  const lost = [...targets.difference(new Set(ids))];
+  if (lost.length > 0) add('link_targets', `linked ids missing ${sample(lost)}`);
+  const strayIds = ids.filter((id) => !targets.delete(id));
+
+  // Cleaning: no MathML, unlinked ids, styles, link titles, bare spans, non-structural classes, or relative links.
   const markup: string[] = [];
   if (/<math\b/i.test(body)) markup.push('<math');
-  if (/\sid="/i.test(body)) markup.push('id="');
+  if (strayIds.length > 0) markup.push(`ids ${sample(strayIds)}`);
   if (/<[a-zA-Z][^<>]*\sstyle="/.test(body)) markup.push('style="');
   if (/<a\s(?:[^<>]*\s)?title="/.test(body)) markup.push('<a title="');
   if (/<span\s*>/.test(body)) markup.push('<span>');

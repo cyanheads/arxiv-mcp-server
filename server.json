@@ -51,7 +51,7 @@
         },
         {
           "name": "ARXIV_READ_TIMEOUT_MS",
-          "description": "Time budget for one arxiv_read_paper call — its metadata lookup, every content request and retry, and PDF text extraction (ms).",
+          "description": "Time budget for one arxiv_read_paper call or one arxiv_get_metadata call with include_versions — the metadata lookup, every request and retry after it, and PDF text extraction (ms).",
           "format": "string",
           "isRequired": false,
           "default": "50000"
@@ -72,7 +72,7 @@
         },
         {
           "name": "ARXIV_CLAMP_LIMITS",
-          "description": "Serve a max_results above the page cap (500) at the cap. Set false to reject it.",
+          "description": "Serve a max_results above the page cap (500) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above 500 and a paper_ids list over 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -146,7 +146,7 @@
         },
         {
           "name": "ARXIV_READ_TIMEOUT_MS",
-          "description": "Time budget for one arxiv_read_paper call — its metadata lookup, every content request and retry, and PDF text extraction (ms).",
+          "description": "Time budget for one arxiv_read_paper call or one arxiv_get_metadata call with include_versions — the metadata lookup, every request and retry after it, and PDF text extraction (ms).",
           "format": "string",
           "isRequired": false,
           "default": "50000"
@@ -167,7 +167,7 @@
         },
         {
           "name": "ARXIV_CLAMP_LIMITS",
-          "description": "Serve a max_results above the page cap (500) at the cap. Set false to reject it.",
+          "description": "Serve a max_results above the page cap (500) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above 500 and a paper_ids list over 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

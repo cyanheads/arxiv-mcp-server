@@ -1,6 +1,7 @@
 /**
- * @fileoverview Tests for the OAI-PMH parser, its character-reference decoding
- * and the live Atom parser's matching decode (#88), tombstone handling, and
+ * @fileoverview Tests for the OAI-PMH parser, its read of one record's versions
+ * (#139), its character-reference decoding and the live Atom parser's matching
+ * decode (#88), tombstone handling, and
  * `harvestPages`' failed-fetch path: recovery from a rejected resumption token
  * and its progress guard (#50, #59), and the init-only wait through an
  * upstream outage (#61), and an error response whose body stalls or drops
@@ -21,6 +22,7 @@ import {
   type HarvesterOptions,
   harvestPages,
   parseListRecords,
+  parseRecordVersions,
 } from '@/services/arxiv/mirror/harvester.js';
 import { rawToRow } from '@/services/arxiv/mirror/store.js';
 
@@ -147,6 +149,13 @@ describe('parseListRecords', () => {
     expect(page.resumptionToken).toBeUndefined();
   });
 
+  it('refuses a page cut short, which without its token would read as the last one', () => {
+    const cut = PAGE_WITH_TOKEN.slice(0, PAGE_WITH_TOKEN.indexOf('<resumptionToken'));
+    expect(() => parseListRecords(cut)).toThrow(
+      expect.objectContaining({ code: JsonRpcErrorCode.ServiceUnavailable }),
+    );
+  });
+
   it('throws a token-rejected McpError when arXiv returns badResumptionToken', () => {
     expect.assertions(3);
     try {
@@ -156,6 +165,91 @@ describe('parseListRecords', () => {
       expect((err as McpError).data?.code).toBe('badResumptionToken');
       expect((err as McpError).data?.reason).toBe('token_rejected');
     }
+  });
+});
+
+describe('parseRecordVersions (#139)', () => {
+  const PAPER = 'hep-th/9711200';
+  /** A document holding one arXivRaw record under `verb`, its versions written as given. */
+  const recordUnder = (verb: 'GetRecord' | 'ListRecords', versions: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <${verb}>
+    <record>
+      <header>
+        <identifier>oai:arXiv.org:hep-th/9711200</identifier>
+        <datestamp>2014-11-17</datestamp>
+      </header>
+      <metadata><arXivRaw><id>hep-th/9711200</id>${versions}<title>T</title></arXivRaw></metadata>
+    </record>
+  </${verb}>
+</OAI-PMH>`;
+  const version = (label: string, date: string) =>
+    `<version version="${label}"><date>${date}</date><size>21kb</size></version>`;
+
+  it('reads each version a GetRecord response lists, in order, with the instant it was submitted', () => {
+    const versions =
+      version('v1', 'Thu, 27 Nov 1997 23:53:13 GMT') +
+      version('v2', 'Mon, 08 Dec 1997 18:59:11 GMT');
+    expect(parseRecordVersions(recordUnder('GetRecord', versions), PAPER)).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(1997, 10, 27, 23, 53, 13) },
+      { version: 'v2', submittedAt: Date.UTC(1997, 11, 8, 18, 59, 11) },
+    ]);
+  });
+
+  it('reads a lone <version> element as a list of one', () => {
+    const lone = version('v1', 'Sat, 18 Nov 2023 05:01:37 GMT');
+    expect(parseRecordVersions(recordUnder('GetRecord', lone), PAPER)).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(2023, 10, 18, 5, 1, 37) },
+    ]);
+  });
+
+  it('gives no versions for a record that lists none, where the harvest gives its row a v1', () => {
+    expect(parseRecordVersions(recordUnder('GetRecord', ''), PAPER)).toEqual([]);
+    expect(parseListRecords(recordUnder('ListRecords', '')).records[0]?.versions).toEqual([
+      { version: 'v1', date: '2014-11-17' },
+    ]);
+  });
+
+  it.each([
+    ['no label', '<version><date>Thu, 27 Nov 1997 23:53:13 GMT</date></version>'],
+    ['a label that is no version', version('latest', 'Thu, 27 Nov 1997 23:53:13 GMT')],
+    ['no date', '<version version="v1"><size>21kb</size></version>'],
+    ['an empty date', version('v1', '')],
+    ['a date that does not exist', version('v1', 'Sun, 30 Feb 1997 23:53:13 GMT')],
+  ])('refuses the whole record over a version with %s', (_name, bad) => {
+    const versions = bad + version('v2', 'Mon, 08 Dec 1997 18:59:11 GMT');
+    expect(() => parseRecordVersions(recordUnder('GetRecord', versions), PAPER)).toThrow(
+      expect.objectContaining({ code: JsonRpcErrorCode.SerializationError }),
+    );
+  });
+
+  it('refuses a response cut short at any byte, never reading it as a shorter history', () => {
+    const whole = recordUnder(
+      'GetRecord',
+      version('v1', 'Thu, 27 Nov 1997 23:53:13 GMT') +
+        version('v2', 'Mon, 08 Dec 1997 18:59:11 GMT') +
+        version('v3', 'Thu, 22 Jan 1998 15:42:41 GMT'),
+    ).trimEnd();
+    expect(parseRecordVersions(whole, PAPER)).toHaveLength(3);
+    for (let length = 1; length < whole.length; length += 1) {
+      expect(() => parseRecordVersions(whole.slice(0, length), PAPER), `${length}`).toThrow();
+    }
+  });
+
+  it('refuses the record of another paper', () => {
+    const record = recordUnder('GetRecord', version('v1', 'Thu, 27 Nov 1997 23:53:13 GMT'));
+    expect(() => parseRecordVersions(record, 'hep-th/9711201')).toThrow(
+      expect.objectContaining({ code: JsonRpcErrorCode.SerializationError }),
+    );
+  });
+
+  it('throws the OAI error code for an ID arXiv has no record of', () => {
+    const answer =
+      "<OAI-PMH><error code='idDoesNotExist'>The value of the identifier argument is unknown or illegal in this repository. Reason: Nothing found for this ID</error></OAI-PMH>";
+    expect(() => parseRecordVersions(answer, PAPER)).toThrow(
+      expect.objectContaining({ data: expect.objectContaining({ code: 'idDoesNotExist' }) }),
+    );
   });
 });
 
@@ -945,6 +1039,20 @@ describe('harvestPages — init outage wait (#61)', () => {
     );
     expect(positions(sent)).toEqual(['start', 'T1', 'T1', 'T1']);
     expect(ctx.log.warning).not.toHaveBeenCalled();
+  });
+
+  it('re-sends a page that arrived cut short instead of ending the harvest there', async () => {
+    const whole = listPage([D, D], 'T1');
+    const sent = stubOai((url, requests) => {
+      if (url.searchParams.has('resumptionToken')) return listPage([D1]);
+      return requests.length === 1 ? whole.slice(0, whole.indexOf('<resumptionToken')) : whole;
+    });
+
+    const { error, stamps } = await settle(harvestPages(undefined, undefined, OPTIONS, ctxWith()));
+
+    expect(error).toBeUndefined();
+    expect(positions(sent)).toEqual(['start', 'start', 'T1']);
+    expect(stamps).toEqual([D, D, D1]);
   });
 
   it('fails a refresh at once on a Retry-After longer than the page retries allow', async () => {

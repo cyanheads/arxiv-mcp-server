@@ -1,10 +1,10 @@
 {
   "kind": "render",
   "source": "arxiv_html",
-  "body_characters": 349957,
+  "body_characters": 356652,
   "total_characters": 1821385,
   "pages": 4,
-  "body_sha256": "bb02f356b2c555ba6d014f90b1d334c8e3cbe7c9fd3c48d07610d0c2b613c091",
+  "body_sha256": "6d2801479580545b7da0abce05e485b77a1cebfbdb572da37f0b25708e3b7fcf",
   "outline_omitted_levels": [3],
   "outline": [
     {
@@ -15,282 +15,282 @@
     {
       "level": 2,
       "title": "0.1. What was done in previous papers?",
-      "start": 16493
+      "start": 16506
     },
     {
       "level": 2,
       "title": "0.2. What is done in this paper?",
-      "start": 24790
+      "start": 24930
     },
     {
       "level": 2,
       "title": "0.3. Complications stemming from a non-trivial center",
-      "start": 32741
+      "start": 33032
     },
     {
       "level": 2,
       "title": "0.4. What is not done in this paper?",
-      "start": 38761
+      "start": 39155
     },
     {
       "level": 2,
       "title": "0.5. Contents",
-      "start": 50045
+      "start": 50608
     },
     {
       "level": 2,
       "title": "0.6. Acknowledgements",
-      "start": 52760
+      "start": 53372
     },
     {
       "level": 1,
       "title": "1. Summary of the preceding results",
-      "start": 54429
+      "start": 55049
     },
     {
       "level": 2,
       "title": "1.1. The Langlands functor and its categorical properties",
-      "start": 54813
+      "start": 55445
     },
     {
       "level": 2,
       "title": "1.2. Spectral properties",
-      "start": 56646
+      "start": 57369
     },
     {
       "level": 2,
       "title": "1.3. Restriction to the irreducible locus",
-      "start": 58962
+      "start": 59742
     },
     {
       "level": 2,
       "title": "1.4. Properties of ${\\mathcal{A}}_{G,\\operatorname{irred}}$",
-      "start": 62632
+      "start": 63514
     },
     {
       "level": 1,
       "title": "2. Reduction to the case when $G$ is almost simple and simply-connected",
-      "start": 64710
+      "start": 65651
     },
     {
       "level": 2,
       "title": "2.1. Compatibility between Langlands functors",
-      "start": 65593
+      "start": 66546
     },
     {
       "level": 2,
       "title": "2.2. Proof of Proposition 2.1.6",
-      "start": 70031
+      "start": 71120
     },
     {
       "level": 2,
       "title": "2.3. Changing the group",
-      "start": 92138
+      "start": 93542
     },
     {
       "level": 2,
       "title": "2.4. Proof of Theorem 2.3.5",
-      "start": 98812
+      "start": 100429
     },
     {
       "level": 1,
       "title": "3. Low genus cases",
-      "start": 117847
+      "start": 119717
     },
     {
       "level": 2,
       "title": "3.1. What do we need to prove?",
-      "start": 118268
+      "start": 120150
     },
     {
       "level": 2,
       "title": "3.2. The case of $g=0$",
-      "start": 118644
+      "start": 120538
     },
     {
       "level": 2,
       "title": "3.3. The case $g=1$",
-      "start": 118930
+      "start": 120836
     },
     {
       "level": 1,
       "title": "4. Calculation of the fundamental group",
-      "start": 122907
+      "start": 124923
     },
     {
       "level": 2,
       "title": "4.1. The fundamental groupoid of $\\operatorname{Bun}_{{\\check{G}}}$",
-      "start": 124159
+      "start": 126187
     },
     {
       "level": 2,
       "title": "4.2. Line bundles on $\\operatorname{Bun}_{\\check{G}}$",
-      "start": 127686
+      "start": 129822
     },
     {
       "level": 2,
       "title": "4.3. The fundamental group of $\\operatorname{LS}_{\\check{G}}^{\\operatorname{irred}}$",
-      "start": 133564
+      "start": 135864
     },
     {
       "level": 1,
       "title": "5. The core of the proof",
-      "start": 142234
+      "start": 144700
     },
     {
       "level": 2,
       "title": "5.1. Action of the center",
-      "start": 142846
+      "start": 145324
     },
     {
       "level": 2,
       "title": "5.2. Endomorphisms of the vacuum Poincaré object",
-      "start": 147885
+      "start": 150505
     },
     {
       "level": 2,
       "title": "5.3. Algebraic geometry of $\\operatorname{LS}_{\\check{G}}$",
-      "start": 151225
+      "start": 153993
     },
     {
       "level": 2,
       "title": "5.4. Structure of ${\\mathcal{A}}_{G,\\operatorname{irred}}$",
-      "start": 153279
+      "start": 156178
     },
     {
       "level": 2,
       "title": "5.5. Proof of GLC",
-      "start": 155240
+      "start": 158202
     },
     {
       "level": 2,
       "title": "5.6. Additional remarks",
-      "start": 170508
+      "start": 173611
     },
     {
       "level": 1,
       "title": "6. The vacuum Poincaré object",
-      "start": 173618
+      "start": 176797
     },
     {
       "level": 2,
       "title": "6.1. How to calculate those endomorphisms?",
-      "start": 173993
+      "start": 177184
     },
     {
       "level": 2,
       "title": "6.2. Proof of Theorems 5.2.3 and 5.2.4",
-      "start": 175960
+      "start": 179197
     },
     {
       "level": 2,
       "title": "6.3. Proof of Theorems 5.2.7 and 5.2.8",
-      "start": 188532
+      "start": 191983
     },
     {
       "level": 1,
       "title": "7. Geometry of $\\operatorname{Bun}_{G}$",
-      "start": 190293
+      "start": 193803
     },
     {
       "level": 2,
       "title": "7.1. Proof of Proposition 4.1.6",
-      "start": 190768
+      "start": 194290
     },
     {
       "level": 2,
       "title": "7.2. Proof of Proposition 4.3.5",
-      "start": 196312
+      "start": 199987
     },
     {
       "level": 2,
       "title": "7.3. Proof of Proposition 5.3.5",
-      "start": 199407
+      "start": 203128
     },
     {
       "level": 2,
       "title": "7.4. Proof of Proposition 4.3.8",
-      "start": 209912
+      "start": 213814
     },
     {
       "level": 1,
       "title": "8. 2-Fourier-Mukai transform of the automorphic category",
-      "start": 216245
+      "start": 220262
     },
     {
       "level": 2,
       "title": "8.1. The notion of 2-Fourier-Mukai transform",
-      "start": 216653
+      "start": 220682
     },
     {
       "level": 2,
       "title": "8.2. Some compatibilities",
-      "start": 229221
+      "start": 233486
     },
     {
       "level": 2,
       "title": "8.3. The 2-Fourier-Mukai transform and Verdier duality",
-      "start": 236516
+      "start": 240953
     },
     {
       "level": 2,
       "title": "8.4. Some further compatibilities",
-      "start": 242923
+      "start": 247486
     },
     {
       "level": 2,
       "title": "8.5. Example: the usual Fourier-Mukai transform",
-      "start": 255766
+      "start": 260626
     },
     {
       "level": 2,
       "title": "8.6. Two sheaves associated with automorphic category",
-      "start": 259917
+      "start": 264840
     },
     {
       "level": 2,
       "title": "8.7. Proof of Theorem 8.6.8",
-      "start": 270506
+      "start": 275636
     },
     {
       "level": 2,
       "title": "8.8. Proof of Proposition 8.7.7 (a)",
-      "start": 288482
+      "start": 293885
     },
     {
       "level": 2,
       "title": "8.9. Proof of Proposition 8.7.7 (b)",
-      "start": 305187
+      "start": 310800
     },
     {
       "level": 2,
       "title": "8.10. Geometric Langlands for non-pure inner forms",
-      "start": 323238
+      "start": 329054
     },
     {
       "level": 2,
       "title": "8.11. An arithmetic variant",
-      "start": 329683
+      "start": 335620
     },
     {
       "level": 1,
       "title": "Appendix A Review of (semi-)stability for $G$-bundles",
-      "start": 337765
+      "start": 343842
     },
     {
       "level": 2,
       "title": "A.1. Definition of (semi-)stability",
-      "start": 338075
+      "start": 344164
     },
     {
       "level": 2,
       "title": "A.2. A characterization of (semi-)stability",
-      "start": 341344
+      "start": 347479
     },
     {
       "level": 1,
       "title": "References",
-      "start": 344348
+      "start": 350571
     }
   ]
 }

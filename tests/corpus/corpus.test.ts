@@ -185,7 +185,7 @@ describe('corpus', () => {
         expect(licenseViolations(fixture)).toEqual([]);
         const meta = metaOf(fixture);
         const read = await readThrough(meta, fixture.served);
-        expect(readViolations(fixture.kind, meta, read)).toEqual([]);
+        expect(readViolations(fixture.kind, meta, read, fixture.served)).toEqual([]);
         await expect(`${biomeJson(snapshotOf(fixture.kind, read))}\n`).toMatchFileSnapshot(
           join(CORPUS_ROOT, fixture.kind, fixture.dir, 'expected.json'),
         );
@@ -364,7 +364,7 @@ describe('corpus gate', () => {
     it('passes the unbroken read, which spans several pages and drops an outline level', () => {
       expect(read.pages.length).toBeGreaterThan(1);
       expect(read.pages[0]?.outline_omitted_levels?.length).toBeGreaterThan(0);
-      expect(readViolations('render', renderMeta, read)).toEqual([]);
+      expect(readViolations('render', renderMeta, read, render.served)).toEqual([]);
     });
 
     it.each<[string, CheckName, (copy: typeof read) => void]>([
@@ -487,6 +487,8 @@ describe('corpus gate', () => {
       ],
       ['an unclosed <math> left in', 'markup', (c) => inject(c, '<p>', '<math')],
       ['an id left in', 'markup', (c) => inject(c, '<p>', '<p id="S1.p1">')],
+      ['a linked id on two elements', 'markup', (c) => inject(c, '<p>', '<p id="S2.E7">')],
+      ['a linked id dropped', 'link_targets', (c) => inject(c, '<table id="S2.E7">', '<table>')],
       ['a style left in', 'markup', (c) => inject(c, '<p>', '<p style="font-size:90%;">')],
       ['a link title left in', 'markup', (c) => inject(c, '<p>', '<p><a href="#S2" title="">')],
       [
@@ -511,7 +513,9 @@ describe('corpus gate', () => {
         },
       ],
     ])('fails %s with %s', (_case, check, mutate) => {
-      expect(checks(readViolations('render', renderMeta, broken(mutate)))).toContain(check);
+      expect(checks(readViolations('render', renderMeta, broken(mutate), render.served))).toContain(
+        check,
+      );
     });
 
     it('fails a render whose read failed', () => {
@@ -520,7 +524,9 @@ describe('corpus gate', () => {
         error: { data: { reason: 'content_unavailable' } },
         requested: read.requested,
       };
-      expect(checks(readViolations('render', renderMeta, failed))).toEqual(['outcome']);
+      expect(checks(readViolations('render', renderMeta, failed, render.served))).toEqual([
+        'outcome',
+      ]);
     });
 
     it('lets a structural class, fragment, empty, and scheme-bearing link stand', () => {
@@ -533,7 +539,9 @@ describe('corpus gate', () => {
           '<p class="ltx_section"><a href="#bib.bib1"><a href=""><a href="mailto:a@b.c"><img src="data:image/png;base64,AA"></article>',
         );
       });
-      expect(checks(readViolations('render', renderMeta, copy))).toEqual(['page_join']);
+      expect(checks(readViolations('render', renderMeta, copy, render.served))).toEqual([
+        'page_join',
+      ]);
     });
 
     it('fails a fixture whose served page leaves an unclosed <math> in the article, read end to end', async () => {
@@ -548,7 +556,7 @@ describe('corpus gate', () => {
       const outcome = await readThrough(meta, tampered);
 
       expect(outcome.outcome).toBe('read');
-      expect(checks(readViolations('render', meta, outcome))).toEqual(['markup']);
+      expect(checks(readViolations('render', meta, outcome, tampered))).toEqual(['markup']);
       expect(checks(licenseViolations({ ...ar5iv, served: tampered }))).toEqual(['sha256']);
     });
 
@@ -557,7 +565,7 @@ describe('corpus gate', () => {
       const meta = metaOf(pdf);
       const outcome = await readThrough(meta, pdf.served);
       if (outcome.outcome !== 'read') throw new Error('arxiv-1906.00591v1 did not read');
-      expect(readViolations('pdf', meta, outcome)).toEqual([]);
+      expect(readViolations('pdf', meta, outcome, pdf.served)).toEqual([]);
 
       const longer = structuredClone(outcome);
       if (longer.pages[0]) longer.pages[0].total_characters += 1;
@@ -570,17 +578,17 @@ describe('corpus gate', () => {
       if (capped.pages[0]) capped.pages[0].outline_omitted_levels = [3];
       capped.repeat.outline_omitted_levels = [3];
 
-      expect(checks(readViolations('pdf', meta, longer))).toEqual(['pdf_shape']);
-      expect(checks(readViolations('pdf', meta, outlined))).toEqual(['pdf_shape']);
-      expect(checks(readViolations('pdf', meta, capped))).toEqual(['pdf_shape']);
+      const pdfChecks = (read: ReadOutcome) =>
+        checks(readViolations('pdf', meta, read, pdf.served));
+      expect(pdfChecks(longer)).toEqual(['pdf_shape']);
+      expect(pdfChecks(outlined)).toEqual(['pdf_shape']);
+      expect(pdfChecks(capped)).toEqual(['pdf_shape']);
       expect(
-        checks(
-          readViolations('pdf', meta, {
-            ...outcome,
-            pages: outcome.pages.map((p) => ({ ...p, source: 'ar5iv' as const })),
-            repeat: { ...outcome.repeat, source: 'ar5iv' },
-          }),
-        ),
+        pdfChecks({
+          ...outcome,
+          pages: outcome.pages.map((p) => ({ ...p, source: 'ar5iv' as const })),
+          repeat: { ...outcome.repeat, source: 'ar5iv' },
+        }),
       ).toEqual(['source']);
     });
 
@@ -588,7 +596,7 @@ describe('corpus gate', () => {
       const empty = fixtureNamed('empty', 'arxiv-2411.15218v2');
       const meta = metaOf(empty);
       const outcome = await readThrough(meta, empty.served);
-      expect(readViolations('empty', meta, outcome)).toEqual([]);
+      expect(readViolations('empty', meta, outcome, empty.served)).toEqual([]);
 
       const stopped = { ...outcome, requested: outcome.requested.slice(0, 1) };
       const otherEnd = { ...outcome, error: { data: { reason: 'pdf_extraction_failed' } } };
@@ -599,9 +607,11 @@ describe('corpus gate', () => {
         requested: [rungUrl('arxiv_html', meta.paperId)],
       };
 
-      expect(checks(readViolations('empty', meta, stopped))).toEqual(['next_rung']);
-      expect(checks(readViolations('empty', meta, otherEnd))).toEqual(['outcome']);
-      expect(checks(readViolations('empty', meta, served))).toEqual(['next_rung', 'outcome']);
+      const emptyChecks = (read: ReadOutcome) =>
+        checks(readViolations('empty', meta, read, empty.served));
+      expect(emptyChecks(stopped)).toEqual(['next_rung']);
+      expect(emptyChecks(otherEnd)).toEqual(['outcome']);
+      expect(emptyChecks(served)).toEqual(['next_rung', 'outcome']);
     });
   });
 });

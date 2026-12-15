@@ -18,7 +18,9 @@
  * Also exports {@link expandCategoryOperands}, the live path's counterpart to
  * the `cat:` subtree expansion and date range reading this translator applies, and
  * {@link foldCategoryOperands}, which respells a `cat:` code written in another
- * case before either reads it (issue #118).
+ * case before either reads it (issue #118); and three readers of the caller's
+ * query that hold on both paths: {@link dateRangeOperands} (issue #132),
+ * {@link leadingWildcard} (issue #140), and {@link wordlessOperands} (issue #136).
  * @module services/arxiv/mirror/query
  */
 
@@ -77,7 +79,7 @@ export interface MirrorQuery {
  * - `field_not_in_mirror` — an `rn:` (report number), `id:`, `doi:`, or
  *   `lastUpdatedDate:` operand, or a `submittedDate:` that is not a whole
  *   `[YYYYMMDDHHMM TO YYYYMMDDHHMM]` range: arXiv reads each from a field the
- *   mirror does not index or as a filter the mirror cannot apply.
+ *   mirror does not index or as a filter this translation does not lift.
  * - `filter_not_conjunct` — a `cat:` or `submittedDate:` operand sits under an
  *   `OR` or on the right of an `ANDNOT`, where no filter beside the FTS match
  *   expresses it.
@@ -143,6 +145,13 @@ type TextField = Exclude<Field, 'cat'>;
 
 type Operator = 'and' | 'or' | 'andnot';
 
+/** A complete `field:[from TO to]` operand, its bounds as written. */
+export interface DateRange {
+  field: 'lastUpdatedDate' | 'submittedDate';
+  from: string;
+  to: string;
+}
+
 /** Source span `[start, end)` every token carries, so a rewrite can splice
  * one operand out of the original string and leave the rest byte-identical. */
 interface Span {
@@ -153,11 +162,15 @@ interface Span {
 type Token = Span &
   (
     | { kind: Operator | 'lparen' | 'rparen' }
-    | { kind: 'daterange'; from: string; to: string }
+    | { kind: 'unknown_quoted_prefix' }
+    | ({ kind: 'daterange' | 'unserved_range' } & DateRange)
     | { kind: 'field'; field: Field; value: string; phrase: boolean }
-    | { kind: 'unserved' | 'unknown_quoted_prefix' }
-    | { kind: 'term'; value: string; phrase: boolean }
+    | { kind: 'unserved'; field: string; value: string; phrase: boolean }
+    /** `scope` is the prefix arXiv reads an unprefixed term under: live `ti: x` is `ti:x`, and `ti:(x OR y)` is `ti:x OR ti:y`. */
+    | { kind: 'term'; scope: string | undefined; value: string; phrase: boolean }
   );
+
+type OperandToken = Exclude<Token, { kind: Operator | 'lparen' | 'rparen' }>;
 
 /**
  * arXiv's submitted-date range operand. Only a fully-formed clause with two
@@ -166,6 +179,15 @@ type Token = Span &
  */
 const DATE_RANGE_PATTERN = /^submittedDate:\[\s*(\d{12})\s+TO\s+(\d{12})\s*\](?=$|[\s()])/i;
 
+/**
+ * The complete date ranges the mirror does not lift: `lastUpdatedDate:`, and
+ * `submittedDate:` with any other bound, so that no bound is read as a term
+ * (the `*` of `[202301010000 TO *]`). Case-sensitive, since in any other case
+ * arXiv reads them as text.
+ */
+const UNSERVED_RANGE_PATTERN =
+  /^(submittedDate|lastUpdatedDate):\[\s*([^\s[\]()"]+)\s+TO\s+([^\s[\]()"]+)\s*\](?=$|[\s()])/;
+
 /** Keyed by caller text, so a `Map`: a `{}` lookup of `constructor` would reach the prototype. */
 const FIELD_MAP: ReadonlyMap<string, Field> = new Map(
   (['ti', 'au', 'abs', 'cat', 'co', 'jr', 'all'] as const).map((field) => [field, field]),
@@ -173,8 +195,9 @@ const FIELD_MAP: ReadonlyMap<string, Field> = new Map(
 
 /**
  * Prefixes arXiv answers that the mirror cannot: `rn:` reads report numbers,
- * which the mirror does not store, `id:` and `doi:` read identifiers, and
- * `lastUpdatedDate:` is a date filter on a column the mirror does not filter. A
+ * which the mirror does not store, and `id:` and `doi:` read identifiers.
+ * `lastUpdatedDate:` is not lifted either: despite its name arXiv answers it as
+ * `submittedDate:`, which its echo shows, so it never filters by update date. A
  * `submittedDate:` that {@link DATE_RANGE_PATTERN} did not take is no range the
  * mirror can lift. Each one sends the query live rather than reaching FTS as
  * literal text. Prefixes are case-sensitive, except for complete date ranges.
@@ -248,6 +271,23 @@ const PHRASE_STOPWORDS: ReadonlySet<string> = new Set([
  * reverse.
  */
 const FTS_TOKEN_CHAR = /^[\p{L}\p{N}\p{Co}_]$/u;
+
+/** A value's words: its runs of {@link FTS_TOKEN_CHAR}, in order; one scan. */
+function ftsWords(value: string): string[] {
+  const words: string[] = [];
+  let start = -1;
+  let i = 0;
+  for (const ch of `${value} `) {
+    if (FTS_TOKEN_CHAR.test(ch)) {
+      if (start < 0) start = i;
+    } else if (start >= 0) {
+      words.push(value.slice(start, i));
+      start = -1;
+    }
+    i += ch.length;
+  }
+  return words;
+}
 
 /**
  * Whether a folded `au:` value is more than one word to arXiv: two or more
@@ -346,27 +386,67 @@ function textTerms(
  */
 function phraseNeedsLive(phrase: string, field: TextField | undefined): boolean {
   if (field === 'au') return false;
-  const dropsOnly = field === 'ti' || field === 'co' || field === 'jr';
-  let dropped = false;
-  let kept = false;
-  let start = -1;
-  let i = 0;
-  for (const ch of `${phrase} `) {
-    if (FTS_TOKEN_CHAR.test(ch)) {
-      if (start < 0) start = i;
-    } else if (start >= 0) {
-      if (PHRASE_STOPWORDS.has(phrase.slice(start, i).toLowerCase())) dropped = true;
-      else kept = true;
-      if (dropped && (dropsOnly || kept)) return true;
-      start = -1;
-    }
-    i += ch.length;
+  const words = ftsWords(phrase);
+  const dropped = words.filter((word) => PHRASE_STOPWORDS.has(word.toLowerCase())).length;
+  return dropped > 0 && (dropsPhraseStopwords(field) || dropped < words.length);
+}
+
+/** Fields whose quoted phrases lose every stop word, so a phrase of nothing else matches no paper. */
+const dropsPhraseStopwords = (field: string | undefined): boolean =>
+  field === 'ti' || field === 'co' || field === 'jr';
+
+/**
+ * Whether a text operand holds no word arXiv's search looks up: none at all
+ * (`!!!`, `ti:...`), or only words its index drops. A stop word can still be an
+ * author's name (`au:An`), and a phrase of them matches as written outside
+ * {@link dropsPhraseStopwords} (`abs:"of the"`, 2,235,755 live). Not counted
+ * either: a wildcard (`jr:*`), and an empty phrase, which arXiv leaves out
+ * (live `"" AND cat:cs.CL` is all of cs.CL).
+ */
+function holdsNoSearchableWord(field: string | undefined, value: string, phrase: boolean): boolean {
+  if (value.trim() === '' || (!phrase && holdsWildcard(value))) return false;
+  const words = ftsWords(value);
+  if (words.length === 0) return true;
+  if (field === 'au') return false;
+  if (phrase) {
+    return (
+      dropsPhraseStopwords(field) && words.every((word) => PHRASE_STOPWORDS.has(word.toLowerCase()))
+    );
   }
-  return false;
+  // A part holding two words is one arXiv keeps whole (`and.or`), not a stop word.
+  return separatedParts(value)
+    .map(ftsWords)
+    .every(([word, next]) => !word || (!next && STOPWORDS.has(word.toLowerCase())));
 }
 
 /** Whether an unquoted value holds `*` or `?`, which arXiv reads as a wildcard. */
 const holdsWildcard = (value: string): boolean => value.includes('*') || value.includes('?');
+
+/**
+ * Where arXiv answers HTTP 500 to an unquoted value that starts with a wildcard
+ * (`undefined`: an unprefixed term), each measured live on 2026-12-15. A `cat:`
+ * wildcard works anywhere. One later in the value works too, even after a
+ * separator: live `ti:super-*conduct` answers 200.
+ */
+const LEADING_WILDCARD_REFUSED: ReadonlySet<string | undefined> = new Set([
+  undefined,
+  'all',
+  'ti',
+  'au',
+  'abs',
+  'co',
+  'jr',
+  'doi',
+  'rn',
+  'id',
+]);
+
+/**
+ * Where it answers HTTP 500 to a lone `*` as well. After `ti:`, `au:`, `abs:`,
+ * `co:`, and `jr:` one matches every paper that has the field (`jr:* AND
+ * cat:cs.CL` is 9,813); after `rn:` and `id:` it is unmeasured.
+ */
+const LONE_WILDCARD_REFUSED: ReadonlySet<string | undefined> = new Set([undefined, 'all', 'doi']);
 
 /**
  * Prefix → `papers_fts` column. Every entry here has to be an indexed column of
@@ -396,6 +476,17 @@ const ALL_COLUMNS: readonly string[] = Object.values(FTS_COLUMN);
  */
 function tokenize(input: string): Token[] {
   const tokens: Token[] = [];
+  /** The scope of each open group, the query's own level first. */
+  const scopes: (string | undefined)[] = [undefined];
+  /** What a term or group read next falls under: a prefix just read with no value, else its group's scope. */
+  const scope = (): string | undefined => {
+    const last = tokens.at(-1);
+    return (last?.kind === 'field' || last?.kind === 'unserved') &&
+      !last.phrase &&
+      last.value === ''
+      ? last.field
+      : scopes.at(-1);
+  };
   let i = 0;
   while (i < input.length) {
     const start = i;
@@ -406,18 +497,29 @@ function tokenize(input: string): Token[] {
     }
     if (ch === '(') {
       i++;
+      scopes.push(scope());
       tokens.push({ kind: 'lparen', start, end: i });
       continue;
     }
     if (ch === ')') {
       i++;
+      if (scopes.length > 1) scopes.pop();
       tokens.push({ kind: 'rparen', start, end: i });
       continue;
     }
     const rangeMatch = DATE_RANGE_PATTERN.exec(input.slice(i));
     if (rangeMatch?.[1] && rangeMatch[2]) {
       i += rangeMatch[0].length;
-      tokens.push({ kind: 'daterange', from: rangeMatch[1], to: rangeMatch[2], start, end: i });
+      const [, from, to] = rangeMatch;
+      tokens.push({ kind: 'daterange', field: 'submittedDate', from, to, start, end: i });
+      continue;
+    }
+    const unservedRange = UNSERVED_RANGE_PATTERN.exec(input.slice(i));
+    if (unservedRange?.[2] && unservedRange[3]) {
+      i += unservedRange[0].length;
+      const [, name, from, to] = unservedRange;
+      const field = name === 'submittedDate' ? name : 'lastUpdatedDate';
+      tokens.push({ kind: 'unserved_range', field, from, to, start, end: i });
       continue;
     }
     // Consume unknown prefixes with their quoted value too, so rewrites
@@ -431,11 +533,10 @@ function tokenize(input: string): Token[] {
         i += fieldMatch[0].length;
         const { value, phrase, consumed } = consumeValue(input, i);
         i += consumed;
-        tokens.push(
-          field
-            ? { kind: 'field', field, value, phrase, start, end: i }
-            : { kind: unserved ? 'unserved' : 'unknown_quoted_prefix', start, end: i },
-        );
+        if (field) tokens.push({ kind: 'field', field, value, phrase, start, end: i });
+        else if (unserved) {
+          tokens.push({ kind: 'unserved', field: fieldName, value, phrase, start, end: i });
+        } else tokens.push({ kind: 'unknown_quoted_prefix', start, end: i });
         continue;
       }
     }
@@ -458,7 +559,7 @@ function tokenize(input: string): Token[] {
       });
       continue;
     }
-    tokens.push({ kind: 'term', value, phrase, start, end: i });
+    tokens.push({ kind: 'term', scope: scope(), value, phrase, start, end: i });
   }
   return tokens;
 }
@@ -537,33 +638,88 @@ const group = (child: Node): Node => ({
 });
 
 /**
- * Parse with arXiv's grammar into a tree. Each paren level is read as a flat
- * chain of operands and operators, then folded from the right as the level
- * closes, so `a op b op c` becomes `a op (b op c)`; adjacent operands are joined
- * with `OR`. Iterative throughout: caller text can nest as deep as it is long.
+ * An operand as the mirror reads it, or why only arXiv can answer the query. A
+ * `cat:` or `submittedDate:` operand is a filter; any other is text.
+ */
+function mirrorOperand(t: OperandToken): LiveRouteReason | Node {
+  switch (t.kind) {
+    case 'daterange':
+      return { kind: 'window', from: t.from, to: t.to, filters: true, catOnly: false };
+    case 'unserved':
+    case 'unserved_range':
+      return 'field_not_in_mirror';
+    case 'unknown_quoted_prefix':
+      return t.kind;
+    case 'term':
+    case 'field': {
+      const field = t.kind === 'field' ? t.field : undefined;
+      const empty = field ? 'empty_field_value' : 'empty_phrase';
+      if (t.value.trim().length === 0) return empty;
+      if (field === 'cat') return { kind: 'cat', value: t.value, filters: true, catOnly: true };
+      if (!t.phrase && holdsWildcard(t.value)) return 'wildcard_term';
+      if (STOPWORDS.has(t.value.trim().toLowerCase())) return 'stopword_term';
+      if (t.phrase && phraseNeedsLive(t.value, field)) return 'stopword_term';
+      if (field === 'au' && holdsSeveralWords(foldAuthorText(t.value))) return 'multiword_author';
+      const terms = field === 'au' ? [t.value] : textTerms(t.value, t.phrase);
+      if (terms === 'no_word') return empty;
+      if (terms === 'stopword') return 'stopword_term';
+      return {
+        kind: 'text',
+        ...(field && { field }),
+        value: t.value,
+        terms,
+        filters: false,
+        catOnly: false,
+      };
+    }
+  }
+}
+
+/** What {@link parse} makes of a query's operands, groups, and operators. */
+interface Reading<N extends object> {
+  group: (child: N) => N;
+  join: (kind: Operator, left: N, right: N) => N;
+  /**
+   * An operand's node, a reason to stop and send the query live, or undefined
+   * for one that stands for nothing.
+   */
+  operand: (token: OperandToken) => LiveRouteReason | N | undefined;
+}
+
+const MIRROR_READING: Reading<Node> = { group, join, operand: mirrorOperand };
+
+/**
+ * Parse with arXiv's grammar into a tree of the nodes `reading` builds. Each
+ * paren level is read as a flat chain of operands and operators, then folded
+ * from the right as the level closes, so `a op b op c` becomes `a op (b op c)`;
+ * adjacent operands are joined with `OR`. Iterative throughout: caller text can
+ * nest as deep as it is long.
  *
  * Operators are read tolerantly: one with no left operand, one
  * straight after another (the earlier wins), and a trailing one are dropped,
  * and an empty `()` contributes nothing.
  */
-function parse(tokens: readonly Token[]): { root: Node | undefined } | LiveQuery {
+function parse<N extends object>(
+  tokens: readonly Token[],
+  reading: Reading<N>,
+): { root: N | undefined } | LiveQuery {
   /** A paren level being read: its operands, the operators between them, and the operator read since its last operand. */
   interface Frame {
-    items: Node[];
+    items: N[];
     ops: Operator[];
     pending: Operator | undefined;
   }
   const stack: Frame[] = [{ items: [], ops: [], pending: undefined }];
 
-  const attach = (frame: Frame, item: Node) => {
+  const attach = (frame: Frame, item: N) => {
     if (frame.items.length > 0) frame.ops.push(frame.pending ?? 'or');
     frame.items.push(item);
     frame.pending = undefined;
   };
-  const fold = ({ items, ops }: Frame): Node | undefined => {
+  const fold = ({ items, ops }: Frame): N | undefined => {
     let node = items.at(-1);
     for (let i = items.length - 2; i >= 0; i--) {
-      node = join(ops[i] as Operator, items[i] as Node, node as Node);
+      node = reading.join(ops[i] as Operator, items[i] as N, node as N);
     }
     return node;
   };
@@ -579,7 +735,7 @@ function parse(tokens: readonly Token[]): { root: Node | undefined } | LiveQuery
         if (stack.length === 1) return live('unbalanced_parens');
         stack.pop();
         const child = fold(frame);
-        if (child) attach(stack.at(-1) as Frame, group(child));
+        if (child) attach(stack.at(-1) as Frame, reading.group(child));
         break;
       }
       case 'and':
@@ -587,40 +743,10 @@ function parse(tokens: readonly Token[]): { root: Node | undefined } | LiveQuery
       case 'andnot':
         if (frame.items.length > 0 && frame.pending === undefined) frame.pending = t.kind;
         break;
-      case 'daterange':
-        attach(frame, { kind: 'window', from: t.from, to: t.to, filters: true, catOnly: false });
-        break;
-      case 'unserved':
-        return live('field_not_in_mirror');
-      case 'unknown_quoted_prefix':
-        return live(t.kind);
-      case 'term':
-      case 'field': {
-        const field = t.kind === 'field' ? t.field : undefined;
-        const empty = field ? 'empty_field_value' : 'empty_phrase';
-        if (t.value.trim().length === 0) return live(empty);
-        if (field === 'cat') {
-          attach(frame, { kind: 'cat', value: t.value, filters: true, catOnly: true });
-          break;
-        }
-        if (!t.phrase && holdsWildcard(t.value)) return live('wildcard_term');
-        if (STOPWORDS.has(t.value.trim().toLowerCase())) return live('stopword_term');
-        if (t.phrase && phraseNeedsLive(t.value, field)) return live('stopword_term');
-        if (field === 'au' && holdsSeveralWords(foldAuthorText(t.value))) {
-          return live('multiword_author');
-        }
-        const terms = field === 'au' ? [t.value] : textTerms(t.value, t.phrase);
-        if (terms === 'no_word') return live(empty);
-        if (terms === 'stopword') return live('stopword_term');
-        attach(frame, {
-          kind: 'text',
-          ...(field && { field }),
-          value: t.value,
-          terms,
-          filters: false,
-          catOnly: false,
-        });
-        break;
+      default: {
+        const operand = reading.operand(t);
+        if (typeof operand === 'string') return live(operand);
+        if (operand) attach(frame, operand);
       }
     }
   }
@@ -917,7 +1043,7 @@ function ftsAnd(terms: readonly string[]): string {
  * See issues #65, #82.
  */
 export function translateQuery(query: string): TranslatedQuery {
-  const parsed = parse(tokenize(query));
+  const parsed = parse(tokenize(query), MIRROR_READING);
   if ('route' in parsed) return parsed;
   if (!parsed.root) return { route: 'live', reason: 'empty_query' };
   const lifting = lift(parsed.root);
@@ -979,6 +1105,89 @@ export function expandCategoryOperands(query: string): string {
     cursor = t.end;
   }
   return cursor === 0 ? query : out + query.slice(cursor);
+}
+
+/**
+ * Every complete date range in the query, in order, wherever it sits. One
+ * inside a quoted phrase is text.
+ */
+export function dateRangeOperands(query: string): DateRange[] {
+  return tokenize(query).flatMap((t) =>
+    t.kind === 'daterange' || t.kind === 'unserved_range'
+      ? [{ field: t.field, from: t.from, to: t.to }]
+      : [],
+  );
+}
+
+/** Operands in query order, nested as the operators that join them are, so a join costs nothing. */
+type Operands = Span | readonly [Operands, Operands];
+
+/**
+ * The operands with no searchable word that leave a node with nothing to match
+ * whatever its others hold, if it has any: either side of an `AND`, both sides
+ * of an `OR` (adjacency included), and the left of an `ANDNOT`. A prefix with
+ * no value stands for nothing; the term after it carries it as its scope.
+ */
+const WORDLESS_READING: Reading<{ emptiedBy: Operands | undefined }> = {
+  group: (child) => child,
+  join(kind, { emptiedBy: left }, { emptiedBy: right }) {
+    if (kind === 'andnot') return { emptiedBy: left };
+    if (left && right) return { emptiedBy: [left, right] };
+    return { emptiedBy: kind === 'and' ? (left ?? right) : undefined };
+  },
+  operand(t) {
+    if (t.kind !== 'term' && t.kind !== 'field') return { emptiedBy: undefined };
+    if (t.kind === 'field' && !t.phrase && t.value === '') return;
+    const field = t.kind === 'field' ? t.field : t.scope;
+    const isText = field === undefined || (field !== 'cat' && FIELD_MAP.has(field));
+    const wordless = isText && holdsNoSearchableWord(field, t.value, t.phrase);
+    return { emptiedBy: wordless ? t : undefined };
+  },
+};
+
+/**
+ * The operands, as the caller wrote them, that empty a search by themselves
+ * because they hold no searchable word ({@link holdsNoSearchableWord}). One
+ * whose place in the query cannot empty it (`!!! OR x`, `x ANDNOT !!!`) is left
+ * out, and so is every one in a query with unbalanced parentheses, which has no
+ * single reading.
+ */
+export function wordlessOperands(query: string): string[] {
+  const parsed = parse(tokenize(query), WORDLESS_READING);
+  const written = new Set<string>();
+  const pending: Operands[] = [];
+  if ('root' in parsed && parsed.root?.emptiedBy) pending.push(parsed.root.emptiedBy);
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    if ('start' in next) written.add(query.slice(next.start, next.end));
+    else pending.push(next[1], next[0]);
+  }
+  return [...written];
+}
+
+/** A term arXiv refuses because it starts with a wildcard. */
+export interface LeadingWildcard {
+  /** The prefix arXiv reads the term under, if any. */
+  field: string | undefined;
+  /** The term as the caller wrote it, prefix included. */
+  term: string;
+  /** The term with no prefix. */
+  value: string;
+}
+
+/**
+ * The first term in the query that arXiv answers with HTTP 500 for starting
+ * with `*` or `?`, wherever it sits. A wildcard inside quotes is text.
+ */
+export function leadingWildcard(query: string): LeadingWildcard | undefined {
+  for (const t of tokenize(query)) {
+    if (t.kind !== 'term' && t.kind !== 'field' && t.kind !== 'unserved') continue;
+    if (t.phrase || !/^[*?]/.test(t.value)) continue;
+    const field = t.kind === 'term' ? t.scope : t.field;
+    if ((t.value === '*' ? LONE_WILDCARD_REFUSED : LEADING_WILDCARD_REFUSED).has(field)) {
+      return { field, term: query.slice(t.start, t.end), value: t.value };
+    }
+  }
+  return;
 }
 
 /** One `cat:` code {@link foldCategoryOperands} respelled: as written, and as searched. */

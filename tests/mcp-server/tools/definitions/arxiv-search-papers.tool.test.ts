@@ -14,7 +14,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
-import type { PaperMetadata, SearchOptions, SearchResult } from '@/services/arxiv/types.js';
+import type {
+  PaperMetadata,
+  SearchOptions,
+  SearchPage,
+  SearchResult,
+} from '@/services/arxiv/types.js';
 import {
   COMMONMARK_PRESETS,
   readCommonMarkFences,
@@ -46,6 +51,7 @@ const MOCK_RESULT: SearchResult = {
   start: 0,
   papers: [MOCK_PAPER],
   effective_query: 'au:bengio AND ti:attention',
+  metadata_source: 'arxiv_api',
 };
 
 const mockSearch =
@@ -129,6 +135,7 @@ describe('arxivSearchPapers', () => {
       papers: [MOCK_PAPER],
       effective_query:
         '(all:transformer) AND cat:cs.CL AND submittedDate:[202001010000 TO 202002010000]',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -195,6 +202,7 @@ describe('arxivSearchPapers', () => {
       start: 0,
       papers: [MOCK_PAPER],
       effective_query: '(all:transformer) AND cat:cs.CL',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -252,6 +260,7 @@ describe('arxivSearchPapers', () => {
       start: 0,
       papers: [MOCK_PAPER],
       effective_query: 'all:transformer',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -407,6 +416,7 @@ describe('arxivSearchPapers', () => {
       start: 0,
       papers: [],
       effective_query: 'xyzzy_nonexistent_term',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -420,12 +430,76 @@ describe('arxivSearchPapers', () => {
     expect(enrichment.notice).toContain('No papers found');
   });
 
+  // Issue #136. Which operands are named is tabled in query.test.ts.
+  describe('a search emptied by an operand with no searchable word', () => {
+    const GENERIC =
+      'No papers found. Try broader search terms, remove field prefixes (ti:, au:), or check category codes with arxiv_list_categories.';
+    const WHY =
+      'no searchable word: arXiv\'s index leaves out punctuation and common words such as "of" and "the"';
+    const run = async (args: Record<string, unknown>, result: Partial<SearchPage> = {}) => {
+      mockSearch.mockResolvedValue({
+        total_results: 0,
+        start: 0,
+        papers: [],
+        effective_query: 'q',
+        metadata_source: 'arxiv_api',
+        ...result,
+      });
+      const called = await runToolContract(arxivSearchPapers, args as never);
+      expect(called.isError, JSON.stringify(called)).not.toBe(true);
+      const { notice } = called.structuredContent as { notice?: string };
+      return { notice, text: textOf(called) };
+    };
+
+    it.each([
+      [
+        { query: '!!!', category: 'cs.CL' },
+        `No papers found. \`!!!\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
+      ],
+      [
+        { query: '"!!!"', category: 'cs.CL' },
+        `No papers found. \`"!!!"\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
+      ],
+      [
+        { query: 'ti:... AND ti:transformer AND the', category: 'cs.CL' },
+        `No papers found. \`ti:...\`, \`the\` hold ${WHY}, so a search that needs them matches next to nothing. Remove them, or omit query to search by category or submitted date alone.`,
+      ],
+    ])('names the operand of %j on both surfaces', async (args, expected) => {
+      const { notice, text } = await run(args);
+      expect(notice).toBe(expected);
+      expect(text).toContain(`> ${expected}`);
+    });
+
+    it.each([
+      'xyzzy',
+      'C++ AND cat:cs.CL',
+      'ti:transformer ANDNOT !!!',
+      '!!! OR xyzzy',
+      'ti:* AND xyzzy',
+    ])('keeps the general notice for %s', async (query) => {
+      const { notice, text } = await run({ query });
+      expect(notice).toBe(GENERIC);
+      expect(text).toContain(GENERIC);
+    });
+
+    it('says nothing on a page that holds papers', async () => {
+      const { notice } = await run({ query: '!!!' }, { total_results: 1, papers: [MOCK_PAPER] });
+      expect(notice).toBeUndefined();
+    });
+
+    it('keeps the overshoot notice past the last result', async () => {
+      const { notice } = await run({ query: '!!!', start: 10 }, { total_results: 3, start: 10 });
+      expect(notice).toBe('Offset 10 exceeds total results (3). Last valid page starts at 2.');
+    });
+  });
+
   it('sets pagination-overshoot notice in enrichment', async () => {
     mockSearch.mockResolvedValue({
       total_results: 27,
       start: 100,
       papers: [],
       effective_query: 'neural networks',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -501,7 +575,7 @@ describe('arxivSearchPapers', () => {
         })),
       );
       expect(readCommonMarkText(trailer ?? '', preset), preset).toBe(
-        `⟨strong⟩Query:⟨/strong⟩ ⟨code_inline:${query}⟩\n⟨strong⟩Total Found:⟨/strong⟩ 2\n⟨strong⟩Page Start:⟨/strong⟩ 0`,
+        `⟨strong⟩Query:⟨/strong⟩ ⟨code_inline:${query}⟩\n⟨strong⟩Total Found:⟨/strong⟩ 2\n⟨strong⟩Page Start:⟨/strong⟩ 0\n⟨strong⟩Metadata Source:⟨/strong⟩ ⟨code_inline:arxiv_api⟩`,
       );
     }
   });
@@ -535,6 +609,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       start: 0,
       papers: page(500),
       effective_query: 'all:transformer',
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, {
       query: 'all:transformer',
@@ -559,6 +634,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       start: 0,
       papers: page(200),
       effective_query: 'all:transformer',
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, {
       query: 'all:transformer',
@@ -581,6 +657,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       start: 0,
       papers: page(500),
       effective_query: 'all:transformer',
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, {
       query: 'all:transformer',
@@ -603,6 +680,8 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       start: 9_990,
       papers: page(500),
       effective_query: 'all:transformer',
+      metadata_source: 'mirror',
+      mirror_harvested_at: '2024-02-21T01:00:00.000Z',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -630,6 +709,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       papers: page(10),
       effective_query: 'cat:cs.LG',
       result_limit: 10_000,
+      metadata_source: 'arxiv_api',
     });
     const result = await runToolContract(arxivSearchPapers, {
       query: 'cat:cs.LG',
@@ -656,6 +736,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       papers: page(50),
       effective_query: 'all:transformer',
       result_limit: 10_000,
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -676,6 +757,7 @@ describe('arxivSearchPapers — max_results past the per-call cap', () => {
       start: 0,
       papers: page(30),
       effective_query: 'all:transformer',
+      metadata_source: 'arxiv_api',
     });
     const ctx = createMockContext({ errors: arxivSearchPapers.errors! }) as Parameters<
       typeof arxivSearchPapers.handler
@@ -916,7 +998,7 @@ function advertisedInput(def: typeof arxivSearchPapers = arxivSearchPapers): {
 }
 
 /** The required query description with category case folding disabled. */
-const STRICT_QUERY_DESCRIPTION = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO. Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+const STRICT_QUERY_DESCRIPTION = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO; each bound must be a real UTC date and time, the earlier one first. An unquoted * or ? is a wildcard (ti:superconduct*) and needs a letter or digit before it, except that a lone * after ti:, au:, abs:, co: or jr: matches every paper with that field (jr:*). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
 
 /** The query description's cat: entry in 1.8.3, and with ARXIV_NORMALIZE_CATEGORY_CASE on (#118). */
 const CAT_ENTRY_1_8_3 = 'cat: (category — a leaf code matches exactly,';
@@ -1061,6 +1143,7 @@ describe('arxivSearchPapers — a search on its filters alone, with no query', (
       start: 0,
       papers: [],
       effective_query: query ?? JSON.stringify(options),
+      metadata_source: 'arxiv_api',
     }));
     const WINDOW = 'widen the submitted_from/submitted_to window';
     const CATEGORY = 'check the category code with arxiv_list_categories';
@@ -1314,6 +1397,21 @@ describe('arxivSearchPapers — query required with ARXIV_OPTIONAL_QUERY=false',
     expect(mockSearch).not.toHaveBeenCalled();
   });
 
+  it('does not advise omitting a query it requires, when one holds no searchable word (#136)', async () => {
+    mockSearch.mockResolvedValue({
+      total_results: 0,
+      start: 0,
+      papers: [],
+      effective_query: '(!!!) AND cat:cs.CL',
+      metadata_source: 'arxiv_api',
+    });
+    const result = await runToolContract(strictTool, { query: '!!!', category: 'cs.CL' });
+    const notice =
+      'No papers found. `!!!` holds no searchable word: arXiv\'s index leaves out punctuation and common words such as "of" and "the", so a search that needs it matches next to nothing. Remove it or use another word.';
+    expect(result.structuredContent).toMatchObject({ notice });
+    expect(textOf(result)).toContain(`> ${notice}`);
+  });
+
   it('serves a call that passes a query, counting nothing', async () => {
     const metrics = recordMetrics();
     try {
@@ -1352,6 +1450,8 @@ describe('arxivSearchPapers — a mirror total that stopped at the cap', () => {
     start,
     papers: page(count),
     effective_query: 'cat:cs.*',
+    metadata_source: 'mirror',
+    mirror_harvested_at: '2024-02-21T01:00:00.000Z',
   });
 
   it('flags the total and says "or more" on both surfaces', async () => {

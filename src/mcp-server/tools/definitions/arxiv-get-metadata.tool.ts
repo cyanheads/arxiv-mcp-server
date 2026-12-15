@@ -6,10 +6,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
+  createCounter,
   escapeMarkdownInline,
   partialResult,
   partialResultSchema,
 } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import {
   doiAndAr5ivClause,
@@ -19,18 +21,66 @@ import {
 } from '@/services/arxiv/paper-id.js';
 import {
   formatPaper,
+  MIRROR_HARVEST_TIME,
   type PaperLookupMiss,
   PaperMetadataSchema,
   PaperNotFoundReasonSchema,
+  VersionHistorySchema,
 } from '@/services/arxiv/types.js';
+import { stripVersion } from '@/services/arxiv/version-history.js';
 
 /**
- * Well-formed IDs looked up per call, all in one `id_list` request (a live
- * 100-ID lookup answers in one request); the rest would come back in
- * `remaining_ids`. Equal to `paper_ids`' `maxItems`, so every call looks up
- * every ID it names. See issues #51, #120.
+ * Distinct well-formed IDs looked up per call, all in one `id_list` request (a
+ * live 100-ID lookup answers in one request); the rest come back in
+ * `remaining_ids`. See issues #51, #120, #137.
  */
 const LOOKUP_CAP = 100;
+
+/** Entries `paper_ids` takes while `ARXIV_CLAMP_LIMITS` is on (#137). */
+const LIST_CAP = 1000;
+
+/**
+ * Most entries `paper_ids` takes: {@link LIST_CAP}, or {@link LOOKUP_CAP} with
+ * `ARXIV_CLAMP_LIMITS` off, where a list longer than one call serves is
+ * rejected rather than split.
+ */
+function maxPaperIds(): number {
+  return getServerConfig().clampLimits ? LIST_CAP : LOOKUP_CAP;
+}
+
+/**
+ * Distinct papers looked up per call with `include_versions`. Each history is
+ * one request in the queue that spaces arXiv requests 3 s apart for every
+ * caller, so five add at least 15 s to a call, whatever `ARXIV_CLAMP_LIMITS`
+ * says (#139).
+ */
+const HISTORY_PAPER_CAP = 5;
+
+/** What an `include_versions` call looks up, as the field descriptions word it. */
+const VERSIONS_LOOKUP = `every requested version of the first ${HISTORY_PAPER_CAP} distinct papers`;
+
+/**
+ * The IDs naming one of the first {@link HISTORY_PAPER_CAP} distinct papers in
+ * `ids`, so the versions of one paper go out together and share one history.
+ */
+function ofFirstPapers(ids: string[]): string[] {
+  const papers = new Set([...new Set(ids.map(stripVersion))].slice(0, HISTORY_PAPER_CAP));
+  return ids.filter((id) => papers.has(stripVersion(id)));
+}
+
+/** Calls that left well-formed IDs in `remaining_ids` (#137). */
+const idsLeft = createCounter(
+  'arxiv.get_metadata.ids_left',
+  'arxiv_get_metadata calls that left well-formed IDs for the next call',
+  '{calls}',
+);
+
+/** What `paper_ids` says about its limit, for the split (`ARXIV_CLAMP_LIMITS` on) or the strict limit. */
+function limitDescription(clamp: boolean): string {
+  return clamp
+    ? `arXiv paper IDs, up to ${LIST_CAP}. A call looks up the first ${LOOKUP_CAP} distinct well-formed IDs in one request, or with include_versions ${VERSIONS_LOOKUP} (up to ${LOOKUP_CAP} IDs), and returns the rest in remaining_ids for the next call.`
+    : `arXiv paper IDs, up to ${LOOKUP_CAP}. Every distinct well-formed ID is looked up in one request, unless include_versions is set: the call then looks up ${VERSIONS_LOOKUP} and returns the rest in remaining_ids for the next call.`;
+}
 
 /** What makes a lone string a possible joined list: a comma or any Unicode mandatory line break. */
 const LIST_SEPARATOR = /[,\n\v\f\r\x85\p{Zl}\p{Zp}]/u;
@@ -62,7 +112,7 @@ const OutputSchema = partialResultSchema({
   succeededKey: 'papers',
   succeededSchema: PaperMetadataSchema,
   succeededDescription:
-    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, a version arXiv will not serve, or one whose live lookup failed behind the local mirror.',
+    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, a version arXiv will not serve, one whose live lookup failed behind the local mirror, or left in remaining_ids.',
   failedKey: 'not_found',
   idKey: 'id',
   idDescription:
@@ -74,13 +124,29 @@ const OutputSchema = partialResultSchema({
     .array(z.string())
     .optional()
     .describe(
-      'Distinct well-formed IDs past the first 100, in canonical form and request order, that this call did not look up; pass them as paper_ids in the next call. paper_ids holds at most 100 IDs and every well-formed one is looked up, so this field is absent.',
+      `Distinct well-formed IDs this call did not look up, in canonical form and request order; pass them as paper_ids in the next call. A call looks up the first ${LOOKUP_CAP} distinct well-formed IDs, or with include_versions ${VERSIONS_LOOKUP} (up to ${LOOKUP_CAP} IDs). Absent when none are left.`,
     ),
+  version_history: z
+    .array(VersionHistorySchema)
+    .optional()
+    .describe(
+      'Dated versions of each distinct paper looked up, in request order. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
+    ),
+  mirror_ids: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "The id of each entry in papers that came from this server's local copy of arXiv's metadata (the mirror), listed once. Every other paper came from arXiv, and version_history always does. Absent when the mirror served no paper.",
+    ),
+  mirror_harvested_at: z
+    .string()
+    .optional()
+    .describe(`${MIRROR_HARVEST_TIME} Applies to the papers in mirror_ids; absent without them.`),
 });
 
 export const arxivGetMetadata = tool('arxiv_get_metadata', {
   description:
-    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory.',
+    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Set include_versions to date every version of a paper.',
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -88,7 +154,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
       when: 'None of the requested IDs is an arXiv identifier in an accepted form.',
-      recovery: `Send IDs like "2401.12345", "2401.12345v2", or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); an arXiv: prefix or an arxiv.org abs, pdf, or html URL also works. ${PAPER_SEARCH_HINT}`,
+      recovery: `Send IDs like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); a citation like "arXiv:2401.12345v2 [cs.CL] 1 Jan 2024" or an arxiv.org abs, pdf, or html URL also works. ${PAPER_SEARCH_HINT}`,
     },
     {
       reason: 'no_match',
@@ -110,7 +176,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       code: JsonRpcErrorCode.NotFound,
       when: "Every requested ID pinned a superseded version of a pre-2007 paper that arXiv's API answers HTTP 500 for. The version exists, but its metadata cannot be returned.",
       recovery:
-        'Request the latest version each not_found detail names, or drop the version suffix; a version whose detail says to request it alone may be served that way.',
+        'Request the latest version each not_found detail names, or drop the version suffix; a version whose detail says to request it alone may be served that way. For the date each version was submitted, call with include_versions: true.',
       severity: 'notice',
     },
     {
@@ -151,17 +217,39 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
               .min(1, 'Paper ID cannot be empty. Provide an arXiv ID (e.g., "2401.12345").'),
           )
           .min(1)
-          .max(100),
+          .check((payload) => {
+            const maximum = maxPaperIds();
+            if (payload.value.length <= maximum) return;
+            payload.issues.push({
+              code: 'too_big',
+              origin: 'array',
+              maximum,
+              inclusive: true,
+              input: payload.value,
+            });
+          })
+          // A getter, read each time tools/list is emitted, by which time setup() has parsed the config.
+          .meta({
+            get maxItems() {
+              return maxPaperIds();
+            },
+          }),
       )
       // A getter, so the DOI and ar5iv forms are advertised only while accepted (#122).
       .meta({
         get description() {
-          return `arXiv paper IDs, up to 100. Every distinct well-formed ID is looked up in one request. An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate lookups. Accepted forms: "2401.12345", "2401.12345v2" (a pinned version), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), each optionally prefixed "arXiv:", or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}. An ID in any other form is reported in not_found with reason invalid_id and is not looked up.`;
+          return `${limitDescription(getServerConfig().clampLimits)} An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate lookups. Accepted forms: "2401.12345", "2401.12345v2" (a pinned version; versions count from v1), or a pre-2007 ID like "hep-th/9901001" (archive spelled as arXiv issued it), bare or as arXiv cites it ("arXiv:2401.12345v2 [cs.CL] 1 Jan 2024", class and date optional), or an arxiv.org abs, pdf, or html URL, with or without https:// or a ?query or #fragment${doiAndAr5ivClause()}. An ID in any other form is reported in not_found with reason invalid_id and is not looked up.`;
         },
       }),
+    include_versions: z
+      .boolean()
+      .default(false)
+      .describe(
+        `Also return version_history: every version arXiv lists for each paper, with the date and time that version was submitted. Use it to find the latest version submitted by a date, or to date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
+      ),
   }),
 
-  // One input, so each key can only name the IDs; paper_id is arxiv_read_paper's spelling.
+  // Each key can only name the IDs; paper_id is arxiv_read_paper's spelling.
   inputAliases: { paper_id: 'paper_ids', arxiv_id: 'paper_ids', id: 'paper_ids', ids: 'paper_ids' },
 
   output: OutputSchema,
@@ -180,24 +268,37 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       );
     }
 
-    const lookup = wellFormed.slice(0, LOOKUP_CAP);
-    const remaining = wellFormed.slice(LOOKUP_CAP);
-    const result = await service.getPapers(lookup, ctx);
+    const { include_versions } = input;
+    const lookup = (include_versions ? ofFirstPapers(wellFormed) : wellFormed).slice(0, LOOKUP_CAP);
+    const lookedUp = new Set(lookup);
+    const remaining = wellFormed.filter((id) => !lookedUp.has(id));
+    if (remaining.length > 0) {
+      ctx.log.info('Well-formed IDs left for the next call', {
+        lookedUp: lookup.length,
+        remaining: remaining.length,
+        include_versions,
+      });
+      idsLeft.add(1, { include_versions });
+    }
+    const result = include_versions
+      ? await service.getPapersWithVersions(lookup, ctx)
+      : await service.getPapers(lookup, ctx);
     const lookupMisses = result.not_found ?? [];
+    const histories = result.version_history ?? [];
 
     // Report not_found in request order: a malformed ID at every place it sat,
     // each lookup miss once, at its ID's first occurrence.
     const pending = new Map(lookupMisses.map((miss) => [miss.id, miss]));
-    const forms = paperIdForms();
+    // The accepted forms are spelled out once: repeated on every entry they
+    // would run a list of 1,000 malformed IDs past half a megabyte.
+    const firstMalformed = requested.find((entry) => !entry.id);
     const notFound = requested.flatMap<PaperLookupMiss>((entry) => {
       if (!entry.id) {
-        return [
-          {
-            id: entry.raw,
-            reason: 'invalid_id',
-            detail: `Not an arXiv ID. Use ${forms}. ${PAPER_SEARCH_HINT}`,
-          },
-        ];
+        const detail =
+          entry === firstMalformed
+            ? `Not an arXiv ID. Use ${paperIdForms()}. ${PAPER_SEARCH_HINT}`
+            : 'Not an arXiv ID. The first invalid_id entry lists the accepted forms.';
+        return [{ id: entry.raw, reason: 'invalid_id', detail }];
       }
       const miss = pending.get(entry.id);
       if (!miss) return [];
@@ -206,8 +307,10 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
     });
 
     // With IDs still to look up, an all-miss page is a result that names them,
-    // not a failure that would drop them.
-    if (result.papers.length === 0 && remaining.length === 0) {
+    // not a failure that would drop them. So is one whose papers' versions were
+    // dated: for a version arXiv will not serve, those dates are the answer.
+    const dated = histories.some((history) => 'versions' in history);
+    if (result.papers.length === 0 && remaining.length === 0 && !dated) {
       // A version the mirror lacks (#35) or one arXiv will not serve (#53) is a
       // real version, so `no_match` would tell the caller to doubt an ID that
       // is in fact valid. Fail with the reason that names the real constraint.
@@ -229,10 +332,16 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
           miss.detail ? [`'${miss.id}' could not be served. ${miss.detail}`] : [],
         ),
         malformed.length > 0 && `Not arXiv IDs, so never looked up: ${malformed.join(', ')}.`,
+        histories.length > 0 &&
+          `No version history could be read for ${histories.map((history) => `'${history.id}'`).join(', ')}; the same call made again may read it.`,
       ]
         .filter(Boolean)
         .join(' ');
-      throw ctx.fail(versionReason ?? 'no_match', message, { ids: lookup, not_found: notFound });
+      throw ctx.fail(versionReason ?? 'no_match', message, {
+        ids: lookup,
+        not_found: notFound,
+        ...(histories.length > 0 && { version_history: histories }),
+      });
     }
 
     ctx.log.info('Metadata lookup completed', {
@@ -250,21 +359,34 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
         failed: notFound,
       }),
       ...(remaining.length > 0 ? { remaining_ids: remaining } : {}),
+      ...(histories.length > 0 ? { version_history: histories } : {}),
+      ...(result.from_mirror && {
+        mirror_ids: result.from_mirror.ids,
+        mirror_harvested_at: result.from_mirror.harvested_at,
+      }),
     };
   },
 
   format: (result) => {
     const remaining = result.remaining_ids?.length ?? 0;
+    // Every ID looked up came back as one paper or one miss; a malformed one never was.
+    const lookedUp =
+      result.totalSucceeded +
+      (result.not_found ?? []).filter((miss) => miss.reason !== 'invalid_id').length;
     const parts: string[] = [
       [
         `Found ${result.totalSucceeded} of ${result.totalSucceeded + (result.not_found?.length ?? 0)} papers.`,
-        // IDs remain only past the lookup cap, so exactly LOOKUP_CAP were looked up.
         remaining > 0 &&
-          `Looked up the first ${LOOKUP_CAP} distinct well-formed IDs; ${remaining} more ${remaining === 1 ? 'ID is' : 'IDs are'} listed under Remaining IDs below.`,
+          `Looked up ${lookedUp} distinct well-formed ${lookedUp === 1 ? 'ID' : 'IDs'}; ${remaining} more ${remaining === 1 ? 'ID is' : 'IDs are'} listed under Remaining IDs below.`,
       ]
         .filter(Boolean)
         .join(' '),
     ];
+    if (result.mirror_ids && result.mirror_harvested_at) {
+      parts.push(
+        `From the local mirror, whose last harvest completed ${escapeMarkdownInline(result.mirror_harvested_at)}: ${escapeMarkdownInline(result.mirror_ids.join(', '))}. Any other paper came from arXiv.`,
+      );
+    }
     if (result.papers.length > 0) {
       parts.push(result.papers.map(formatPaper).join('\n\n---\n\n'));
     }
@@ -278,6 +400,20 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       );
       // An extra blank line sets the list off from the paper blocks above it.
       parts.push(`${result.papers.length > 0 ? '\n' : ''}Not found:\n${lines.join('\n')}`);
+    }
+    if (result.version_history) {
+      const lines = result.version_history.flatMap((history) =>
+        'versions' in history
+          ? [
+              `- ${escapeMarkdownInline(history.id)}`,
+              ...history.versions.map(
+                (version) =>
+                  `  - ${escapeMarkdownInline(version.id)}: ${escapeMarkdownInline(version.submitted)}`,
+              ),
+            ]
+          : [`- ${escapeMarkdownInline(history.id)} (${history.reason})`],
+      );
+      parts.push(`Version history (when each version was submitted):\n${lines.join('\n')}`);
     }
     if (result.remaining_ids && result.remaining_ids.length > 0) {
       parts.push(

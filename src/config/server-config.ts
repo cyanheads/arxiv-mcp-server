@@ -20,9 +20,10 @@ const ServerConfigSchema = z.object({
   apiTimeoutMs: TimerMs.default(15000),
   // Wall-clock budget for one arxiv_read_paper call (ms): its metadata lookup,
   // every content request, retry, and wait between them, and PDF text
-  // extraction. The default sits under the 60 s request timeout of MCP SDK
-  // clients, leaving room for the work no signal stops (HTML cleaning). See
-  // issues #69, #73.
+  // extraction. Also bounds one arxiv_get_metadata call with include_versions:
+  // its lookup and every history request after it. The default sits under the
+  // 60 s request timeout of MCP SDK clients, leaving room for the work no signal
+  // stops (HTML cleaning). See issues #69, #73, #139.
   readTimeoutMs: TimerMs.default(50_000),
 
   // OAI-PMH mirror (issue #12). All optional; mirror is disabled by default.
@@ -49,8 +50,9 @@ const ServerConfigSchema = z.object({
   normalizeCategoryCase: z.stringbool().default(true),
   // Accept arXiv DOIs and ar5iv URLs as paper IDs (#122).
   acceptDoiAndAr5ivIds: z.stringbool().default(true),
-  // Serve an over-cap arxiv_search_papers max_results at the page cap instead
-  // of rejecting it (#120).
+  // Serve an over-cap arxiv_search_papers max_results at the page cap (#120), and
+  // the first 100 IDs of a longer arxiv_get_metadata paper_ids (#137), instead of
+  // rejecting either.
   clampLimits: z.stringbool().default(true),
   // Let arxiv_search_papers run on its filters alone, with no query (#121).
   optionalQuery: z.stringbool().default(true),
