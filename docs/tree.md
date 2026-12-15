@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-12 18:25:13
+Generated on: 2026-12-15 14:38:07
 
 ```text
 arxiv-mcp-server/
@@ -194,10 +194,12 @@ arxiv-mcp-server/
 │   │       ├── categories.ts
 │   │       ├── date-window.ts
 │   │       ├── find-passages.ts
+│   │       ├── html-body.ts
 │   │       ├── paper-id.ts
 │   │       ├── pdf-text-worker.ts
 │   │       ├── pdf-text.ts
-│   │       └── types.ts
+│   │       ├── types.ts
+│   │       └── version-history.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -292,7 +294,8 @@ arxiv-mcp-server/
 │           ├── paper-id.test.ts
 │           ├── pdf-text.test.ts
 │           ├── types-extra.test.ts
-│           └── types.test.ts
+│           ├── types.test.ts
+│           └── version-history.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
@@ -316,6 +319,7 @@ arxiv-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
