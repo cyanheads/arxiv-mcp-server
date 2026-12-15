@@ -42,7 +42,7 @@
 /dev-logs/
 /claude-plans/
 /.DS_Store
-/tsconfig.build.tsbuildinfo
+/.tsbuildinfo*
 /CHANGELOG.md
 /CITATION.cff
 /server.json
