@@ -1,7 +1,7 @@
 /**
  * @fileoverview A paper's dated versions, read from the `arXivRaw` record arXiv
- * publishes over OAI-PMH. The search API dates only the first and the latest
- * version of a paper, and answers HTTP 500 for some superseded ones, while this
+ * publishes over OAI-PMH. The search API dates a paper's first version and the
+ * one asked for, and answers HTTP 500 for some superseded ones, while this
  * record lists every version with its submission date. `ArxivService` sends the
  * requests; this module says which papers get one and reads the answers.
  * See issue #139.
@@ -31,11 +31,13 @@ export interface HistoryTarget {
  * request order. Every paper the lookup did not rule out is one: a pinned
  * version that missed still names a paper that may exist, and its dated
  * versions are what a caller asking for it needs. Only an unversioned ID arXiv
- * returned nothing for rules its paper out.
+ * returned nothing for rules its paper out, so none does unless `arxivAsked`:
+ * with live fallback off, a miss says only that the mirror lacks the paper.
  */
 export function historyTargets(
   ids: readonly string[],
   { not_found }: PaperLookupResult,
+  arxivAsked: boolean,
 ): HistoryTarget[] {
   const missed = new Map(not_found?.map((miss) => [miss.id, miss.reason] as const));
   const known = new Set<string>();
@@ -49,7 +51,7 @@ export function historyTargets(
       reason === 'version_not_in_mirror'
     ) {
       known.add(paper);
-    } else if (reason === 'not_in_arxiv' && paper === id) {
+    } else if (arxivAsked && reason === 'not_in_arxiv' && paper === id) {
       ruledOut.add(paper);
     }
   }

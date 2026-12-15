@@ -1194,9 +1194,9 @@ export class ArxivService {
       { ids },
       getServerConfig().readTimeoutMs,
     );
-    const { result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
+    const { arxivAsked, result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
     const histories = await this.fetchVersionHistories(
-      historyTargets(ids, result),
+      historyTargets(ids, result, arxivAsked),
       isArxivRefusal(liveFailure),
       ctx,
       deadline,
@@ -1248,15 +1248,17 @@ export class ArxivService {
 
   /**
    * The lookup behind {@link getPapers}: the mirror's rows when it is ready, the
-   * live API for the rest. `liveFailure` is the outage that left some of a
-   * mirror-served batch as `live_lookup_failed`. With a `deadline`, every live
-   * request and wait draws on it.
+   * live API for the rest. `arxivAsked` is false when the mirror answered with
+   * live fallback off, so an ID it lacks was never looked up on arXiv.
+   * `liveFailure` is the outage that left some of a mirror-served batch as
+   * `live_lookup_failed`. With a `deadline`, every live request and wait draws
+   * on it.
    */
   private async lookUpPapers(
     ids: string[],
     ctx: Context,
     deadline?: ReadDeadline,
-  ): Promise<{ liveFailure?: McpError; result: PaperLookupResult }> {
+  ): Promise<{ arxivAsked: boolean; liveFailure?: McpError; result: PaperLookupResult }> {
     const lookUpLive = async (wanted: string[]) => {
       try {
         return await this.fetchLivePapers(wanted, ctx, deadline);
@@ -1268,7 +1270,7 @@ export class ArxivService {
       }
     };
     const ready = await tryReadyMirror(ctx, this.options.onMirrorSchemaOutdated);
-    if (!ready) return { result: await lookUpLive(ids) };
+    if (!ready) return { arxivAsked: true, result: await lookUpLive(ids) };
 
     const config = getServerConfig();
     // The mirror is keyed by base ID and stores the latest version only, so the
@@ -1284,7 +1286,7 @@ export class ArxivService {
       // mirror that cannot answer.
       if (!isDriverError(err)) throw err;
       ctx.log.warning('Mirror lookup failed; using live API', { error: err.message });
-      return { result: await lookUpLive(ids) };
+      return { arxivAsked: true, result: await lookUpLive(ids) };
     }
     const slots = resolveRequestedIds(ids, rows.map(rowToMetadata), (p) => p.id);
     // Taken before the live lookup below fills the empty slots.
@@ -1329,6 +1331,7 @@ export class ArxivService {
       slots[i] === undefined ? [liveMisses.get(id) ?? describeLookupMiss(id, rows)] : [],
     );
     return {
+      arxivAsked: config.mirrorFallbackLive,
       result: {
         papers,
         ...(mirrorIds.length > 0 && {

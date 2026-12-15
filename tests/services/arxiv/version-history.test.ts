@@ -311,7 +311,7 @@ describe('historyTargets', () => {
   ];
   for (const [name, ids, not_found, targets] of cases) {
     it(name, () => {
-      expect(historyTargets(ids, { papers: [], not_found })).toEqual(
+      expect(historyTargets(ids, { papers: [], not_found }, true)).toEqual(
         targets.map(([id, known]) => ({ id, known })),
       );
     });
@@ -746,6 +746,25 @@ describe('arxiv_get_metadata include_versions with the mirror enabled', () => {
     expect(output.version_history?.[0]).toMatchObject({
       versions: expect.arrayContaining([{ id: '1706.03762v1', submitted: '2017-06-12T17:57:34Z' }]),
     });
+  });
+
+  it('asks arXiv about a paper the mirror does not hold when live fallback is off', async () => {
+    serveArxiv();
+    config.mirrorFallbackLive = false;
+    const { output } = await lookUp({
+      paper_ids: ['2401.00001', '2312.99999'],
+      include_versions: true,
+    });
+
+    expect(sent()).toEqual(['oai 2401.00001', 'oai 2312.99999']);
+    expect(output.papers).toEqual([]);
+    // arXiv has no record of the second, so it gets no entry.
+    expect(output.version_history).toEqual([
+      {
+        id: '2401.00001',
+        versions: [{ id: '2401.00001v1', submitted: '2023-11-18T05:01:37Z' }],
+      },
+    ]);
   });
 
   it('reads no history after arXiv throttled the live part of the lookup', async () => {
