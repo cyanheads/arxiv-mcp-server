@@ -39,9 +39,10 @@ const readPhrase = (text: string): string =>
  * The plain form of a query written as arXiv's manual URL-encodes it:
  *
  * - `+AND+`, `+OR+`, `+ANDNOT+`, and `+AND+NOT+` are the operator between spaces,
- *   unless nothing follows it or the word before it is an operator too: arXiv
- *   answers a dangling operator with HTTP 400, and `ti:AND+OR+gates` as written
- *   with the papers on gates. Any other `+` stays, since it can be part of a word
+ *   unless nothing follows it or no operand comes before it (the query or a
+ *   group starts there, or the word before it is an operator too): arXiv answers
+ *   a dangling operator with HTTP 400, and `ti:AND+OR+gates` as written with the
+ *   papers on gates. Any other `+` stays, since it can be part of a word
  *   (`ti:C++`, `ti:graph+neural`, which arXiv splits there itself).
  * - `+TO+` is ` TO ` inside a complete date range, and text elsewhere.
  * - `%22…%22` is a quoted phrase, its `+` signs spaces.
@@ -62,13 +63,24 @@ export function readUrlEncoding(query: string): string {
   let valueStart = 0;
   /** `%28`s kept in the current word, each of which keeps one `%29`. */
   let keptParens = 0;
+  /** Whether an operand ended before the term that starts at `i`, spaces aside. */
+  let operandBefore = false;
   /** Groups a `%28` opened. A plain `(` is not one, so the echo of a query in parentheses reads as itself. */
   let openGroups = 0;
   let plain = '';
   let i = 0;
 
-  /** Write `text` for the next `length` characters, after which a new term starts. */
-  const endTerm = (text: string, length: number): void => {
+  /** Whether what ends at `i` can be the left side of an operator. */
+  const endsOperand = (): boolean =>
+    at === 'word'
+      ? !OPERATOR_WORD.test(query.slice(valueStart, i))
+      : at === 'term' && operandBefore;
+  /**
+   * Write `text` for the next `length` characters, after which a new term
+   * starts; `operand` is whether an operator there has a left side to join.
+   */
+  const endTerm = (text: string, length: number, operand: boolean): void => {
+    operandBefore = operand;
     plain += text;
     i += length;
     at = 'term';
@@ -82,28 +94,25 @@ export function readUrlEncoding(query: string): string {
     i += length;
     at = 'word';
   };
-  /** Whether what ends at `i` can be the left side of an operator. */
-  const endsOperand = (): boolean =>
-    at === 'term' || (at === 'word' && !OPERATOR_WORD.test(query.slice(valueStart, i)));
 
   while (i < query.length) {
     const ch = query[i] as string;
     const operator = ch === '+' ? matchAt(OPERATOR, query, i) : undefined;
     if (operator && endsOperand()) {
-      endTerm(operator.replaceAll('+', ' '), operator.length);
+      endTerm(operator.replaceAll('+', ' '), operator.length, false);
       continue;
     }
     if (at === 'term') {
       const range = matchAt(DATE_RANGE, query, i);
       if (range) {
-        endTerm(readDateRange(range), range.length);
+        endTerm(readDateRange(range), range.length, true);
         continue;
       }
     }
     if (ch === '"') {
       const close = query.indexOf('"', i + 1);
       const phrase = query.slice(i, close < 0 ? query.length : close + 1);
-      endTerm(phrase, phrase.length);
+      endTerm(phrase, phrase.length, true);
       continue;
     }
     const escaped = ch === '%' ? query.slice(i, i + 3) : '';
@@ -113,14 +122,14 @@ export function readUrlEncoding(query: string): string {
       if (length >= 0) {
         const close = i + 3 + length;
         const phrase = readPhrase(query.slice(i + 3, close));
-        endTerm(`"${phrase}"`, close + (query[close] === '"' ? 1 : 3) - i);
+        endTerm(`"${phrase}"`, close + (query[close] === '"' ? 1 : 3) - i, true);
         continue;
       }
     }
     if (escaped === '%28') {
       if (at !== 'word') {
         openGroups++;
-        endTerm('(', 3);
+        endTerm('(', 3, false);
       } else {
         keptParens++;
         keep(3);
@@ -129,7 +138,7 @@ export function readUrlEncoding(query: string): string {
     }
     if (escaped === '%29' && keptParens === 0 && openGroups > 0) {
       openGroups--;
-      endTerm(')', 3);
+      endTerm(')', 3, true);
       continue;
     }
     if (escaped === '%29' && keptParens > 0) {
@@ -138,7 +147,7 @@ export function readUrlEncoding(query: string): string {
       continue;
     }
     if (/[\s()]/.test(ch)) {
-      endTerm(ch, 1);
+      endTerm(ch, 1, ch === ')' || (ch !== '(' && endsOperand()));
     } else if (ch === ':' && at === 'word' && !prefixed) {
       keep(1);
       prefixed = true;

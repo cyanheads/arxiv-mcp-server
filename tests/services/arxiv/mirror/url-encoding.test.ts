@@ -44,7 +44,7 @@ describe('readUrlEncoding (issue #144)', () => {
     // One that joins nothing is text beside one that does.
     ['cat:cs.CL+AND+ti:a+AND+', 'cat:cs.CL AND ti:a+AND+'],
     ['cat:cs.LO+AND+ti:AND+OR+gates', 'cat:cs.LO AND ti:AND+OR+gates'],
-    ['+AND+ti:a', ' AND ti:a'],
+    ['cat:cs.CL  +AND+ ti:a', 'cat:cs.CL   AND  ti:a'],
     // Groups, nested and mixed with plain parentheses.
     ['%28%28ti:a+OR+ti:b%29+AND+c%29', '((ti:a OR ti:b) AND c)'],
     ['(x OR %28ti:a+OR+ti:b%29) AND c', '(x OR (ti:a OR ti:b)) AND c'],
@@ -100,6 +100,11 @@ describe('readUrlEncoding (issue #144)', () => {
     'ti:NOT+AND+NOR',
     'OR+AND+gates',
     'ti:+AND+b',
+    // Nor with nothing before it: the first matches 103,727 papers as written, and arXiv refuses an operator that opens a query.
+    'logic (+OR+gates)',
+    '+AND+gates',
+    '  +AND+ti:a',
+    'logic AND +OR+gates',
     // `TO` outside a complete range.
     'ti:path+TO+exascale',
     'ti:submittedDate:[2023+TO+2024]',
@@ -137,6 +142,7 @@ describe('readUrlEncoding (issue #144)', () => {
     'ti:a b%29',
     'doi:10.1016/S0370-2693%2898%2900377-3',
     'ti:a+AND+',
+    '+AND+gates',
     '%28ti:a+OR+ti:b%29',
     'ti:%22a+b%22',
   ])('reads the echo of %s beside a filter as it stands', (query) => {
@@ -176,6 +182,7 @@ describe('readUrlEncoding — linear on caller-sized input (issue #144)', { time
     ['operators throughout', (n) => 'a+AND+NOT+'.repeat(n / 10)],
     ['operators cut short', (n) => '+AND'.repeat(n / 4)],
     ['operators alone', (n) => 'OR+'.repeat(n / 3)],
+    ['operators with nothing before them', (n) => '(+OR+a) '.repeat(n / 8)],
     ['operators before a long gap', (n) => `${'a+AND+'.repeat(n / 12)}${' '.repeat(n / 2)})`],
     ['date range openers with no close', (n) => 'submittedDate:['.repeat(n / 15)],
     ['one date range with no close', (n) => `submittedDate:[${'7+'.repeat(n / 2)}`],
