@@ -965,10 +965,11 @@ export class ArxivService {
     );
     if (!bypassForRecency) return live;
 
-    // The mirror's answer in arXiv's place, read once for the cap and the failure
-    // below. None when the mirror matches nothing, which says nothing about the
-    // newest papers the bypass went live for (#68), or when its read fails, unless
-    // the caller cancelled meanwhile (#76): arXiv's own outcome then stands.
+    // The mirror's answer in arXiv's place, read at the cap and kept for the failure
+    // below, which reads again only when that read failed. None when the mirror
+    // matches nothing, which says nothing about the newest papers the bypass went
+    // live for (#68), or when its read fails, unless the caller cancelled meanwhile
+    // (#76): arXiv's own outcome then stands.
     let mirrorRead: ReturnType<typeof fromMirror> | undefined;
     const readStandIn = async (onFailure: string): Promise<SearchResult | undefined> => {
       mirrorRead ??= fromMirror();
@@ -977,6 +978,7 @@ export class ArxivService {
         if (mirrored && mirrored.total_results > 0) return { ...mirrored, mirror_fallback: true };
       } catch (err) {
         if (ctx.signal.aborted) throw ctx.signal.reason;
+        mirrorRead = undefined;
         ctx.log.warning(`Mirror fallback failed on recency bypass; ${onFailure}`, {
           error: err instanceof Error ? err.message : String(err),
         });

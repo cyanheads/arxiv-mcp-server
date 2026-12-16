@@ -9,9 +9,11 @@ import { dateRangeOperands } from './query.js';
 
 /**
  * An operator with a `+` for the space on each side and something after it to
- * join. Uppercase only, as arXiv reads operators.
+ * join, which a closing parenthesis or another operator is not. Uppercase only,
+ * as arXiv reads operators.
  */
-const OPERATOR = /\+(?:AND\+NOT|ANDNOT|AND(?!\+NOT\+)|OR)\+(?!\s*(?:$|\)|%29))/y;
+const OPERATOR =
+  /\+(?:AND\+NOT|ANDNOT|AND(?!\+NOT\+)|OR)\+(?![\s+]*(?:(?:ANDNOT|AND|OR)(?=[\s)]|%29)|(?:(?:ANDNOT|AND|OR|NOT)[\s+]*)?(?:$|\)|%29)))/y;
 
 /** A word that is an operator itself, so one after it joins nothing. */
 const OPERATOR_WORD = /^(?:AND|OR|NOT|ANDNOT)$/;
@@ -39,8 +41,8 @@ const readPhrase = (text: string): string =>
  * The plain form of a query written as arXiv's manual URL-encodes it:
  *
  * - `+AND+`, `+OR+`, `+ANDNOT+`, and `+AND+NOT+` are the operator between spaces,
- *   unless nothing follows it or no operand comes before it (the query or a
- *   group starts there, or the word before it is an operator too): arXiv answers
+ *   unless no operand follows it or none comes before it (the query or a group
+ *   ends or starts there, or the word beside it is an operator too): arXiv answers
  *   a dangling operator with HTTP 400, and `ti:AND+OR+gates` as written with the
  *   papers on gates. Any other `+` stays, since it can be part of a word
  *   (`ti:C++`, `ti:graph+neural`, which arXiv splits there itself).

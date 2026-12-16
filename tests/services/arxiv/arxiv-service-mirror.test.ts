@@ -851,6 +851,27 @@ describe('ArxivService — mirror integration', () => {
       expect(call).toMatchObject({ at: 18_000, value: { metadata_source: 'arxiv_api' } });
     });
 
+    it('reads the mirror again after a live failure when its read at the cap failed', async () => {
+      route((asked, init) =>
+        asked === '0704.0001'
+          ? hang(init)
+          : Promise.resolve(new Response('Internal Server Error', { status: 500 })),
+      );
+      const searcher = vi
+        .fn<MirrorSearcher>(searchInThread)
+        .mockRejectedValueOnce(new Error('the reader stopped'));
+      const over = new ArxivService({ mirrorSearcher: searcher });
+      timed(over.getPapers(['0704.0001'], createMockContext()));
+      await advance(0);
+      const call = search('all:mirror', over);
+
+      await advance(15_000);
+      expect(searcher).toHaveBeenCalledTimes(1);
+      await advance(45_000);
+      expect(call.error).toBeUndefined();
+      expect(call.value).toMatchObject({ metadata_source: 'mirror', mirror_fallback: true });
+    });
+
     it('keeps waiting past the cap with no mirror to answer', async () => {
       configOverrides.mirrorEnabled = false;
       resetStore();

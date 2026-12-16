@@ -44,6 +44,8 @@ describe('readUrlEncoding (issue #144)', () => {
     // One that joins nothing is text beside one that does.
     ['cat:cs.CL+AND+ti:a+AND+', 'cat:cs.CL AND ti:a+AND+'],
     ['cat:cs.LO+AND+ti:AND+OR+gates', 'cat:cs.LO AND ti:AND+OR+gates'],
+    ['ti:a+AND+NOT ti:b', 'ti:a AND NOT ti:b'],
+    ['ti:a+AND+ORACLE', 'ti:a AND ORACLE'],
     ['cat:cs.CL  +AND+ ti:a', 'cat:cs.CL   AND  ti:a'],
     // Groups, nested and mixed with plain parentheses.
     ['%28%28ti:a+OR+ti:b%29+AND+c%29', '((ti:a OR ti:b) AND c)'],
@@ -94,8 +96,14 @@ describe('readUrlEncoding (issue #144)', () => {
     // An operator with nothing to join: arXiv reads each `+` as a separator and drops the word (issue #144).
     'ti:checkerboard+AND+',
     'a+AND+NOT+',
+    'a+AND++',
     '(ti:a+OR+) AND b',
     'ti:a +OR+ ) b',
+    // Nor with only another operator after it.
+    'ti:checkerboard+AND+OR',
+    'ti:checkerboard+AND+OR+',
+    'ti:checkerboard+OR+AND cat:hep-lat',
+    '(ti:a+AND+NOT) AND b',
     'ti:AND+OR+gates',
     'ti:NOT+AND+NOR',
     'OR+AND+gates',
@@ -183,6 +191,8 @@ describe('readUrlEncoding — linear on caller-sized input (issue #144)', { time
     ['operators cut short', (n) => '+AND'.repeat(n / 4)],
     ['operators alone', (n) => 'OR+'.repeat(n / 3)],
     ['operators with nothing before them', (n) => '(+OR+a) '.repeat(n / 8)],
+    ['one operator before a run of plus signs', (n) => `a+AND+${'+'.repeat(n)}b`],
+    ['operators in pairs', (n) => 'a+AND+OR '.repeat(n / 9)],
     ['operators before a long gap', (n) => `${'a+AND+'.repeat(n / 12)}${' '.repeat(n / 2)})`],
     ['date range openers with no close', (n) => 'submittedDate:['.repeat(n / 15)],
     ['one date range with no close', (n) => `submittedDate:[${'7+'.repeat(n / 2)}`],
