@@ -140,6 +140,9 @@ export const ARXIV_API_RESULT_LIMIT = 10_000;
  * - `version_not_in_mirror` — the paper exists and the local mirror holds it,
  *   but at a different version, and live fallback is disabled. The ID is
  *   unreachable in this configuration, not absent from arXiv. See issue #35.
+ * - `not_in_mirror` — the local mirror does not hold the paper at any version,
+ *   and live fallback is disabled, so arXiv was not asked for it and may have
+ *   it. See issue #143.
  * - `version_not_served` — the ID pins a superseded version of an old-style
  *   paper that arXiv's API answered HTTP 500 for; the version exists, and
  *   `detail` names the latest one. See issue #53.
@@ -154,6 +157,7 @@ export const PaperNotFoundReasonSchema = z
   .enum([
     'not_in_arxiv',
     'version_not_in_mirror',
+    'not_in_mirror',
     'version_not_served',
     'live_lookup_failed',
     'invalid_id',

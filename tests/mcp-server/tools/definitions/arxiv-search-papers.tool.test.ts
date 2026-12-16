@@ -464,6 +464,11 @@ describe('arxivSearchPapers', () => {
         { query: 'ti:... AND ti:transformer AND the', category: 'cs.CL' },
         `No papers found. \`ti:...\`, \`the\` hold ${WHY}, so a search that needs them matches next to nothing. Remove them, or omit query to search by category or submitted date alone.`,
       ],
+      // Read as arXiv's manual URL-encodes it, the same operand stands alone (#144).
+      [
+        { query: '!!!+AND+cat:cs.CL' },
+        `No papers found. \`!!!\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
+      ],
     ])('names the operand of %j on both surfaces', async (args, expected) => {
       const { notice, text } = await run(args);
       expect(notice).toBe(expected);

@@ -31,13 +31,11 @@ export interface HistoryTarget {
  * request order. Every paper the lookup did not rule out is one: a pinned
  * version that missed still names a paper that may exist, and its dated
  * versions are what a caller asking for it needs. Only an unversioned ID arXiv
- * returned nothing for rules its paper out, so none does unless `arxivAsked`:
- * with live fallback off, a miss says only that the mirror lacks the paper.
+ * returned nothing for rules its paper out; one the mirror lacks does not.
  */
 export function historyTargets(
   ids: readonly string[],
   { not_found }: PaperLookupResult,
-  arxivAsked: boolean,
 ): HistoryTarget[] {
   const missed = new Map(not_found?.map((miss) => [miss.id, miss.reason] as const));
   const known = new Set<string>();
@@ -51,7 +49,7 @@ export function historyTargets(
       reason === 'version_not_in_mirror'
     ) {
       known.add(paper);
-    } else if (arxivAsked && reason === 'not_in_arxiv' && paper === id) {
+    } else if (reason === 'not_in_arxiv' && paper === id) {
       ruledOut.add(paper);
     }
   }

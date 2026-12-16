@@ -323,6 +323,69 @@ function seedBulk(count: number, term: string): void {
   db.close();
 }
 
+/** A response that never arrives: it rejects only when the request's signal aborts. */
+const hang = (init?: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) reject(signal.reason);
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+
+/**
+ * Run each test of the calling suite at the shipped timeouts, with every clock a
+ * call runs on (its deadline, the cap, and each request's timeout included) on
+ * vitest's fake `setTimeout`. Each request holds the queue for up to 15 s plus
+ * the 3 s etiquette delay.
+ */
+function onFakeClock() {
+  let t0 = 0;
+  let timeoutSpy: { mockRestore(): void };
+  const elapsed = () => Date.now() - t0;
+
+  beforeEach(() => {
+    configOverrides.apiTimeoutMs = 15_000;
+    configOverrides.requestDelayMs = 3_000;
+    configOverrides.readTimeoutMs = 50_000;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      setTimeout(
+        () =>
+          controller.abort(
+            new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+          ),
+        ms,
+      );
+      return controller.signal;
+    });
+    t0 = Date.now();
+  });
+
+  afterEach(() => {
+    timeoutSpy.mockRestore();
+    vi.useRealTimers();
+  });
+
+  return {
+    /** Fake-clock milliseconds since the test began. */
+    elapsed,
+    /** Advance the fake clock by `ms`, then let the work it released run. */
+    advance: async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
+    /** Track `call` as it settles: the fake-clock time, and its value or error. */
+    timed: <T>(call: Promise<T>) => {
+      const outcome: { at?: number; error?: unknown; value?: T } = {};
+      call.then(
+        (value) => Object.assign(outcome, { at: elapsed(), value }),
+        (error: unknown) => Object.assign(outcome, { at: elapsed(), error }),
+      );
+      return outcome;
+    },
+  };
+}
+
 describe('ArxivService — mirror integration', () => {
   let dir: string;
   let service: ArxivService;
@@ -504,8 +567,8 @@ describe('ArxivService — mirror integration', () => {
     });
 
     it('skips fallback and reports misses when mirrorFallbackLive=false', async () => {
-      // A base ID the mirror has never seen is absent from arXiv as far as this
-      // deployment can tell — distinct from the version-pin case above (#35).
+      // A base ID the mirror has never seen says nothing about arXiv, which was
+      // not asked — distinct from the version-pin case above (#35, #143).
       configOverrides.mirrorFallbackLive = false;
       const ctx = createMockContext();
       const result = await service.getPapers(['2401.10001', '2402.99999'], ctx);
@@ -513,7 +576,14 @@ describe('ArxivService — mirror integration', () => {
       expect(mockFetch).not.toHaveBeenCalled();
       expect(result.papers).toHaveLength(1);
       expect(result.papers[0]?.id).toBe('2401.10001v1');
-      expect(result.not_found).toEqual([{ id: '2402.99999', reason: 'not_in_arxiv' }]);
+      expect(result.not_found).toEqual([
+        {
+          id: '2402.99999',
+          reason: 'not_in_mirror',
+          detail:
+            'The local mirror, last harvested 2024-02-21T01:00:00Z, does not hold this paper, and live arXiv lookup is turned off on this server. arXiv may still have it: arxiv_read_paper looks it up there.',
+        },
+      ]);
     });
 
     it('builds both paper URLs from the version the record reports, on either backend (#34)', async () => {
@@ -580,6 +650,428 @@ describe('ArxivService — mirror integration', () => {
           detail: expect.stringContaining("'hep-th/9901001v3'"),
         },
       ]);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // A newest-first search waits on arXiv for at most ARXIV_API_TIMEOUT_MS (#145)
+  // -------------------------------------------------------------------------
+
+  describe('search — a pending newest-first search gives way to the mirror at ARXIV_API_TIMEOUT_MS (#145)', () => {
+    const newest = { maxResults: 5, sortBy: 'submitted', sortOrder: 'descending' } as const;
+    const HARVESTED_AT = '2024-02-21T01:00:00Z';
+    /** Both seeded papers match these; `xyzzy` matches neither. */
+    const HELD = [
+      'all:mirror',
+      'mirror',
+      'ti:paper',
+      'ti:"mirror paper"',
+      'ti:mirror',
+      'cat:cs.LG',
+    ];
+
+    /** Each arXiv request: its query or `id_list`, when it was sent, and when it was aborted unanswered. */
+    let requests: { aborted?: number; asked: string; at: number }[];
+
+    /** Answer each arXiv request through `answer` (hanging by default). */
+    function route(
+      answer: (asked: string, init?: RequestInit) => Promise<Response> = (_asked, init) =>
+        hang(init),
+    ): void {
+      mockFetch.mockImplementation((request: string, init?: RequestInit) => {
+        const params = new URL(String(request)).searchParams;
+        const asked = params.get('search_query') || params.get('id_list') || '';
+        const sent: (typeof requests)[number] = { asked, at: elapsed() };
+        requests.push(sent);
+        let answered = false;
+        init?.signal?.addEventListener('abort', () => {
+          if (!answered) sent.aborted = elapsed();
+        });
+        return answer(asked, init).then((response) => {
+          answered = true;
+          return response;
+        });
+      });
+    }
+    const after = <T>(ms: number, value: () => T) =>
+      new Promise<T>((resolve) => setTimeout(() => resolve(value()), ms));
+    const search = (query: string, over = service, signal?: AbortSignal) =>
+      timed(over.search(query, newest, createMockContext(signal && { signal })));
+
+    beforeEach(() => {
+      configOverrides.mirrorRecentDaysLive = 2;
+      requests = [];
+    });
+
+    const { advance, elapsed, timed } = onFakeClock();
+
+    it('answers six concurrent searches from the mirror at the cap, sending only the first', async () => {
+      route((asked, init) =>
+        asked === '0704.0001' ? Promise.resolve(atomResponse(ATOM_EMPTY)) : hang(init),
+      );
+      const searches = HELD.map((query) => search(query));
+      // A lookup for a paper the mirror lacks, queued behind all six.
+      const behind = timed(service.getPapers(['0704.0001'], createMockContext()));
+
+      await advance(14_999);
+      expect(searches.map((call) => call.at)).toEqual(HELD.map(() => undefined));
+      await advance(1);
+      expect(searches.map((call) => call.error)).toEqual(HELD.map(() => undefined));
+      expect(
+        searches.map(({ at, value }) => ({
+          at,
+          effective_query: value?.effective_query,
+          newest: value?.papers[0]?.id,
+          ...(value?.metadata_source === 'mirror' && {
+            fallback: value.mirror_fallback,
+            harvested: value.mirror_harvested_at,
+          }),
+        })),
+      ).toEqual(
+        HELD.map((effective_query) => ({
+          at: 15_000,
+          effective_query,
+          newest: '2401.10001v1',
+          fallback: true,
+          harvested: HARVESTED_AT,
+        })),
+      );
+
+      // No withdrawn search reaches arXiv, and none holds a slot of its own: the
+      // lookup behind them goes out one etiquette delay after the first's request.
+      await advance(60_000);
+      expect(requests.map(({ asked, at }) => ({ asked, at }))).toEqual([
+        { asked: 'all:mirror', at: 0 },
+        { asked: '0704.0001', at: 18_000 },
+      ]);
+      expect(behind.at).toBe(18_000);
+    });
+
+    it('aborts the open request of a search it answers from the mirror, keeping the gap after it', async () => {
+      route((asked, init) =>
+        asked === 'all:mirror' ? hang(init) : Promise.resolve(atomResponse(ATOM_EMPTY)),
+      );
+      timed(service.getPapers(['0704.0001'], createMockContext()));
+      await advance(0);
+      const held = search('all:mirror');
+      const next = search('xyzzy');
+
+      // Sent at 3 s, so the request's own timeout would fire at 18 s.
+      await advance(15_000);
+      expect(held).toMatchObject({ at: 15_000, value: { mirror_fallback: true } });
+      await advance(3_000);
+      expect(next.at).toBe(18_000);
+      expect(requests).toEqual([
+        { asked: '0704.0001', at: 0 },
+        { asked: 'all:mirror', at: 3_000, aborted: 15_000 },
+        { asked: 'xyzzy', at: 18_000 },
+      ]);
+    });
+
+    it('carries the mirror answer and why on both surfaces of arxiv_search_papers', async () => {
+      initArxivService({ mirrorSearcher: searchInThread });
+      route();
+      const args = { sort_by: 'submitted', sort_order: 'descending' } as const;
+      timed(runToolContract(arxivSearchPapers, { query: 'ti:other', ...args }));
+      await advance(0);
+      const call = timed(runToolContract(arxivSearchPapers, { query: 'all:mirror', ...args }));
+
+      await advance(15_000);
+      expect(call.at).toBe(15_000);
+      const result = call.value;
+      if (!result) throw new Error(`arxiv_search_papers failed: ${String(call.error)}`);
+      expect(result.isError, JSON.stringify(result)).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        papers: [{ id: '2401.10001v1' }, { id: '2401.10002v3' }],
+        effectiveQuery: 'all:mirror',
+        totalFound: 2,
+        metadataSource: 'mirror',
+        mirrorHarvestedAt: HARVESTED_AT,
+        mirrorFallback: true,
+      });
+      expect(readCommonMarkText(textOf(result))).toContain(
+        '⟨strong⟩Mirror Fallback:⟨/strong⟩ true',
+      );
+      expect(requests.map(({ asked }) => asked)).toEqual(['ti:other']);
+    });
+
+    it('uses a live answer that arrives inside the cap and never reads the mirror', async () => {
+      const searcher = vi.fn<MirrorSearcher>(searchInThread);
+      route(() => after(14_999, () => atomResponse(ATOM_LIVE_PAPER)));
+      const call = search('all:mirror', new ArxivService({ mirrorSearcher: searcher }));
+
+      await advance(14_999);
+      expect(call).toMatchObject({
+        at: 14_999,
+        value: { metadata_source: 'arxiv_api', papers: [{ id: '2402.99999v1' }] },
+      });
+      await advance(20_000);
+      expect(searcher).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, string, MirrorSearcher]>([
+      ['matches nothing', 'xyzzy', searchInThread],
+      ['cannot count the term', 'all:mirror', async () => ({ status: 'over_cap' })],
+      ['fails', 'all:mirror', () => Promise.reject(sqliteDriverError())],
+      ['stops answering', 'all:mirror', () => Promise.reject(new Error('the reader stopped'))],
+      // A query the mirror cannot answer as arXiv does.
+      ['cannot read the query', 'ti:mirro*', searchInThread],
+    ])(
+      'keeps waiting past the cap, for arXiv’s own answer, when the mirror %s',
+      async (_why, query, searcher) => {
+        route((asked, init) =>
+          asked === 'ti:other' ? hang(init) : Promise.resolve(atomResponse(ATOM_LIVE_PAPER)),
+        );
+        const over = new ArxivService({ mirrorSearcher: searcher });
+        search('ti:other', over);
+        await advance(0);
+        const call = search(query, over);
+
+        await advance(17_999);
+        expect(call.at).toBeUndefined();
+        await advance(1);
+        expect(call).toMatchObject({ at: 18_000, value: { metadata_source: 'arxiv_api' } });
+        expect(call.value).not.toHaveProperty('mirror_fallback');
+      },
+    );
+
+    it('keeps waiting past the cap for a page past the mirror’s last match, which arXiv may have', async () => {
+      route((asked, init) =>
+        asked === 'ti:other' ? hang(init) : Promise.resolve(atomResponse(ATOM_LIVE_PAPER)),
+      );
+      search('ti:other');
+      await advance(0);
+      const call = timed(
+        service.search('all:mirror', { ...newest, start: 2 }, createMockContext()),
+      );
+
+      await advance(17_999);
+      expect(call.at).toBeUndefined();
+      await advance(1);
+      expect(call).toMatchObject({ at: 18_000, value: { metadata_source: 'arxiv_api' } });
+    });
+
+    it('keeps waiting past the cap with no mirror to answer', async () => {
+      configOverrides.mirrorEnabled = false;
+      resetStore();
+      route((asked, init) =>
+        asked === 'ti:other' ? hang(init) : Promise.resolve(atomResponse(ATOM_LIVE_PAPER)),
+      );
+      search('ti:other');
+      await advance(0);
+      const call = search('all:mirror');
+
+      await advance(18_000);
+      expect(call).toMatchObject({ at: 18_000, value: { metadata_source: 'arxiv_api' } });
+    });
+
+    describe('while the mirror is still being read', () => {
+      /** The mirror's answer, 5 s after it is asked: from 15 s to 20 s. */
+      const slow = () =>
+        vi.fn<MirrorSearcher>(async (...args) => {
+          await new Promise((resolve) => setTimeout(resolve, 5_000));
+          return searchInThread(...args);
+        });
+
+      it('returns the live answer that arrives first', async () => {
+        const searcher = slow();
+        route((asked, init) =>
+          asked === 'ti:other' ? hang(init) : Promise.resolve(atomResponse(ATOM_LIVE_PAPER)),
+        );
+        const over = new ArxivService({ mirrorSearcher: searcher });
+        search('ti:other', over);
+        await advance(0);
+        const call = search('all:mirror', over);
+
+        await advance(18_000);
+        expect(call).toMatchObject({ at: 18_000, value: { metadata_source: 'arxiv_api' } });
+        await advance(10_000);
+        expect(call.value).not.toHaveProperty('mirror_fallback');
+      });
+
+      it('answers a live failure from that one read', async () => {
+        const searcher = slow();
+        route((asked, init) =>
+          asked === 'ti:xyzzy'
+            ? hang(init)
+            : Promise.resolve(new Response('Rate exceeded.', { status: 429 })),
+        );
+        const over = new ArxivService({ mirrorSearcher: searcher });
+        search('ti:xyzzy', over);
+        await advance(0);
+        const call = search('all:mirror', over);
+
+        await advance(20_000);
+        expect(call).toMatchObject({
+          at: 20_000,
+          value: { metadata_source: 'mirror', mirror_fallback: true, total_results: 2 },
+        });
+        const asked = searcher.mock.calls.map(([, options]) => options.matchExpr);
+        expect(asked.filter((match) => match?.includes('mirror'))).toHaveLength(1);
+      });
+
+      it('fails a cancelled search with the caller’s reason, sending nothing', async () => {
+        route();
+        const over = new ArxivService({ mirrorSearcher: slow() });
+        search('ti:other', over);
+        await advance(0);
+        const caller = new AbortController();
+        const call = search('all:mirror', over, caller.signal);
+
+        await advance(16_000);
+        caller.abort('the caller cancelled this search');
+        await advance(0);
+        expect(call).toEqual({ at: 16_000, error: 'the caller cancelled this search' });
+        await advance(20_000);
+        expect(requests.map(({ asked }) => asked)).toEqual(['ti:other']);
+      });
+    });
+
+    it('fails a search cancelled before the cap with the caller’s reason, reading no mirror', async () => {
+      const searcher = vi.fn<MirrorSearcher>(searchInThread);
+      route();
+      const caller = new AbortController();
+      const call = search(
+        'all:mirror',
+        new ArxivService({ mirrorSearcher: searcher }),
+        caller.signal,
+      );
+
+      await advance(14_000);
+      caller.abort('the caller cancelled this search');
+      await advance(5_000);
+      expect(call).toEqual({ at: 14_000, error: 'the caller cancelled this search' });
+      expect(searcher).not.toHaveBeenCalled();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // A paper the mirror lacks, with live lookup off (#143)
+  // -------------------------------------------------------------------------
+
+  describe('a paper the mirror lacks, with live lookup off (#143)', () => {
+    const detail =
+      'The local mirror, last harvested 2024-02-21T01:00:00Z, does not hold this paper, and live arXiv lookup is turned off on this server. arXiv may still have it: arxiv_read_paper looks it up there.';
+    const recovery = arxivGetMetadata.errors?.find(
+      (entry) => entry.reason === 'not_in_mirror',
+    )?.recovery;
+    const getMetadata = (...paper_ids: string[]) =>
+      runToolContract(arxivGetMetadata, { paper_ids });
+    const readResource = (paperId: string) =>
+      paperResource.handler(
+        { paperId },
+        createMockContext({ errors: paperResource.errors! }) as Parameters<
+          typeof paperResource.handler
+        >[1],
+      );
+
+    beforeEach(() => {
+      configOverrides.mirrorFallbackLive = false;
+      initArxivService();
+    });
+
+    it('lists it as not_in_mirror beside the papers the mirror served, on both surfaces', async () => {
+      const result = await getMetadata('2401.10001', '2402.99999', '2402.99998v2', '2401.10002v1');
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        papers: [{ id: '2401.10001v1' }],
+        not_found: [
+          { id: '2402.99999', reason: 'not_in_mirror', detail },
+          // A pin of a paper the mirror lacks at every version.
+          { id: '2402.99998v2', reason: 'not_in_mirror', detail },
+          { id: '2401.10002v1', reason: 'version_not_in_mirror' },
+        ],
+      });
+      const text = readCommonMarkText(textOf(result));
+      expect(text).toContain(`2402.99999 (not_in_mirror): ${detail}`);
+      expect(text).not.toContain('not_in_arxiv');
+    });
+
+    it.each<[string, string[], string]>([
+      [
+        'one paper',
+        ['2402.99999'],
+        `No papers found for the given IDs. '2402.99999' could not be served. ${detail}`,
+      ],
+      [
+        'several, naming the shared cause once',
+        ['2402.99999', '2402.99998v2'],
+        `No papers found for the given IDs. '2402.99999', '2402.99998v2' could not be served. ${detail}`,
+      ],
+      [
+        'one beside a version the mirror lacks',
+        ['2401.10001v9', '2402.99999'],
+        `No papers found for the given IDs. '2401.10001v9' could not be served. The local mirror holds version 1 only and live arXiv fallback is disabled. Request '2401.10001v1' instead, or omit the version suffix for the latest. '2402.99999' could not be served. ${detail}`,
+      ],
+      [
+        'one beside a malformed ID',
+        ['2402.99999', 'nope'],
+        `No papers found for the given IDs. '2402.99999' could not be served. ${detail} Not arXiv IDs, so never looked up: 'nope'.`,
+      ],
+    ])(
+      'fails not_in_mirror, never no_match, when nothing is found: %s',
+      async (_name, ids, message) => {
+        const result = await getMetadata(...ids);
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.NotFound,
+            message,
+            data: { reason: 'not_in_mirror', recovery: { hint: recovery } },
+          },
+        });
+        const text = readCommonMarkText(textOf(result));
+        expect(text).toContain(message);
+        expect(text).toContain(`Recovery: ${recovery}`);
+        expect(recovery).toContain('arxiv_read_paper');
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('still fails version_unavailable when the mirror holds every paper asked for (#35)', async () => {
+      const result = await getMetadata('2401.10001v9', '2401.10002v1');
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'version_unavailable' },
+        },
+      });
+    });
+
+    it.each(['2402.99999', '2402.99999v2'])(
+      'fails arxiv://paper/%s as not_in_mirror, not as a paper arXiv lacks',
+      async (paperId) => {
+        await expect(readResource(paperId)).rejects.toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          message: `Paper '${paperId}' could not be served. ${detail}`,
+          data: { reason: 'not_in_mirror', paperId, not_found: { id: paperId, detail } },
+        });
+        expect(paperResource.errors?.find((e) => e.reason === 'not_in_mirror')?.recovery).toContain(
+          'arxiv_read_paper',
+        );
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('is not the reason once arXiv was asked: no_match with live lookup on', async () => {
+      configOverrides.mirrorFallbackLive = true;
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+      const result = await getMetadata('2402.99999');
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'no_match',
+            not_found: [{ id: '2402.99999', reason: 'not_in_arxiv' }],
+          },
+        },
+      });
+      await expect(readResource('2402.99999')).rejects.toMatchObject({
+        message: "arXiv has no paper with ID '2402.99999'.",
+        data: { reason: 'no_match' },
+      });
     });
   });
 
@@ -1688,20 +2180,10 @@ describe('ArxivService — mirror integration', () => {
         code: 'SQLITE_CORRUPT',
       });
 
-    let t0: number;
-    let timeoutSpy: { mockRestore(): void };
     /** Each arXiv API request: its `id_list` and the fake-clock time it was sent. */
     let apiRequests: { at: number; idList: string }[];
     /** Each content request's URL, in order. */
     let contentRequests: string[];
-
-    /** A response that never arrives: it rejects only when the request's signal aborts. */
-    const hang = (init?: RequestInit) =>
-      new Promise<Response>((_resolve, reject) => {
-        const signal = init?.signal;
-        if (signal?.aborted) reject(signal.reason);
-        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-      });
 
     /**
      * Route by host: the API through `api` (hanging by default), arxiv.org/html
@@ -1715,7 +2197,7 @@ describe('ArxivService — mirror integration', () => {
         const url = new URL(String(request));
         if (url.hostname === 'export.arxiv.org') {
           const idList = url.searchParams.get('id_list') ?? '';
-          apiRequests.push({ at: Date.now() - t0, idList });
+          apiRequests.push({ at: elapsed(), idList });
           return api(init, idList);
         }
         contentRequests.push(url.href);
@@ -1728,34 +2210,7 @@ describe('ArxivService — mirror integration', () => {
       });
     }
 
-    /** Track `read` as it settles: the fake-clock time, and its value or error. */
-    function timed<T>(read: Promise<T>) {
-      const outcome: { at?: number; error?: unknown; value?: T } = {};
-      read.then(
-        (value) => {
-          outcome.at = Date.now() - t0;
-          outcome.value = value;
-        },
-        (error: unknown) => {
-          outcome.at = Date.now() - t0;
-          outcome.error = error;
-        },
-      );
-      return outcome;
-    }
-
-    /** Advance the fake clock by `ms`, then let the work it released run. */
-    const advance = async (ms: number) => {
-      await vi.advanceTimersByTimeAsync(ms);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    };
-
     beforeEach(async () => {
-      // The shipped timeouts: each lookup ahead in the queue holds it for 15 s
-      // plus the 3 s etiquette delay, inside a 50 s read.
-      configOverrides.apiTimeoutMs = 15_000;
-      configOverrides.requestDelayMs = 3_000;
-      configOverrides.readTimeoutMs = 50_000;
       const store = await MirrorStore.open(configOverrides.mirrorPath);
       store.applyBatch(
         [
@@ -1775,27 +2230,9 @@ describe('ArxivService — mirror integration', () => {
 
       apiRequests = [];
       contentRequests = [];
-      // Every clock the read runs on, its deadline, the cap, and each request's
-      // timeout included, on vitest's fake `setTimeout`.
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
-        const controller = new AbortController();
-        setTimeout(
-          () =>
-            controller.abort(
-              new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
-            ),
-          ms,
-        );
-        return controller.signal;
-      });
-      t0 = Date.now();
     });
 
-    afterEach(() => {
-      timeoutSpy.mockRestore();
-      vi.useRealTimers();
-    });
+    const { advance, elapsed, timed } = onFakeClock();
 
     it('answers four concurrent reads from the mirror at the cap, sending only the first lookup', async () => {
       route((init, idList) =>

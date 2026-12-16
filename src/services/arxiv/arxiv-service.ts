@@ -72,6 +72,7 @@ import {
 } from './mirror/index.js';
 import { dateRangeOperands, leadingWildcard } from './mirror/query.js';
 import { splitAuthors } from './mirror/tex2utf.js';
+import { readUrlEncoding } from './mirror/url-encoding.js';
 import { noSuchPaperMessage } from './paper-id.js';
 import { extractInWorker, type PdfTextExtractor } from './pdf-text.js';
 import {
@@ -271,6 +272,20 @@ function callSignal(ctx: Context, deadline?: ReadDeadline): AbortSignal {
 /** One request's signal: the call's, plus the request's own timeout. */
 function requestSignal(ctx: Context, timeoutMs: number, deadline?: ReadDeadline): AbortSignal {
   return AbortSignal.any([callSignal(ctx, deadline), AbortSignal.timeout(timeoutMs)]);
+}
+
+/** Whether `work` is still pending `ms` after this call; settling either way ends the wait. */
+async function isPendingAfter(work: Promise<unknown>, ms: number): Promise<boolean> {
+  const notPending = () => false;
+  let cap: ReturnType<typeof setTimeout> | undefined;
+  const pending = await Promise.race([
+    work.then(notPending, notPending),
+    new Promise<boolean>((resolve) => {
+      cap = setTimeout(() => resolve(true), ms);
+    }),
+  ]);
+  clearTimeout(cap);
+  return pending;
 }
 
 /** A request as its failures describe it. */
@@ -512,12 +527,16 @@ interface StoredPaper {
 
 /**
  * Explain why a requested ID the mirror could not serve, and the live API was
- * never asked for, produced no metadata. When the mirror holds the paper at a
- * different version, the ID is unreachable in this configuration rather than
- * absent from arXiv — say which, and name the version that can be served. See
- * issue #35.
+ * never asked for, produced no metadata. The ID is unreachable in this
+ * configuration rather than absent from arXiv: when the mirror holds the paper
+ * at a different version, name the version that can be served (issue #35);
+ * otherwise say how old the mirror is, and that arXiv may have the paper (#143).
  */
-function describeLookupMiss(id: string, rows: readonly PaperRow[]): PaperLookupMiss {
+function describeLookupMiss(
+  id: string,
+  rows: readonly PaperRow[],
+  harvestedAt: string,
+): PaperLookupMiss {
   if (parseVersion(id) !== undefined) {
     const stored = rows.find((row) => row.id === stripVersion(id));
     if (stored) {
@@ -528,7 +547,11 @@ function describeLookupMiss(id: string, rows: readonly PaperRow[]): PaperLookupM
       };
     }
   }
-  return { id, reason: 'not_in_arxiv' };
+  return {
+    id,
+    reason: 'not_in_mirror',
+    detail: `The local mirror, last harvested ${harvestedAt}, does not hold this paper, and live arXiv lookup is turned off on this server. arXiv may still have it: arxiv_read_paper looks it up there.`,
+  };
 }
 
 /**
@@ -820,6 +843,16 @@ export class ArxivService {
   /**
    * Search arXiv papers by query, or with no query by the category and
    * submitted-date filters alone, with sorting and pagination.
+   *
+   * A newest-first search goes to the live API past a ready mirror, which can be
+   * a day behind ({@link shouldBypassForRecency}), and the mirror answers in its
+   * place, marked `mirror_fallback`, when the live search fails (#68) or is still
+   * pending `ARXIV_API_TIMEOUT_MS` after it started, its wait for the API queue
+   * included (#145): the bound a search at the head of the queue already has. The
+   * live search is then withdrawn, dropped from the queue or its open request
+   * aborted. A mirror that cannot answer the query, matches nothing, or holds no
+   * paper on the page asked for leaves the search waiting on arXiv. A cancelled
+   * search fails as cancelled.
    */
   async search(
     query: string | undefined,
@@ -827,6 +860,7 @@ export class ArxivService {
     ctx: Context,
   ): Promise<SearchResult> {
     const config = getServerConfig();
+    if (query !== undefined) query = readUrlEncoding(query);
     if (config.normalizeCategoryCase) ({ query, options } = foldCategoryCodes(query, options, ctx));
 
     if (options.category && !SEARCHABLE_CATEGORY_CODES.has(options.category)) {
@@ -902,50 +936,82 @@ export class ArxivService {
       sortOrder: options.sortOrder ?? 'descending',
     });
 
+    const withdraw = new AbortController();
+    const withdrawal: ReadDeadline = {
+      signal: withdraw.signal,
+      // Reaches no caller: a search is withdrawn only once the mirror has answered it.
+      exceeded: (detail) => timeout(`The arXiv search was withdrawn; ${detail}.`),
+    };
+    const live = withRetry(
+      async (): Promise<SearchResult> => {
+        const xml = await this.fetchApi(url, ctx, withdrawal);
+        const feed = this.parseAtomFeed(xml);
+        return {
+          total_results: feed.totalResults,
+          start: feed.startIndex,
+          papers: feed.entries,
+          effective_query: searchQuery,
+          result_limit: ARXIV_API_RESULT_LIMIT,
+          metadata_source: 'arxiv_api',
+        };
+      },
+      {
+        operation: 'arxivSearch',
+        context: ctx as unknown as RequestContext,
+        signal: callSignal(ctx, withdrawal),
+        isTransient: isArxivTransient,
+        maxRetries: 1,
+      },
+    );
+    if (!bypassForRecency) return live;
+
+    // The mirror's answer in arXiv's place, read once for the cap and the failure
+    // below. None when the mirror matches nothing, which says nothing about the
+    // newest papers the bypass went live for (#68), or when its read fails, unless
+    // the caller cancelled meanwhile (#76): arXiv's own outcome then stands.
+    let mirrorRead: ReturnType<typeof fromMirror> | undefined;
+    const readStandIn = async (onFailure: string): Promise<SearchResult | undefined> => {
+      mirrorRead ??= fromMirror();
+      try {
+        const mirrored = await mirrorRead;
+        if (mirrored && mirrored.total_results > 0) return { ...mirrored, mirror_fallback: true };
+      } catch (err) {
+        if (ctx.signal.aborted) throw ctx.signal.reason;
+        ctx.log.warning(`Mirror fallback failed on recency bypass; ${onFailure}`, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    };
+
     try {
-      return await withRetry(
-        async () => {
-          const xml = await this.fetchApi(url, ctx);
-          const feed = this.parseAtomFeed(xml);
-          return {
-            total_results: feed.totalResults,
-            start: feed.startIndex,
-            papers: feed.entries,
-            effective_query: searchQuery,
-            result_limit: ARXIV_API_RESULT_LIMIT,
-            metadata_source: 'arxiv_api' as const,
-          };
-        },
-        {
-          operation: 'arxivSearch',
-          context: ctx as unknown as RequestContext,
-          signal: ctx.signal,
-          isTransient: isArxivTransient,
-          maxRetries: 1,
-        },
-      );
+      const mirrorCanAnswer = config.mirrorEnabled && translated.route === 'mirror';
+      if (mirrorCanAnswer && (await isPendingAfter(live, config.apiTimeoutMs))) {
+        // arXiv's answer still wins if it arrives while the mirror is being read.
+        const mirrored = await Promise.race([
+          readStandIn('still waiting on the live search'),
+          live.then(() => undefined),
+        ]);
+        // A page past the mirror's last match can still hold newer papers on arXiv.
+        if (mirrored && mirrored.papers.length > 0) {
+          withdraw.abort();
+          ctx.log.info('Live search still pending on recency bypass; answered from mirror', {
+            apiTimeoutMs: config.apiTimeoutMs,
+          });
+          return mirrored;
+        }
+      }
+      return await live;
     } catch (err) {
       // A cancelled call is over: answering it from the mirror would turn the
       // caller's cancellation into a success nobody is waiting for.
-      if (!bypassForRecency || ctx.signal.aborted) throw err;
-      // The mirror stands in for a live call that already failed, so a mirror
-      // that throws leaves that failure standing, unless the caller cancelled
-      // meanwhile. See issue #76.
-      const mirrored = await fromMirror().catch((mirrorErr: unknown) => {
-        if (ctx.signal.aborted) throw ctx.signal.reason;
-        ctx.log.warning('Mirror fallback failed on recency bypass; returning the live failure', {
-          error: mirrorErr instanceof Error ? mirrorErr.message : String(mirrorErr),
-        });
-        throw err;
-      });
-      // A mirror that matches nothing says nothing about the newest papers the
-      // bypass went live for: the live failure stands rather than reading as
-      // a query with no matches. See issue #68.
-      if (!mirrored || mirrored.total_results === 0) throw err;
+      if (ctx.signal.aborted) throw err;
+      const mirrored = await readStandIn('returning the live failure');
+      if (!mirrored) throw err;
       ctx.log.warning('Live API failed on recency bypass; answered from mirror', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return { ...mirrored, mirror_fallback: true };
+      return mirrored;
     }
   }
 
@@ -1187,6 +1253,9 @@ export class ArxivService {
    * other callers have queued. The histories start only once the lookup has
    * settled, and a history the deadline or arXiv stops comes back
    * `history_unavailable` beside the papers already found. See issue #139.
+   *
+   * With live fallback off, this is the one request that asks arXiv about a paper
+   * the mirror lacks, so a paper it has no record of is `not_in_arxiv` (#143).
    */
   async getPapersWithVersions(ids: string[], ctx: Context): Promise<PaperLookupResult> {
     const deadline = startDeadline(
@@ -1194,14 +1263,24 @@ export class ArxivService {
       { ids },
       getServerConfig().readTimeoutMs,
     );
-    const { arxivAsked, result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
-    const histories = await this.fetchVersionHistories(
-      historyTargets(ids, result, arxivAsked),
+    const { result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
+    const { histories, unrecorded } = await this.fetchVersionHistories(
+      historyTargets(ids, result),
       isArxivRefusal(liveFailure),
       ctx,
       deadline,
     );
-    return { ...result, ...(histories.length > 0 ? { version_history: histories } : {}) };
+    const notFound = result.not_found?.map(
+      (miss): PaperLookupMiss =>
+        miss.reason === 'not_in_mirror' && unrecorded.has(stripVersion(miss.id))
+          ? { id: miss.id, reason: 'not_in_arxiv' }
+          : miss,
+    );
+    return {
+      ...result,
+      ...(notFound && { not_found: notFound }),
+      ...(histories.length > 0 ? { version_history: histories } : {}),
+    };
   }
 
   /**
@@ -1210,17 +1289,19 @@ export class ArxivService {
    * its paper `history_unavailable`, with no retry: the papers are already
    * found, and a later call can read it. Once arXiv throttles, hangs, or refuses
    * (`refused` when it already did during the lookup), or the deadline passes,
-   * the rest are not sent. A paper arXiv has no record of gets no entry unless
-   * the lookup found it. A cancelled call fails as cancelled.
+   * the rest are not sent. A paper arXiv has no record of gets no entry, and is
+   * named in `unrecorded`, unless the lookup found it. A cancelled call fails as
+   * cancelled.
    */
   private async fetchVersionHistories(
     targets: readonly HistoryTarget[],
     refused: boolean,
     ctx: Context,
     deadline: ReadDeadline,
-  ): Promise<VersionHistory[]> {
+  ): Promise<{ histories: VersionHistory[]; unrecorded: ReadonlySet<string> }> {
     const { mirrorOaiBaseUrl } = getServerConfig();
     const histories: VersionHistory[] = [];
+    const unrecorded = new Set<string>();
     let stopped = refused;
     for (const { id, known } of targets) {
       if (stopped) {
@@ -1232,7 +1313,10 @@ export class ArxivService {
         histories.push(readVersionRecord(id, await this.fetchApi(url, ctx, deadline, ARXIV_OAI)));
       } catch (err) {
         if (ctx.signal.aborted) throw ctx.signal.reason;
-        if (isNoSuchRecord(err) && !known) continue;
+        if (isNoSuchRecord(err) && !known) {
+          unrecorded.add(id);
+          continue;
+        }
         stopped = deadline.signal.aborted || isArxivRefusal(err);
         ctx.log.warning('Version history unavailable', {
           paperId: id,
@@ -1243,22 +1327,20 @@ export class ArxivService {
       }
     }
     ctx.signal.throwIfAborted();
-    return histories;
+    return { histories, unrecorded };
   }
 
   /**
    * The lookup behind {@link getPapers}: the mirror's rows when it is ready, the
-   * live API for the rest. `arxivAsked` is false when the mirror answered with
-   * live fallback off, so an ID it lacks was never looked up on arXiv.
-   * `liveFailure` is the outage that left some of a mirror-served batch as
-   * `live_lookup_failed`. With a `deadline`, every live request and wait draws
-   * on it.
+   * live API for the rest. `liveFailure` is the outage that left some of a
+   * mirror-served batch as `live_lookup_failed`. With a `deadline`, every live
+   * request and wait draws on it.
    */
   private async lookUpPapers(
     ids: string[],
     ctx: Context,
     deadline?: ReadDeadline,
-  ): Promise<{ arxivAsked: boolean; liveFailure?: McpError; result: PaperLookupResult }> {
+  ): Promise<{ liveFailure?: McpError; result: PaperLookupResult }> {
     const lookUpLive = async (wanted: string[]) => {
       try {
         return await this.fetchLivePapers(wanted, ctx, deadline);
@@ -1270,7 +1352,7 @@ export class ArxivService {
       }
     };
     const ready = await tryReadyMirror(ctx, this.options.onMirrorSchemaOutdated);
-    if (!ready) return { arxivAsked: true, result: await lookUpLive(ids) };
+    if (!ready) return { result: await lookUpLive(ids) };
 
     const config = getServerConfig();
     // The mirror is keyed by base ID and stores the latest version only, so the
@@ -1286,7 +1368,7 @@ export class ArxivService {
       // mirror that cannot answer.
       if (!isDriverError(err)) throw err;
       ctx.log.warning('Mirror lookup failed; using live API', { error: err.message });
-      return { arxivAsked: true, result: await lookUpLive(ids) };
+      return { result: await lookUpLive(ids) };
     }
     const slots = resolveRequestedIds(ids, rows.map(rowToMetadata), (p) => p.id);
     // Taken before the live lookup below fills the empty slots.
@@ -1328,10 +1410,11 @@ export class ArxivService {
 
     const papers = slots.filter((p): p is PaperMetadata => p !== undefined);
     const notFound = ids.flatMap((id, i) =>
-      slots[i] === undefined ? [liveMisses.get(id) ?? describeLookupMiss(id, rows)] : [],
+      slots[i] === undefined
+        ? [liveMisses.get(id) ?? describeLookupMiss(id, rows, ready.harvestedAt)]
+        : [],
     );
     return {
-      arxivAsked: config.mirrorFallbackLive,
       result: {
         papers,
         ...(mirrorIds.length > 0 && {
@@ -1616,17 +1699,7 @@ export class ArxivService {
     });
 
     if (!pinned && config.mirrorEnabled) {
-      let cap: ReturnType<typeof setTimeout> | undefined;
-      const capReached = await Promise.race([
-        lookup.then(
-          () => false,
-          () => false,
-        ),
-        new Promise<boolean>((resolve) => {
-          cap = setTimeout(() => resolve(true), config.apiTimeoutMs);
-        }),
-      ]);
-      clearTimeout(cap);
+      const capReached = await isPendingAfter(lookup, config.apiTimeoutMs);
       if (capReached && !ctx.signal.aborted && !deadline.signal.aborted) {
         const held = await readStored();
         if (held) {

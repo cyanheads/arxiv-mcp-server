@@ -76,6 +76,12 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
         'Read the version named in the error detail, or drop the version suffix to get the latest.',
     },
     {
+      reason: 'not_in_mirror',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The local mirror does not hold the paper, and live arXiv lookup is turned off. arXiv may still have it.',
+      recovery: 'Read the paper with arxiv_read_paper, which looks it up on arXiv.',
+    },
+    {
       reason: 'version_not_served',
       code: JsonRpcErrorCode.NotFound,
       when: "The URI pinned a superseded version of a pre-2007 paper that arXiv's API answers HTTP 500 for. The version exists, but its metadata cannot be returned.",
@@ -131,9 +137,9 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
     const [paper] = result.papers;
     if (!paper) {
       // A version the mirror lacks (#35) or one arXiv will not serve (#53) is a
-      // real version, so `no_match` would tell the reader to doubt an ID that
-      // is in fact valid. Fail with the reason the service assigned, whose
-      // detail names the version that can be served.
+      // real version, and a paper the mirror lacks may be a real paper (#143), so
+      // `no_match` would tell the reader to doubt an ID that can be valid. Fail
+      // with the reason the service assigned, whose detail says what can be read.
       const [miss] = result.not_found ?? [];
       const message = [`Paper '${paperId}' could not be served.`, miss?.detail]
         .filter(Boolean)
@@ -141,8 +147,8 @@ export const paperResource = resource('arxiv://paper/{paperId}', {
       if (miss?.reason === 'version_not_in_mirror') {
         throw ctx.fail('version_unavailable', message, { paperId, not_found: miss });
       }
-      if (miss?.reason === 'version_not_served') {
-        throw ctx.fail('version_not_served', message, { paperId, not_found: miss });
+      if (miss?.reason === 'version_not_served' || miss?.reason === 'not_in_mirror') {
+        throw ctx.fail(miss.reason, message, { paperId, not_found: miss });
       }
       throw ctx.fail('no_match', noSuchPaperMessage(paperId), { paperId });
     }

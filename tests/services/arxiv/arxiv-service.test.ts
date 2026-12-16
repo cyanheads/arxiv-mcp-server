@@ -1201,6 +1201,70 @@ describe('ArxivService.search', () => {
     });
   });
 
+  // Issue #144: arXiv's manual writes each query URL-encoded. Which forms are read
+  // is tabled in url-encoding.test.ts; these prove the wiring.
+  describe('a query copied URL-encoded from arXiv’s manual (#144)', () => {
+    it.each([
+      [
+        'au:del_maestro+AND+submittedDate:[202301010600+TO+202401010600]',
+        'au:del_maestro AND submittedDate:[202301010600 TO 202401010600]',
+      ],
+      [
+        'au:del_maestro+ANDNOT+%28ti:checkerboard+OR+ti:Pyrochlore%29',
+        'au:del_maestro ANDNOT (ti:checkerboard OR ti:Pyrochlore)',
+      ],
+      [
+        'au:del_maestro+AND+ti:%22quantum+criticality%22',
+        'au:del_maestro AND ti:"quantum criticality"',
+      ],
+      ['all:electron+AND+all:proton', 'all:electron AND all:proton'],
+    ])('sends %s to arXiv as its plain form', async (query, plain) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(query, {}, createMockContext());
+      const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+      expect(url.searchParams.get('search_query')).toBe(plain);
+      expect(result.effective_query).toBe(plain);
+    });
+
+    it('reads the query before a category code is respelled and its subtree expanded', async () => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(
+        'cat:cs.na+AND+ti:attention',
+        { submittedFrom: '2024-01-01', submittedTo: '2024-01-31' },
+        createMockContext(),
+      );
+      expect(result.effective_query).toBe(
+        '(cat:math.NA AND ti:attention) AND submittedDate:[202401010000 TO 202402010000]',
+      );
+    });
+
+    it.each([
+      ['submittedDate:[202302300000+TO+202303310000]', 'invalid_date_range'],
+      ['cat:cs.CL+AND+lastUpdatedDate:[202312310000+TO+202301010000]', 'invalid_date_range'],
+      ['cat:cs.CL+AND+*ransformer', 'invalid_request'],
+    ])('refuses %s before any request', async (query, reason) => {
+      mockFetch.mockImplementation(async () => atomResponse(ATOM_EMPTY));
+      await expect(getArxivService().search(query, {}, createMockContext())).rejects.toMatchObject({
+        data: { reason },
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'ti:C++ AND cat:cs.PL',
+      'ti:graph+neural',
+      'ti:path+TO+exascale',
+      'ti:"quantum+AND+criticality"',
+      'doi:10.1016/S0370-2693%2898%2900377-3',
+    ])('still sends %s as written', async (query) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(query, {}, createMockContext());
+      const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+      expect(url.searchParams.get('search_query')).toBe(query);
+      expect(result.effective_query).toBe(query);
+    });
+  });
+
   // Issue #140: arXiv answers HTTP 500 to a term that starts with a wildcard.
   // Which terms those are is tabled in query.test.ts; these prove the wiring.
   describe('a term that starts with a wildcard (#140)', () => {

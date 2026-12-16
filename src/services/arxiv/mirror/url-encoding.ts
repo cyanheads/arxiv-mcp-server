@@ -1,0 +1,151 @@
+/**
+ * @fileoverview Reads a search query written URL-encoded, as arXiv's API manual
+ * writes its query examples, as the plain query it stands for. Runs before any
+ * other reader of the query, on both paths. See issue #144.
+ * @module services/arxiv/mirror/url-encoding
+ */
+
+import { dateRangeOperands } from './query.js';
+
+/**
+ * An operator with a `+` for the space on each side and something after it to
+ * join. Uppercase only, as arXiv reads operators.
+ */
+const OPERATOR = /\+(?:AND\+NOT|ANDNOT|AND(?!\+NOT\+)|OR)\+(?!\s*(?:$|\)|%29))/y;
+
+/** A word that is an operator itself, so one after it joins nothing. */
+const OPERATOR_WORD = /^(?:AND|OR|NOT|ANDNOT)$/;
+
+/** A date range operand, whatever its bounds. */
+const DATE_RANGE = /(?:submittedDate|lastUpdatedDate):\[[^[\]()"]*\]/iy;
+
+/** What `pattern`, which is sticky, matches at `index`. */
+function matchAt(pattern: RegExp, text: string, index: number): string | undefined {
+  pattern.lastIndex = index;
+  return pattern.exec(text)?.[0];
+}
+
+/** A date range with its `+` signs read as spaces, when that makes it one the lexer reads. */
+function readDateRange(range: string): string {
+  const spaced = range.replaceAll('+', ' ');
+  return dateRangeOperands(spaced).length === 1 ? spaced : range;
+}
+
+/** The text between two `%22`, where every `+` is a space: arXiv finds no author in `au:"del+maestro"`. */
+const readPhrase = (text: string): string =>
+  text.replaceAll('+', ' ').replaceAll('%28', '(').replaceAll('%29', ')');
+
+/**
+ * The plain form of a query written as arXiv's manual URL-encodes it:
+ *
+ * - `+AND+`, `+OR+`, `+ANDNOT+`, and `+AND+NOT+` are the operator between spaces,
+ *   unless nothing follows it or the word before it is an operator too: arXiv
+ *   answers a dangling operator with HTTP 400, and `ti:AND+OR+gates` as written
+ *   with the papers on gates. Any other `+` stays, since it can be part of a word
+ *   (`ti:C++`, `ti:graph+neural`, which arXiv splits there itself).
+ * - `+TO+` is ` TO ` inside a complete date range, and text elsewhere.
+ * - `%22…%22` is a quoted phrase, its `+` signs spaces.
+ * - `%28` opens a group where a term or a prefix's value starts, and `%29` closes
+ *   one a `%28` opened. Inside a word both stay: in
+ *   `doi:10.1016/S0370-2693%2898%2900377-3` arXiv would read `(98)` as a group and
+ *   join 20,985 papers with `OR`.
+ *
+ * A phrase already in double quotes is kept as written. One scan, linear in the
+ * query's length.
+ */
+export function readUrlEncoding(query: string): string {
+  /** Whether a term, or the value of a prefix, starts at `i`, or `i` is inside a word. */
+  let at = 'term' as 'term' | 'value' | 'word';
+  /** Whether the current word has passed its first `:`, the only one that can end a prefix. */
+  let prefixed = false;
+  /** Where the value of the current word starts. */
+  let valueStart = 0;
+  /** `%28`s kept in the current word, each of which keeps one `%29`. */
+  let keptParens = 0;
+  /** Groups a `%28` opened. A plain `(` is not one, so the echo of a query in parentheses reads as itself. */
+  let openGroups = 0;
+  let plain = '';
+  let i = 0;
+
+  /** Write `text` for the next `length` characters, after which a new term starts. */
+  const endTerm = (text: string, length: number): void => {
+    plain += text;
+    i += length;
+    at = 'term';
+    prefixed = false;
+    keptParens = 0;
+  };
+  /** Keep the next `length` characters as part of the current word. */
+  const keep = (length: number): void => {
+    if (at !== 'word') valueStart = i;
+    plain += query.slice(i, i + length);
+    i += length;
+    at = 'word';
+  };
+  /** Whether what ends at `i` can be the left side of an operator. */
+  const endsOperand = (): boolean =>
+    at === 'term' || (at === 'word' && !OPERATOR_WORD.test(query.slice(valueStart, i)));
+
+  while (i < query.length) {
+    const ch = query[i] as string;
+    const operator = ch === '+' ? matchAt(OPERATOR, query, i) : undefined;
+    if (operator && endsOperand()) {
+      endTerm(operator.replaceAll('+', ' '), operator.length);
+      continue;
+    }
+    if (at === 'term') {
+      const range = matchAt(DATE_RANGE, query, i);
+      if (range) {
+        endTerm(readDateRange(range), range.length);
+        continue;
+      }
+    }
+    if (ch === '"') {
+      const close = query.indexOf('"', i + 1);
+      const phrase = query.slice(i, close < 0 ? query.length : close + 1);
+      endTerm(phrase, phrase.length);
+      continue;
+    }
+    const escaped = ch === '%' ? query.slice(i, i + 3) : '';
+    if (escaped === '%22' && at !== 'word') {
+      // A failed search is the last: no later `%22` can exist.
+      const length = query.slice(i + 3).search(/%22|"/);
+      if (length >= 0) {
+        const close = i + 3 + length;
+        const phrase = readPhrase(query.slice(i + 3, close));
+        endTerm(`"${phrase}"`, close + (query[close] === '"' ? 1 : 3) - i);
+        continue;
+      }
+    }
+    if (escaped === '%28') {
+      if (at !== 'word') {
+        openGroups++;
+        endTerm('(', 3);
+      } else {
+        keptParens++;
+        keep(3);
+      }
+      continue;
+    }
+    if (escaped === '%29' && keptParens === 0 && openGroups > 0) {
+      openGroups--;
+      endTerm(')', 3);
+      continue;
+    }
+    if (escaped === '%29' && keptParens > 0) {
+      keptParens--;
+      keep(3);
+      continue;
+    }
+    if (/[\s()]/.test(ch)) {
+      endTerm(ch, 1);
+    } else if (ch === ':' && at === 'word' && !prefixed) {
+      keep(1);
+      prefixed = true;
+      at = 'value';
+    } else {
+      keep(1);
+    }
+  }
+  return plain;
+}

@@ -112,7 +112,7 @@ const OutputSchema = partialResultSchema({
   succeededKey: 'papers',
   succeededSchema: PaperMetadataSchema,
   succeededDescription:
-    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, a version arXiv will not serve, one whose live lookup failed behind the local mirror, or left in remaining_ids.',
+    'Papers found, in request order, one per distinct ID. Fewer than requested when an ID repeats an earlier one, is malformed, absent from arXiv, absent from the local mirror while live lookup is turned off, a version arXiv will not serve, one whose live lookup failed behind the local mirror, or left in remaining_ids.',
   failedKey: 'not_found',
   idKey: 'id',
   idDescription:
@@ -170,6 +170,13 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       when: 'Every requested ID pinned a version the local mirror does not hold, and live arXiv fallback is disabled.',
       recovery:
         'Request the version named in the error detail, or drop the version suffix to get the latest.',
+    },
+    {
+      reason: 'not_in_mirror',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The local mirror could serve none of the requested IDs, at least one because it does not hold the paper, and live arXiv lookup is turned off. arXiv may still have the paper.',
+      recovery: 'Read the paper with arxiv_read_paper, which looks it up on arXiv.',
+      severity: 'notice',
     },
     {
       reason: 'version_not_served',
@@ -312,24 +319,31 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
     const dated = histories.some((history) => 'versions' in history);
     if (result.papers.length === 0 && remaining.length === 0 && !dated) {
       // A version the mirror lacks (#35) or one arXiv will not serve (#53) is a
-      // real version, so `no_match` would tell the caller to doubt an ID that
-      // is in fact valid. Fail with the reason that names the real constraint.
-      const everyMiss = (reason: PaperLookupMiss['reason']) =>
-        lookupMisses.length > 0 && lookupMisses.every((m) => m.reason === reason);
+      // real version, and a paper the mirror lacks may be a real paper (#143), so
+      // `no_match` would tell the caller to doubt an ID that can be valid. Fail
+      // with the reason that names the real constraint.
+      const everyMiss = (...reasons: PaperLookupMiss['reason'][]) =>
+        lookupMisses.length > 0 && lookupMisses.every((m) => reasons.includes(m.reason));
       const versionReason = everyMiss('version_not_in_mirror')
         ? 'version_unavailable'
         : everyMiss('version_not_served')
           ? 'version_not_served'
           : undefined;
+      const absentReason = everyMiss('version_not_in_mirror', 'not_in_mirror')
+        ? 'not_in_mirror'
+        : 'no_match';
       // Every path's message carries each miss's detail and the malformed
       // inputs, so a caller reading only the text still learns which version
       // can be served — a `no_match` included, where such a miss sits beside
-      // IDs absent from arXiv.
+      // IDs absent from arXiv. IDs missed for one cause share its detail.
+      const missesByDetail = Map.groupBy(lookupMisses, (miss) => miss.detail);
       const malformed = requested.filter((entry) => !entry.id).map((entry) => `'${entry.raw}'`);
       const message = [
         !versionReason && 'No papers found for the given IDs.',
-        ...lookupMisses.flatMap((miss) =>
-          miss.detail ? [`'${miss.id}' could not be served. ${miss.detail}`] : [],
+        ...[...missesByDetail].map(
+          ([detail, misses]) =>
+            detail &&
+            `${misses.map((miss) => `'${miss.id}'`).join(', ')} could not be served. ${detail}`,
         ),
         malformed.length > 0 && `Not arXiv IDs, so never looked up: ${malformed.join(', ')}.`,
         histories.length > 0 &&
@@ -337,7 +351,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       ]
         .filter(Boolean)
         .join(' ');
-      throw ctx.fail(versionReason ?? 'no_match', message, {
+      throw ctx.fail(versionReason ?? absentReason, message, {
         ids: lookup,
         not_found: notFound,
         ...(histories.length > 0 && { version_history: histories }),

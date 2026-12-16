@@ -280,6 +280,15 @@ describe('historyTargets', () => {
       [['1706.03762', false]],
     ],
     [
+      'a paper the mirror lacks, when arXiv was not asked (#143)',
+      ['2401.00001', '2401.00002v3'],
+      [miss('2401.00001', 'not_in_mirror'), miss('2401.00002v3', 'not_in_mirror')],
+      [
+        ['2401.00001', false],
+        ['2401.00002', false],
+      ],
+    ],
+    [
       'an ID whose live lookup failed: nothing was established',
       ['2401.00001'],
       [miss('2401.00001', 'live_lookup_failed')],
@@ -311,7 +320,7 @@ describe('historyTargets', () => {
   ];
   for (const [name, ids, not_found, targets] of cases) {
     it(name, () => {
-      expect(historyTargets(ids, { papers: [], not_found }, true)).toEqual(
+      expect(historyTargets(ids, { papers: [], not_found })).toEqual(
         targets.map(([id, known]) => ({ id, known })),
       );
     });
@@ -758,6 +767,11 @@ describe('arxiv_get_metadata include_versions with the mirror enabled', () => {
 
     expect(sent()).toEqual(['oai 2401.00001', 'oai 2312.99999']);
     expect(output.papers).toEqual([]);
+    // Only the second is ruled out: arXiv answered that it has no record of it (#143).
+    expect(output.not_found).toEqual([
+      { id: '2401.00001', reason: 'not_in_mirror', detail: expect.any(String) },
+      { id: '2312.99999', reason: 'not_in_arxiv' },
+    ]);
     // arXiv has no record of the second, so it gets no entry.
     expect(output.version_history).toEqual([
       {
@@ -765,6 +779,32 @@ describe('arxiv_get_metadata include_versions with the mirror enabled', () => {
         versions: [{ id: '2401.00001v1', submitted: '2023-11-18T05:01:37Z' }],
       },
     ]);
+  });
+
+  it('fails no_match, live fallback off, for a paper arXiv answers it has no record of (#143)', async () => {
+    serveArxiv();
+    config.mirrorFallbackLive = false;
+    const { error } = await failure({ paper_ids: ['2312.99999'], include_versions: true });
+
+    expect(sent()).toEqual(['oai 2312.99999']);
+    expect(error).toMatchObject({
+      data: { reason: 'no_match', not_found: [{ id: '2312.99999', reason: 'not_in_arxiv' }] },
+    });
+  });
+
+  it('fails not_in_mirror, live fallback off, when arXiv could not be asked for the record (#143)', async () => {
+    serveArxiv({ records: { '2401.00001': () => new Response('busy', { status: 503 }) } });
+    config.mirrorFallbackLive = false;
+    const { error } = await failure({ paper_ids: ['2401.00001'], include_versions: true });
+
+    expect(error).toMatchObject({
+      message: expect.stringContaining("No version history could be read for '2401.00001'"),
+      data: {
+        reason: 'not_in_mirror',
+        not_found: [{ id: '2401.00001', reason: 'not_in_mirror' }],
+        version_history: [unavailable('2401.00001')],
+      },
+    });
   });
 
   it('reads no history after arXiv throttled the live part of the lookup', async () => {

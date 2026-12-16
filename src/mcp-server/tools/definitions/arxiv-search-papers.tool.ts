@@ -10,6 +10,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import { wordlessOperands } from '@/services/arxiv/mirror/query.js';
 import { MIRROR_SEARCH_MATCH_CAP } from '@/services/arxiv/mirror/store.js';
+import { readUrlEncoding } from '@/services/arxiv/mirror/url-encoding.js';
 import {
   ARXIV_API_RESULT_LIMIT,
   formatPaper,
@@ -433,7 +434,7 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       .literal(true)
       .optional()
       .describe(
-        'Present, true, when the mirror answered this newest-first search because the live arXiv request failed, so the newest papers may be missing. Absent otherwise.',
+        'Present, true, when the mirror answered this newest-first search because the live arXiv request failed or had not answered in time, so the newest papers may be missing. Absent otherwise.',
       ),
     truncated: z
       .boolean()
@@ -559,7 +560,8 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
       } else if (input.query === undefined) {
         ctx.enrich.notice(noMatchesWithoutQuery(filters));
       } else {
-        const wordless = result.total_results === 0 ? wordlessOperands(input.query) : [];
+        const wordless =
+          result.total_results === 0 ? wordlessOperands(readUrlEncoding(input.query)) : [];
         ctx.enrich.notice(
           wordless.length > 0
             ? noSearchableWord(wordless)
