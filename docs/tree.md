@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 14:38:07
+Generated on: 2026-12-16 10:21:48
 
 ```text
 arxiv-mcp-server/
@@ -189,7 +189,8 @@ arxiv-mcp-server/
 │   │       │   ├── schema.ts
 │   │       │   ├── store.ts
 │   │       │   ├── tex2utf.ts
-│   │       │   └── types.ts
+│   │       │   ├── types.ts
+│   │       │   └── url-encoding.ts
 │   │       ├── arxiv-service.ts
 │   │       ├── categories.ts
 │   │       ├── date-window.ts
@@ -284,7 +285,8 @@ arxiv-mcp-server/
 │           │   ├── runner.test.ts
 │           │   ├── schema.test.ts
 │           │   ├── store.test.ts
-│           │   └── tex2utf.test.ts
+│           │   ├── tex2utf.test.ts
+│           │   └── url-encoding.test.ts
 │           ├── arxiv-service-errors.test.ts
 │           ├── arxiv-service-mirror.test.ts
 │           ├── arxiv-service.test.ts
