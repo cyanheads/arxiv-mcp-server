@@ -115,8 +115,8 @@
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.12",
     "depcheck": "^1.4.7",
-    "ignore": "^7.0.17",
-    "markdown-it": "^15.0.3",
+    "ignore": "^7.0.18",
+    "markdown-it": "^15.1.0",
     "tsc-alias": "^1.9.12",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
