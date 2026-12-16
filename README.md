@@ -53,12 +53,13 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 
 - Queries accept up to 1,000 characters. Field prefixes are case-sensitive (`ti:`, `au:`, `abs:`, `cat:`, `co:`, `jr:`, `all:`, `doi:` for a journal DOI). `Ti:sapphire` searches all fields. Complete `submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM]` ranges accept any case for the prefix and `TO`. A `submittedDate:` or `lastUpdatedDate:` range in `query` fails `invalid_date_range` when a bound is not a real UTC date and time (`*`, `2023-01-01`, and `NOW` included) or the range starts after it ends; for an open end write `190001010000` as the first bound or `300001010000` as the second. arXiv answers `lastUpdatedDate:` as `submittedDate:`, so it filters by submission date. To find recent revisions, sort by `updated`
 - An unquoted value that starts with `*` or `?` fails `invalid_request`, since arXiv answers HTTP 500. Put a letter or digit first (`ti:transform*`); a lone `*` after `ti:`, `au:`, `abs:`, `co:`, or `jr:` matches every paper with that field
+- A query copied URL-encoded, as arXiv's API manual writes its examples, is read as its plain form: `cat:cs.CL+AND+ti:%22question+answering%22` is `cat:cs.CL AND ti:"question answering"`. A `+` inside a word (`ti:C++`) and a DOI's `%28` stay as written
 - `category` takes a code (`cs.CL`, read in any case by default) or a whole archive (`astro-ph`, `cs`, `math`)
 - Omit `query` or leave it blank to search with `category`, `submitted_from`, or `submitted_to` alone. Supply a query or at least one of those filters
 - Space-separated terms are joined with `OR` (write `AND` to require every term). `AND`, `OR` and `ANDNOT` are uppercase only and share one precedence grouped to the right (`a AND b OR c` is `a AND (b OR c)`). Quote a multi-word topic (`"graph neural networks" AND cat:cs.LG`) and put alternatives in parentheses before a filter. Quoted phrases can still skip common words. For example, `ti:"graph and networks"` matches “Graph Mixer Networks”
 - Sorts by `sort_by` (`relevance` / `submitted` / `updated`, in any case; arXiv's own `submittedDate` / `lastUpdatedDate` read as `submitted` / `updated`) and `sort_order`, with `submitted_from` / `submitted_to` as inclusive UTC `YYYY-MM-DD` bounds; up to 500 results per call (a larger `max_results` returns 500). An empty string selects the default for that field (`relevance` or `descending`)
 - The live API serves only the first 10,000 results of a query. A `start` of 10,000 fails `start_beyond_result_limit`. Use date windows to go further
-- Output echoes the effective query, total match count, page offset, and `metadataSource` (`arxiv_api` or `mirror`, with `mirrorHarvestedAt` for the mirror; `mirrorFallback: true` marks a newest-first search the mirror answered because the live request failed); empty pages carry recovery guidance instead of an error, and, when a term with no searchable word (punctuation, or only common words) empties the search, name it. A total that is a floor (the local mirror counting to 50,000) carries `totalFoundIsLowerBound: true`
+- Output echoes the effective query, total match count, page offset, and `metadataSource` (`arxiv_api` or `mirror`, with `mirrorHarvestedAt` for the mirror; `mirrorFallback: true` marks a newest-first search the mirror answered because the live request failed or was still pending after `ARXIV_API_TIMEOUT_MS`); empty pages carry recovery guidance instead of an error, and, when a term with no searchable word (punctuation, or only common words) empties the search, name it. A total that is a floor (the local mirror counting to 50,000) carries `totalFoundIsLowerBound: true`
 
 ---
 
@@ -67,9 +68,9 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 - Takes up to 1,000 IDs, looks up the first 100 distinct well-formed ones in one request, and returns the rest in `remaining_ids` for the next call (with `ARXIV_CLAMP_LIMITS=false`, up to 100 and all looked up). An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate
 - `include_versions: true` adds `version_history`: the submission date of every version, for the first 5 distinct papers of the call. Each paper costs one OAI-PMH request in arXiv's 3-second queue, so a call can take most of a minute when other calls are waiting, and the rest come back in `remaining_ids`. Dates always come from arXiv, with the local mirror on or off, and arXiv can serve them from a cache hours old, so a brand-new version can be missing; a history that cannot be read is marked `history_unavailable` beside the papers
 - Accepts versioned (`2401.12345v2`; versions count from v1), unversioned, and pre-2007 (`hep-th/9901001`) IDs, bare or as arXiv cites them (`arXiv:2401.12345v2 [cs.CL] 1 Jan 2024`, class and date optional), an arxiv.org `abs` / `pdf` / `html` URL, an ar5iv `html` / `abs` URL, or an unversioned arXiv DOI (`10.48550/arXiv.2401.12345`, bare, `doi:`-prefixed, or a doi.org link)
-- Returns found papers plus a typed `not_found[]` (`not_in_arxiv` / `version_not_in_mirror` / `version_not_served` / `live_lookup_failed` / `invalid_id`) for the rest; `version_not_served` is a superseded pre-2007 version arXiv's API answers HTTP 500 for, and its `detail` names the latest version. With the local mirror, `live_lookup_failed` marks an ID the mirror lacked whose live lookup failed; the papers the mirror served still come back
+- Returns found papers plus a typed `not_found[]` (`not_in_arxiv` / `not_in_mirror` / `version_not_in_mirror` / `version_not_served` / `live_lookup_failed` / `invalid_id`) for the rest; `version_not_served` is a superseded pre-2007 version arXiv's API answers HTTP 500 for, and its `detail` names the latest version. With the local mirror, `live_lookup_failed` marks an ID the mirror lacked whose live lookup failed, and, with `ARXIV_MIRROR_FALLBACK_LIVE=false`, `not_in_mirror` marks a paper the mirror lacks that arXiv may still have; the papers the mirror served still come back
 - With the local mirror, `mirror_ids` lists the papers it served beside one `mirror_harvested_at`, the end of its last completed harvest; a paper changed on arXiv since then may be missing or older there. Both are absent when arXiv supplied every paper
-- Fails `invalid_id` when no ID is well-formed, `no_match` when every ID misses, `version_unavailable` when a version is reachable only on the live API, and `version_not_served` when every ID is a version arXiv will not serve; the last three give way to a result when dated versions came back, or IDs are left in `remaining_ids`
+- Fails `invalid_id` when no ID is well-formed, `no_match` when every ID misses, `not_in_mirror` or `version_unavailable` when only the live API, which this server does not ask, could have the paper or the version, and `version_not_served` when every ID is a version arXiv will not serve; the last four give way to a result when dated versions came back, or IDs are left in `remaining_ids`
 
 ---
 
@@ -98,7 +99,7 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 
 - `paperId` accepts the same ID spellings as `arxiv_get_metadata`; percent-encode a legacy ID's slash (`arxiv://paper/hep-th%2F9901001`)
 - Returns the paper's fields plus `metadata_source`, and `mirror_harvested_at` when the mirror supplied it
-- Fails `empty_id`, `invalid_id`, `no_match`, `version_unavailable`, or `version_not_served`
+- Fails `empty_id`, `invalid_id`, `no_match`, `not_in_mirror`, `version_unavailable`, or `version_not_served`
 
 ---
 
@@ -226,7 +227,7 @@ All configuration is optional — the server works out of the box with sensible 
 | `ARXIV_API_BASE_URL` | arXiv API base URL. | `https://export.arxiv.org/api` |
 | `ARXIV_REQUEST_DELAY_MS` | Minimum delay between arXiv API requests (ms). | `3000` |
 | `ARXIV_CONTENT_TIMEOUT_MS` | Timeout for paper body fetches — HTML renders and PDF downloads (ms). | `30000` |
-| `ARXIV_API_TIMEOUT_MS` | Timeout for API search/metadata requests (ms). With the mirror enabled, also the longest an unversioned `arxiv_read_paper` waits on its metadata lookup, queue included, before a mirror holding the paper answers. | `15000` |
+| `ARXIV_API_TIMEOUT_MS` | Timeout for API search/metadata requests (ms). With the mirror enabled, also the longest a newest-first search, or the metadata lookup of an unversioned `arxiv_read_paper`, waits on arXiv, queue included, before a mirror that can answer does. | `15000` |
 | `ARXIV_READ_TIMEOUT_MS` | Time budget for one `arxiv_read_paper` call — its metadata lookup, every content request and retry, and PDF text extraction (ms) — and for one `arxiv_get_metadata` call with `include_versions`, its lookup and every history request. Keep it under your MCP client's request timeout (60 s by default). | `50000` |
 | `ARXIV_NORMALIZE_CATEGORY_CASE` | Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written. | `true` |
 | `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS` | Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs. | `true` |
@@ -236,7 +237,7 @@ All configuration is optional — the server works out of the box with sensible 
 | `ARXIV_MIRROR_ENABLED` | Enable the local OAI-PMH metadata mirror. | `false` |
 | `ARXIV_MIRROR_PATH` | SQLite path for the mirror. | `./data/arxiv-mirror.db` |
 | `ARXIV_MIRROR_REFRESH_CRON` | UTC cron expression for in-process daily refresh (HTTP mode only). | unset |
-| `ARXIV_MIRROR_FALLBACK_LIVE` | Fall through to the live API on a local ID-lookup miss. | `true` |
+| `ARXIV_MIRROR_FALLBACK_LIVE` | Look up the IDs the mirror lacks on the live API. `false` reports them as `not_in_mirror` or `version_not_in_mirror`. | `true` |
 | `ARXIV_MIRROR_RECENT_DAYS_LIVE` | Positive values send `sort_by=submitted`, descending queries to the live API; `0` disables. | `2` |
 | `ARXIV_MIRROR_OAI_BASE_URL` | arXiv OAI-PMH endpoint base URL, for the harvest and, with the mirror on or off, for `include_versions` histories. | `https://oaipmh.arxiv.org/oai` |
 | `ARXIV_MIRROR_OAI_REQUEST_DELAY_MS` | Minimum delay between OAI-PMH requests (ms). | `3000` |
