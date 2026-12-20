@@ -469,6 +469,16 @@ describe('arxivSearchPapers', () => {
         { query: '!!!+AND+cat:cs.CL' },
         `No papers found. \`!!!\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
       ],
+      // Typographic double quotes normalize before wordless inspection (#149).
+      [
+        { query: 'ti:“of the” AND cat:cs.CL' },
+        `No papers found. \`ti:"of the"\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
+      ],
+      // Unicode dashes split unquoted stop words before wordless inspection (#150).
+      [
+        { query: 'ti:of—the AND cat:cs.CL' },
+        `No papers found. \`ti:of—the\` holds ${WHY}, so a search that needs it matches next to nothing. Remove it, or omit query to search by category or submitted date alone.`,
+      ],
     ])('names the operand of %j on both surfaces', async (args, expected) => {
       const { notice, text } = await run(args);
       expect(notice).toBe(expected);
@@ -989,6 +999,16 @@ describe('arxivSearchPapers — category description and ARXIV_NORMALIZE_CATEGOR
     expect(description).toBe(`${STRICT_QUERY_DESCRIPTION} ${OPTIONAL_QUERY_SENTENCE}`);
     expect(description).not.toContain('any case');
   });
+
+  it('documents typographic double quotes and avoids internal routing language (#149, #152)', () => {
+    resetServerConfig();
+    const description = String(advertisedInput().properties.query?.description);
+    expect(description).toContain(
+      'Quote a multi-word topic to match it as a phrase (typographic double quotes such as “…” read as straight quotes),',
+    );
+    expect(description).not.toContain('go live');
+    expect(description).not.toContain('use the mirror');
+  });
 });
 
 /** The inputSchema tools/list carries for a definition of the search tool. */
@@ -1003,7 +1023,7 @@ function advertisedInput(def: typeof arxivSearchPapers = arxivSearchPapers): {
 }
 
 /** The required query description with category case folding disabled. */
-const STRICT_QUERY_DESCRIPTION = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO; each bound must be a real UTC date and time, the earlier one first. An unquoted * or ? is a wildcard (ti:superconduct*) and needs a letter or digit before it, except that a lone * after ti:, au:, abs:, co: or jr: matches every paper with that field (jr:*). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase, and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even in quotes, ti:"graph and networks" can match "Graph Mixer Networks". Quoted phrases mixing English stop words with other words go live in ti:, co:, jr:, abs:, all: and bare text. Multi-word phrases of stop words alone ("of the") go live in ti:, co: and jr: but can use the mirror in abs:, all: and bare text. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
+const STRICT_QUERY_DESCRIPTION = `Search query. Field prefixes: ti: (title), au: (author — search the surname and narrow a common one with a category or topic: au:hinton AND cat:cs.LG; a quoted name such as au:"geoffrey hinton" matches when one author's name holds every quoted word, in any order, and an initial does not match a spelled-out first name), abs: (abstract), cat: (category — a leaf code matches exactly, an alias code such as cat:cs.NA matches its canonical code, math.NA, and a bare archive code such as cat:astro-ph matches its whole subtree), co: (comment), jr: (journal ref), all: (all fields), doi: (journal DOI). Prefixes are case-sensitive (Ti:sapphire is plain text). Complete submittedDate:[YYYYMMDDHHMM TO YYYYMMDDHHMM] ranges accept any capitalization of submittedDate and TO; each bound must be a real UTC date and time, the earlier one first. An unquoted * or ? is a wildcard (ti:superconduct*) and needs a letter or digit before it, except that a lone * after ti:, au:, abs:, co: or jr: matches every paper with that field (jr:*). Boolean operators, uppercase only: AND, OR, ANDNOT. Space-separated terms are joined with OR, so "quantum computing" matches papers with either word; AND requires every term ("quantum AND computing"). The operators share one precedence and group to the right ("a AND b OR c" reads as "a AND (b OR c)"), so use parentheses for any other grouping. Quote a multi-word topic to match it as a phrase (typographic double quotes such as “…” read as straight quotes), and put alternatives in parentheses before a filter so the filter applies to all of them: '"graph neural networks" AND cat:cs.LG', '(ti:transformer OR ti:attention) AND cat:cs.CL'. Omit common words such as of, the, and, for, in when possible. Even inside quotes arXiv can skip them or match another word in their place (ti:"graph and networks" can match "Graph Mixer Networks"), and a phrase of only stop words (ti:"of the") matches nothing in ti:, co: or jr: and empties any AND it joins, while in abs:, all: and bare text it matches literally. Examples: "au:bengio AND ti:attention", "all:transformer AND cat:cs.CL".`;
 
 /** The query description's cat: entry in 1.8.3, and with ARXIV_NORMALIZE_CATEGORY_CASE on (#118). */
 const CAT_ENTRY_1_8_3 = 'cat: (category — a leaf code matches exactly,';

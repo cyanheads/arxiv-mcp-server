@@ -1287,13 +1287,27 @@ describe('translateQuery — hyphenated values (issue #106)', () => {
   });
 });
 
-// Issue #113 — arXiv splits an unquoted value at each of these characters as it
-// does at `-`: live ti:Sobolev<c>Poincaré matches the 92 papers of
-// ti:Sobolev AND ti:Poincaré for every one (abs: 587 each), and co:pages/figures
-// and jr:Phys/Rev match the set of their parts' AND. `,` and `;` between two
+// Issues #113, #150 — arXiv splits an unquoted value at each of these 36
+// characters as it does at `-`: live ti:Sobolev<c>Poincaré matches
+// ti:Sobolev AND ti:Poincaré for every one, and co:pages/figures and
+// jr:Phys/Rev match the set of their parts' AND. `,` and `;` between two
 // digits stay inside one word; `.`, `'`, `’`, and `·` never split.
-describe('translateQuery — values split at in-word separators (issue #113)', () => {
-  const SEPARATORS = [...'-/,;#$%&+!<=>@[\\]^`{|}~–'];
+describe('translateQuery — values split at in-word separators (issues #113, #150)', () => {
+  const UNICODE_DASHES = [
+    '\u2010', // ‐ HYPHEN
+    '\u2011', // ‑ NON-BREAKING HYPHEN
+    '\u2012', // ‒ FIGURE DASH
+    '\u2014', // — EM DASH
+    '\u2015', // ― HORIZONTAL BAR
+    '\u2043', // ⁃ HYPHEN BULLET
+    '\u2212', // − MINUS SIGN
+    '\u2E3A', // ⸺ TWO-EM DASH
+    '\u301C', // 〜 WAVE DASH
+    '\uFE58', // ﹘ SMALL EM DASH
+    '\uFE63', // ﹣ SMALL HYPHEN-MINUS
+    '\uFF0D', // － FULLWIDTH HYPHEN-MINUS
+  ];
+  const SEPARATORS = [...'-/,;#$%&+!<=>@[\\]^`{|}~–', ...UNICODE_DASHES];
   const COLUMNS = [
     ['ti', 'title'],
     ['abs', 'abstract'],
@@ -1338,9 +1352,9 @@ describe('translateQuery — values split at in-word separators (issue #113)', (
     ['ti:x·y', 'title:"x·y"'],
     // Unmeasured characters keep the phrase.
     ['ti:x:y', 'title:"x:y"'],
-    ['ti:x—y', 'title:"x—y"'],
     // A quoted value stays one phrase.
     ['ti:"Sobolev/Poincaré"', 'title:"Sobolev/Poincaré"'],
+    ['ti:"Sobolev—Poincaré"', 'title:"Sobolev—Poincaré"'],
     ['abs:"x,b"', 'abstract:"x,b"'],
     ['"x/y"', split('x/y')],
     ['all:"x/y"', allCols('x/y')],
@@ -1365,6 +1379,15 @@ describe('translateQuery — values split at in-word separators (issue #113)', (
     ['x/y', perColumn(['x', 'y'], ['x', 'y'])],
     ['all:Sobolev/Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
     ['Sobolev/Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    // Unicode dashes split all five columns like `/` (issue #150).
+    ['all:Sobolev—Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['Sobolev—Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['all:Sobolev−Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['Sobolev\u2011Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['all:Sobolev\u2E3APoincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['all:Sobolev\u301CPoincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['all:Sobolev\uFE58Poincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
+    ['all:Sobolev\uFF0DPoincaré', perColumn(['Sobolev', 'Poincaré'], ['sobolev', 'poincare'])],
     ['all:state/of/the/art', perColumn(['state', 'art'], ['state', 'art'])],
     // The authors arm drops a word arXiv's index drops whatever its stem shield (#112).
     ['all:the/quantum', perColumn(['quantum'], ['quantum'])],
@@ -1398,12 +1421,28 @@ describe('translateQuery — values split at in-word separators (issue #113)', (
     ['ti:of/the', 'stopword_term'],
     ['of+the', 'stopword_term'],
     ['all:the,of', 'stopword_term'],
+    // Unicode dashes route live when no searchable part remains (issue #150).
+    ['ti:—', 'empty_field_value'],
+    ['—', 'empty_phrase'],
+    ['ti:of—the', 'stopword_term'],
+    ['all:of−the', 'stopword_term'],
     // An author value of two words still goes live; a hyphenated one stays (issue #106).
     ['au:jarillo/herrero', 'multiword_author'],
     ['au:jarillo,herrero', 'multiword_author'],
+    ['au:jarillo—herrero', 'multiword_author'],
   ])('routes %j live: no part of its value is left to match (%s)', (query, reason) => {
     expect(translateQuery(query)).toEqual({ route: 'live', reason });
   });
+
+  it.each(UNICODE_DASHES)(
+    'routes au:jarillo<dash>herrero live as multiword_author for %j (issue #150)',
+    (dash) => {
+      expect(translateQuery(`au:jarillo${dash}herrero`)).toEqual({
+        route: 'live',
+        reason: 'multiword_author',
+      });
+    },
+  );
 
   it('keeps a hyphenated author value one word on the mirror', () => {
     expect(mirrored('au:jarillo-herrero').matchExpr).toBe(au(`jarillo${PUA_HYPHEN}herrero`));
@@ -1460,6 +1499,9 @@ describe('translateQuery on a seeded mirror matches a split value within one col
     ['abs:Sobolev/Poincaré', ['abstract both']],
     ['all:Sobolev/Poincaré', ['abstract both', 'authors both', 'title and', 'title both']],
     ['Sobolev/Poincaré', ['abstract both', 'authors both', 'title and', 'title both']],
+    ['ti:Sobolev—Poincaré', ['title and', 'title both']],
+    ['all:Sobolev—Poincaré', ['abstract both', 'authors both', 'title and', 'title both']],
+    ['Sobolev—Poincaré', ['abstract both', 'authors both', 'title and', 'title both']],
     // The authors arm keeps a hyphenated value one word, which no author list here holds.
     ['all:Sobolev-Poincaré', ['abstract both', 'title and', 'title both']],
     ['Sobolev-Poincaré', ['abstract both', 'title and', 'title both']],
@@ -2619,6 +2661,9 @@ describe('wordlessOperands (issue #136)', () => {
     'ti:The',
     'of.',
     'ti:of-the',
+    'ti:of—the',
+    'ti:—',
+    '—',
     'ti:"of the"',
     'co:"to be or not to be"',
     'jr:"a the"',

@@ -313,13 +313,18 @@ function holdsSeveralWords(value: string): boolean {
 }
 
 /**
- * The characters arXiv splits an unquoted word at outside `au:`, each measured
- * live between two letters: `ti:Sobolev<c>Poincaré` matches the 92 papers of
- * `ti:Sobolev AND ti:Poincaré` for every one (issues #106, #113). `.`, `'`,
+ * The 36 characters arXiv splits an unquoted word at outside `au:`, each
+ * measured live between two letters: `ti:Sobolev<c>Poincaré` matches
+ * `ti:Sobolev AND ti:Poincaré` for every one (issues #106, #113, #150) —
+ * 23 ASCII separators plus 13 Unicode dashes/minus (`‐` U+2010, `‑` U+2011,
+ * `‒` U+2012, `–` U+2013, `—` U+2014, `―` U+2015, `⁃` U+2043, `−` U+2212,
+ * `⸺` U+2E3A, `〜` U+301C, `﹘` U+FE58, `﹣` U+FE63, `－` U+FF0D). `.`, `'`,
  * `’`, and `·` keep a word whole live and are absent; so is every character
- * not measured (an em dash, `:`), which keeps the phrase reading.
+ * not measured (`:`), which keeps the phrase reading.
  */
-const WORD_SEPARATORS: ReadonlySet<string> = new Set('-/,;#$%&+!<=>@[\\]^`{|}~–');
+const WORD_SEPARATORS: ReadonlySet<string> = new Set(
+  '-/,;#$%&+!<=>@[\\]^`{|}~\u2010\u2011\u2012\u2013\u2014\u2015\u2043\u2212\u2E3A\u301C\uFE58\uFE63\uFF0D',
+);
 
 /**
  * Separators that stay inside a number, between two digits: live

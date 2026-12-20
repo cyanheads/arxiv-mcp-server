@@ -165,6 +165,84 @@ describe('readUrlEncoding (issue #144)', () => {
   });
 });
 
+describe('readUrlEncoding — typographic double quotes (issue #149)', () => {
+  it.each([
+    // All 10 typographic double-quote delimiters: U+201C–201F, U+00AB/BB, U+FF02, U+301D–301F.
+    ['ti:“attention is all you need”', 'ti:"attention is all you need"'],
+    ['ti:”attention is all you need”', 'ti:"attention is all you need"'],
+    ['ti:„attention is all you need‟', 'ti:"attention is all you need"'],
+    ['ti:„attention is all you need“', 'ti:"attention is all you need"'],
+    ['ti:«attention is all you need»', 'ti:"attention is all you need"'],
+    ['ti:＂attention is all you need＂', 'ti:"attention is all you need"'],
+    ['ti:〝attention is all you need〞', 'ti:"attention is all you need"'],
+    ['ti:〝attention is all you need〟', 'ti:"attention is all you need"'],
+    ['au:“geoffrey hinton”', 'au:"geoffrey hinton"'],
+    ['“attention is all you need”', '"attention is all you need"'],
+    ['ti:“”', 'ti:""'],
+    // Mixed typographic and straight quotes.
+    ['ti:“attention is all you need"', 'ti:"attention is all you need"'],
+    ['ti:"attention is all you need”', 'ti:"attention is all you need"'],
+    [
+      'ti:"attention is all you need” AND cat:cs.CL',
+      'ti:"attention is all you need" AND cat:cs.CL',
+    ],
+    [
+      'ti:"attention is all you need”+AND+cat:cs.CL',
+      'ti:"attention is all you need" AND cat:cs.CL',
+    ],
+    ['"attention is all you need”', '"attention is all you need"'],
+    // Inner text stays verbatim: `+`, operators, and percent-escapes are not rewritten.
+    ['ti:“C++”', 'ti:"C++"'],
+    ['ti:“a+b”', 'ti:"a+b"'],
+    ['ti:“a+AND+b”', 'ti:"a+AND+b"'],
+    ['ti:“%28a%29”', 'ti:"%28a%29"'],
+    ['ti:“%22x%22”', 'ti:"%22x%22"'],
+    // Composes with URL-encoded syntax outside the phrase.
+    ['ti:“a b”+AND+cat:cs.CL', 'ti:"a b" AND cat:cs.CL'],
+    ['%28ti:“a b”+OR+ti:c%29', '(ti:"a b" OR ti:c)'],
+    ['“a b”+AND+“c d”', '"a b" AND "c d"'],
+    ['ti:27”+AND+cat:cs.CL', 'ti:27” AND cat:cs.CL'],
+    ['ti:27” AND ti:“foo bar”', 'ti:27” AND ti:"foo bar"'],
+    // Inside %22…%22, typographic quotes stay literal while %22 decodes as before.
+    ['ti:%2227”+monitor%22', 'ti:"27” monitor"'],
+  ])('reads %s as %s', (query, plain) => {
+    expect(readUrlEncoding(query)).toBe(plain);
+    // Idempotent on every converted result.
+    expect(readUrlEncoding(plain)).toBe(plain);
+  });
+
+  it.each([
+    // Inside straight quotes: balanced straight quotes never split on inner typographic quotes.
+    'ti:"27” monitor"',
+    'ti:"foo “bar” baz"',
+    'ti:"«nested»"',
+    // Mid-word typographic quotes stay untouched.
+    'ti:27” AND cat:cs.CL',
+    'ti:a“b”',
+    // Unclosed typographic opener stays as written.
+    'ti:“unclosed',
+    'ti:“unclosed AND cat:cs.CL',
+    // Excluded punctuation: double prime (U+2033), single curly quotes/apostrophes, doi: values.
+    'ti:27″ monitor',
+    'ti:Hinton’s',
+    'ti:‘attention’',
+    'doi:10.1016/S0370-2693%2898%2900377-3',
+    'doi:10.1234/foo“bar”',
+    // Mid-word straight quote with no later straight quote stays untouched.
+    'ti:27" AND ti:“foo”',
+  ])('leaves %j as written', (query) => {
+    expect(readUrlEncoding(query)).toBe(query);
+  });
+
+  it.each(['ti:“a b”', 'ti:"a b”', 'ti:27”', 'ti:“unclosed'])(
+    'reads the echo of %s beside a filter as it stands',
+    (query) => {
+      const echo = `(${readUrlEncoding(query)}) AND cat:cs.LG`;
+      expect(readUrlEncoding(echo)).toBe(echo);
+    },
+  );
+});
+
 // The bounds are thread CPU, so no wall-clock timeout applies.
 describe('readUrlEncoding — linear on caller-sized input (issue #144)', { timeout: 0 }, () => {
   /** CPU ms one read takes: the least of three samples of 10 ms or more. */
@@ -209,6 +287,17 @@ describe('readUrlEncoding — linear on caller-sized input (issue #144)', { time
     ['a long digit run', (n) => '7'.repeat(n)],
     ['a long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+    // Issue #149 worst-case typographic quote shapes.
+    ['one typographic quote with no close', (n) => `“${'a+'.repeat(n / 2)}`],
+    ['repeated typographic openers', (n) => '“a '.repeat(n / 3)],
+    ['typographic quotes inside words', (n) => 'a”'.repeat(n / 2)],
+    ['typographic phrases', (n) => '“a b” '.repeat(n / 6)],
+    ['mixed typographic openers closed by straight quotes', (n) => '“a" '.repeat(n / 4)],
+    [
+      'straight quote with no straight closer before typographic closer',
+      (n) => `"${'a '.repeat(n / 2)}”`,
+    ],
+    ['a long line of typographic quotes ending in a break', (n) => `${'“x '.repeat(n / 3)}\ny`],
   ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
     for (let size = 5_000; size < 320_000; size *= 2) {
       // Each size meets its bound before the next runs.

@@ -1,7 +1,8 @@
 /**
  * @fileoverview Reads a search query written URL-encoded, as arXiv's API manual
- * writes its query examples, as the plain query it stands for. Runs before any
- * other reader of the query, on both paths. See issue #144.
+ * writes its query examples, or with typographic double quotes as the plain
+ * query it stands for. Runs before any other reader of the query, on both
+ * paths. See issues #144, #149.
  * @module services/arxiv/mirror/url-encoding
  */
 
@@ -38,7 +39,27 @@ const readPhrase = (text: string): string =>
   text.replaceAll('+', ' ').replaceAll('%28', '(').replaceAll('%29', ')');
 
 /**
- * The plain form of a query written as arXiv's manual URL-encodes it:
+ * Typographic double-quote delimiters read as ASCII `"` at phrase boundaries
+ * (#149): `“` (U+201C), `”` (U+201D), `„` (U+201E), `‟` (U+201F), `«` (U+00AB),
+ * `»` (U+00BB), `＂` (U+FF02), `〝` (U+301D), `〞` (U+301E), `〟` (U+301F).
+ * Single curly quotes (`‘ ’ '`) and double prime (`″` U+2033) are excluded.
+ */
+const TYPOGRAPHIC_QUOTE: ReadonlySet<string> = new Set(
+  '\u201C\u201D\u201E\u201F\u00AB\u00BB\uFF02\u301D\u301E\u301F',
+);
+
+/** Index of the next typographic double quote (and straight `"` when `allowStraight`) from `from`, or `-1`. */
+function findTypographicQuote(text: string, from: number, allowStraight: boolean): number {
+  for (let j = from; j < text.length; j++) {
+    const c = text[j] as string;
+    if (TYPOGRAPHIC_QUOTE.has(c) || (allowStraight && c === '"')) return j;
+  }
+  return -1;
+}
+
+/**
+ * The plain form of a query written as arXiv's manual URL-encodes it, or with
+ * typographic double quotes:
  *
  * - `+AND+`, `+OR+`, `+ANDNOT+`, and `+AND+NOT+` are the operator between spaces,
  *   unless no operand follows it or none comes before it (the query or a group
@@ -52,9 +73,15 @@ const readPhrase = (text: string): string =>
  *   one a `%28` opened. Inside a word both stay: in
  *   `doi:10.1016/S0370-2693%2898%2900377-3` arXiv would read `(98)` as a group and
  *   join 20,985 papers with `OR`.
+ * - A typographic double quote (`“ ” „ ‟ « » ＂ 〝 〞 〟`) where a term or a
+ *   prefix's value starts opens a phrase closing at the next typographic quote
+ *   or straight `"`, keeping its inner text verbatim; an unclosed opener or a
+ *   mid-word quote (`ti:27”`) stays as written. A straight `"` with no later
+ *   straight `"` closes at the next typographic quote when it opens a phrase;
+ *   balanced straight `"…"` phrases stay verbatim.
  *
- * A phrase already in double quotes is kept as written. One scan, linear in the
- * query's length.
+ * A phrase already in balanced straight quotes is kept as written. One scan,
+ * linear in the query's length.
  */
 export function readUrlEncoding(query: string): string {
   /** Whether a term, or the value of a prefix, starts at `i`, or `i` is inside a word. */
@@ -113,9 +140,30 @@ export function readUrlEncoding(query: string): string {
     }
     if (ch === '"') {
       const close = query.indexOf('"', i + 1);
-      const phrase = query.slice(i, close < 0 ? query.length : close + 1);
+      if (close >= 0) {
+        const phrase = query.slice(i, close + 1);
+        endTerm(phrase, phrase.length, true);
+        continue;
+      }
+      // No later straight `"` exists, so this fallback runs at most once per call.
+      if (at !== 'word') {
+        const typoClose = findTypographicQuote(query, i + 1, false);
+        if (typoClose >= 0) {
+          endTerm(`"${query.slice(i + 1, typoClose)}"`, typoClose + 1 - i, true);
+          continue;
+        }
+      }
+      const phrase = query.slice(i);
       endTerm(phrase, phrase.length, true);
       continue;
+    }
+    if (TYPOGRAPHIC_QUOTE.has(ch) && at !== 'word') {
+      // A failed search is the last: no later typographic or straight quote exists.
+      const close = findTypographicQuote(query, i + 1, true);
+      if (close >= 0) {
+        endTerm(`"${query.slice(i + 1, close)}"`, close + 1 - i, true);
+        continue;
+      }
     }
     const escaped = ch === '%' ? query.slice(i, i + 3) : '';
     if (escaped === '%22' && at !== 'word') {
