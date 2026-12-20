@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [1.9.3](changelog/1.9.x/1.9.3.md) — 2026-12-20
+
+arxiv_read_paper returns paper comments and adds confirmed_version to skip unconfirmed ar5iv renders, arxiv_get_metadata marks withdrawn versions in version_history, and search fixes typographic double quotes, Unicode dash splits, and query docs.
+
 ## [1.9.2](changelog/1.9.x/1.9.2.md) — 2026-12-16
 
 Queries copied URL-encoded from arXiv's API manual search as their plain form, a paper the local mirror lacks with live lookup off is reported not_in_mirror instead of not_in_arxiv, and a newest-first search takes the mirror's page after ARXIV_API_TIMEOUT_MS instead of waiting out the API queue.
