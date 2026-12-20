@@ -171,6 +171,74 @@ describe('arxivGetMetadata', () => {
     }
   });
 
+  it('parses withdrawn: true (never false) and renders (withdrawn) on content[] with CommonMark parity (#148)', () => {
+    expect(
+      arxivGetMetadata.output.safeParse({
+        papers: [],
+        totalSucceeded: 0,
+        version_history: [
+          {
+            id: '2403.02902',
+            versions: [{ id: '2403.02902v1', submitted: '2024-03-05T12:11:32Z', withdrawn: false }],
+          },
+        ],
+      }).success,
+    ).toBe(false);
+
+    const output = arxivGetMetadata.output.parse({
+      papers: [],
+      totalSucceeded: 0,
+      version_history: [
+        {
+          id: '2307.09059',
+          versions: [
+            { id: '2307.09059v1', submitted: '2023-07-18T08:23:46Z' },
+            { id: '2307.09059v3', submitted: '2025-01-14T16:11:11Z', withdrawn: true },
+            { id: '2307.09059v4', submitted: '2025-01-17T08:32:40Z' },
+          ],
+        },
+      ],
+    });
+    expect(output.version_history?.[0]).toEqual({
+      id: '2307.09059',
+      versions: [
+        { id: '2307.09059v1', submitted: '2023-07-18T08:23:46Z' },
+        { id: '2307.09059v3', submitted: '2025-01-14T16:11:11Z', withdrawn: true },
+        { id: '2307.09059v4', submitted: '2025-01-17T08:32:40Z' },
+      ],
+    });
+
+    const blocks = arxivGetMetadata.format?.(output) ?? [];
+    const text = (blocks[0] as { text: string }).text;
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkText(text, preset), preset).toBe(
+        [
+          'Found 0 of 0 papers.',
+          'Version history (when each version was submitted):',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          '2307.09059',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          '2307.09059v1: 2023-07-18T08:23:46Z',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2307.09059v3: 2025-01-14T16:11:11Z (withdrawn)',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2307.09059v4: 2025-01-17T08:32:40Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+        ].join('\n\n'),
+      );
+    }
+
+    expect(arxivGetMetadata.input.shape.include_versions.description).toContain('withdrawn');
+    expect(arxivGetMetadata.output.shape.version_history.description).toContain('withdrawn');
+  });
+
   it('lists the papers the mirror served in one line that reads back on content[] (#138)', async () => {
     const harvested_at = '2026-12-14T04:12:09.123Z';
     const old = { ...MOCK_PAPER, id: 'hep-th/9901001v3' };

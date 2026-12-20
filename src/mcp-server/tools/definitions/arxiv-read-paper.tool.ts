@@ -65,7 +65,7 @@ function formatOutline(
 
 export const arxivReadPaper = tool('arxiv_read_paper', {
   description:
-    "Fetch the full text of an arXiv paper or use find to locate literal passages. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF when neither has an HTML render — check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
+    "Fetch the full text of an arXiv paper or use find to locate literal passages. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF — pass confirmed_version: true to skip ar5iv whenever it cannot confirm the requested revision and read the versioned PDF text instead. Check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -87,7 +87,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     {
       reason: 'content_unavailable',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Paper exists but neither arxiv.org/html nor ar5iv has an HTML rendering and arXiv served no PDF either.',
+      when: 'Paper exists but no HTML render was available (or ar5iv was skipped under confirmed_version) and arXiv served no PDF either.',
       recovery:
         'Read the abstract via arxiv_get_metadata, since no full-text artifact exists for this paper.',
       thrownBy: 'service',
@@ -96,7 +96,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     {
       reason: 'pdf_extraction_failed',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Paper has no HTML rendering and its PDF yields no text: the PDF carries no text layer (an image-only or scanned submission), or the PDF parser cannot read the file (damaged, truncated, or not a PDF).',
+      when: 'No HTML render was available (or ar5iv was skipped under confirmed_version) and the PDF yields no text: the PDF carries no text layer (an image-only or scanned submission), or the PDF parser cannot read the file (damaged, truncated, or not a PDF).',
       recovery:
         'Read the abstract via arxiv_get_metadata, or download error.data.pdfUrl and process it outside this server: optical character recognition for an image-only PDF, a PDF repair tool for one that does not parse.',
       thrownBy: 'service',
@@ -185,6 +185,12 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .describe(
         "UTF-16 offset into the cleaned body to begin reading or searching. Defaults to 0. Use with max_characters to page through long papers — e.g., start=100000 with max_characters=100000 returns chars 100,000–199,999 — or pass a match or outline entry's start without find to read from there. The total length is reported as body_characters in the response.",
       ),
+    confirmed_version: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true, skip ar5iv whenever it cannot confirm the requested revision and read the versioned PDF text instead.',
+      ),
   }),
 
   // arxiv_get_metadata reads the same two keys as paper_ids. A list key has no one-paper reading.
@@ -193,6 +199,12 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
   output: z.object({
     paper_id: z.string().describe('arXiv paper ID.'),
     title: z.string().describe('Paper title (from metadata, not parsed from HTML).'),
+    comment: z
+      .string()
+      .optional()
+      .describe(
+        'Author or arXiv admin comment from metadata (e.g., page count, conference, withdrawal notice). Omitted when absent.',
+      ),
     content: z
       .string()
       .describe(
@@ -242,7 +254,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     pdf_url: z.string().describe('Direct PDF download URL.'),
     abstract_url: z.string().describe('arXiv abstract page URL for attribution.'),
     metadata_source: MetadataSourceSchema.describe(
-      "Where the paper's metadata (paper_id, title, pdf_url, abstract_url) came from: arxiv_api is arXiv's live API, mirror is this server's local copy of arXiv's metadata. It says nothing about the body, whose origin is source.",
+      "Where the paper's metadata (paper_id, title, comment, pdf_url, abstract_url) came from: arxiv_api is arXiv's live API, mirror is this server's local copy of arXiv's metadata. It says nothing about the body, whose origin is source.",
     ),
     mirror_harvested_at: z
       .string()
@@ -260,7 +272,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .literal(true)
       .optional()
       .describe(
-        'Present, true, when source is ar5iv: ar5iv keeps one render per paper whatever version is asked for, so the body may be another revision than paper_id, while pdf_url is exactly the paper_id revision. Absent for every other source, and for an unversioned read where the arXiv API reported v1 as the only version of the paper.',
+        'Present, true, when source is ar5iv: ar5iv keeps one render per paper whatever version is asked for, so the body may be another revision than paper_id. pdf_url names the paper_id revision, though arXiv may not serve it (for example, a withdrawn version). Pass confirmed_version: true to skip ar5iv and read the versioned PDF text instead. Absent for every other source, and for an unversioned read where the arXiv API reported v1 as the only version of the paper.',
       ),
     outline: z
       .array(OutlineEntrySchema)
@@ -299,6 +311,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
         maxCharacters: input.max_characters,
         start: input.start,
         ...(input.find !== undefined ? { find: input.find } : {}),
+        ...(input.confirmed_version ? { confirmedVersion: true } : {}),
       },
       ctx,
     );
@@ -334,14 +347,17 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
         .filter(Boolean)
         .join(''),
     ];
+    if (result.comment) {
+      lines.push('', 'Comment:', markdown().codeBlock(result.comment, 'text').build());
+    }
     if (result.source === 'pdf_text') {
       lines.push(
-        '\n[Extracted from the PDF — no HTML render exists for this paper. Prose is reliable; math, tables, and heading structure are flattened into plain text.]',
+        '\n[Extracted from the PDF — no HTML render was available for this revision, or ar5iv was skipped under confirmed_version. Prose is reliable; math, tables, and heading structure are flattened into plain text.]',
       );
     }
     if (result.revision_unconfirmed) {
       lines.push(
-        `\n[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:${paperId}. The PDF at ${pdfUrl} is exactly arXiv:${paperId}.]`,
+        `\n[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:${paperId}. ${pdfUrl} names arXiv:${paperId}, though arXiv may not serve it (for example, a withdrawn version). Pass confirmed_version: true to skip ar5iv and read the versioned PDF text instead.]`,
       );
     }
     const language = result.source === 'pdf_text' ? 'text' : 'html';

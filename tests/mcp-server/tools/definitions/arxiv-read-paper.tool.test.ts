@@ -20,6 +20,7 @@ import {
   readCommonMarkFences,
   readCommonMarkText,
 } from '../../../helpers/commonmark-text.js';
+import { pdfResponse } from '../../../helpers/pdf-fixture.js';
 
 vi.mock('@/services/arxiv/arxiv-service.js', () => ({
   getArxivService: vi.fn(),
@@ -391,7 +392,7 @@ describe('arxivReadPaper', () => {
   };
 
   const NOTICE =
-    '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2411.15218v2. The PDF at [https://arxiv.org/pdf/2411.15218v2](<https://arxiv.org/pdf/2411.15218v2>) is exactly arXiv:2411.15218v2.]';
+    '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2411.15218v2. [https://arxiv.org/pdf/2411.15218v2](<https://arxiv.org/pdf/2411.15218v2>) names arXiv:2411.15218v2, though arXiv may not serve it (for example, a withdrawn version). Pass confirmed_version: true to skip ar5iv and read the versioned PDF text instead.]';
 
   it('discloses an unconfirmed ar5iv revision through structuredContent and content[]', async () => {
     mockReadContent.mockResolvedValue(AR5IV_UNCONFIRMED);
@@ -421,10 +422,137 @@ describe('arxivReadPaper', () => {
     expect(shape.revision_unconfirmed.safeParse(true).success).toBe(true);
     expect(shape.revision_unconfirmed.safeParse(undefined).success).toBe(true);
     expect(shape.revision_unconfirmed.safeParse(false).success).toBe(false);
-    expect(shape.revision_unconfirmed.description).toContain(
-      'pdf_url is exactly the paper_id revision',
-    );
+    expect(shape.revision_unconfirmed.description).not.toContain('is exactly');
+    expect(shape.revision_unconfirmed.description).toContain('confirmed_version: true');
+    expect(shape.metadata_source.description).toContain('comment');
     expect(shape.source.description).toContain('ar5iv keeps one render per paper');
+  });
+
+  // -------------------------------------------------------------------------
+  // comment on arxiv_read_paper (#147) and confirmed_version (#151)
+  // -------------------------------------------------------------------------
+
+  it('surfaces comment on structuredContent and as a Comment: text fence in slice and find modes (#147)', async () => {
+    const withdrawalComment =
+      'The co-authors have requested that the manuscript be withdrawn. And the paper has major flaws';
+    mockReadContent.mockResolvedValue({
+      ...AR5IV_UNCONFIRMED,
+      paper_id: '2403.02902v2',
+      pdf_url: 'https://arxiv.org/pdf/2403.02902v2',
+      abstract_url: 'https://arxiv.org/abs/2403.02902v2',
+      comment: withdrawalComment,
+    });
+
+    const slice = await readText({ paper_id: '2403.02902' });
+    expect(slice.structured.comment).toBe(withdrawalComment);
+    expect(slice.text).toContain(`Comment:\n\`\`\`text\n${withdrawalComment}\n\`\`\``);
+    expect(slice.text).not.toContain('is exactly');
+    expect(slice.text).toContain('confirmed_version: true');
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkFences(slice.text, preset), preset).toEqual([
+        { info: 'text', literal: `${withdrawalComment}\n` },
+        { info: 'html', literal: `${MOCK_CONTENT.content}\n` },
+      ]);
+    }
+
+    mockReadContent.mockResolvedValue({
+      ...AR5IV_UNCONFIRMED,
+      paper_id: '2402.18121v2',
+      pdf_url: 'https://arxiv.org/pdf/2402.18121v2',
+      abstract_url: 'https://arxiv.org/abs/2402.18121v2',
+      comment:
+        'arXiv admin note: This submission has been withdrawn due to violation of arXiv policies for acceptable submissions',
+      content: '',
+      matches: [{ start: 0, context: 'match text' }],
+      total_matches: 1,
+      matches_truncated: false,
+    });
+
+    const found = await readText({ paper_id: '2402.18121', find: 'match' });
+    expect(found.structured.comment).toBe(
+      'arXiv admin note: This submission has been withdrawn due to violation of arXiv policies for acceptable submissions',
+    );
+    expect(found.text).toContain('Comment:\n```text\n');
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkFences(found.text, preset), preset).toEqual([
+        {
+          info: 'text',
+          literal:
+            'arXiv admin note: This submission has been withdrawn due to violation of arXiv policies for acceptable submissions\n',
+        },
+        { info: 'html', literal: 'match text\n' },
+      ]);
+    }
+  });
+
+  it('omits comment from structuredContent and content[] when absent (#147)', async () => {
+    mockReadContent.mockResolvedValue(MOCK_CONTENT);
+    const { structured, text } = await readText({ paper_id: '2401.12345' });
+    expect(structured).not.toHaveProperty('comment');
+    expect(text).not.toContain('Comment:');
+  });
+
+  it.each([
+    ['TeX and Markdown syntax', '12 pages; $\\mathcal{N}=2$ *star* [x](y) # heading\n- list item'],
+    ['backtick runs and HTML', 'Withdrawn: see ```code``` and <Fe> notes\nSecond line'],
+  ])(
+    'round-trips comment byte-for-byte under CommonMark for %s (#147)',
+    async (_label, comment) => {
+      mockReadContent.mockResolvedValue({ ...MOCK_CONTENT, comment });
+      const { structured, text } = await readText({ paper_id: '2401.12345' });
+      expect(structured.comment).toBe(comment);
+      for (const preset of COMMONMARK_PRESETS) {
+        expect(readCommonMarkFences(text, preset), preset).toEqual([
+          { info: 'text', literal: `${comment}\n` },
+          { info: 'html', literal: `${MOCK_CONTENT.content}\n` },
+        ]);
+      }
+    },
+  );
+
+  it('forwards confirmed_version only when true, defaults to false, and rejects non-boolean (#151)', async () => {
+    expect(arxivReadPaper.input.parse({ paper_id: '2411.15218v2' }).confirmed_version).toBe(false);
+    expect(() =>
+      arxivReadPaper.input.parse({ paper_id: '2411.15218v2', confirmed_version: 'true' }),
+    ).toThrow();
+
+    mockReadContent.mockResolvedValue({ ...MOCK_CONTENT, source: 'pdf_text' });
+    const ctx = createMockContext({ errors: arxivReadPaper.errors! }) as Parameters<
+      typeof arxivReadPaper.handler
+    >[1];
+
+    await arxivReadPaper.handler(
+      arxivReadPaper.input.parse({ paper_id: '2411.15218v2', confirmed_version: false }),
+      ctx,
+    );
+    expect(mockReadContent).toHaveBeenLastCalledWith(
+      '2411.15218v2',
+      { maxCharacters: 100_000, start: 0 },
+      ctx,
+    );
+
+    await arxivReadPaper.handler(
+      arxivReadPaper.input.parse({ paper_id: '2411.15218v2', confirmed_version: true }),
+      ctx,
+    );
+    expect(mockReadContent).toHaveBeenLastCalledWith(
+      '2411.15218v2',
+      { maxCharacters: 100_000, start: 0, confirmedVersion: true },
+      ctx,
+    );
+  });
+
+  it('keeps pdf_text notice and error descriptions truthful when ar5iv is skipped (#151)', () => {
+    const text = formatText({ ...MOCK_CONTENT, source: 'pdf_text' });
+    expect(text).toContain('Extracted from the PDF');
+    expect(text).toContain('flattened');
+    expect(text).not.toContain('no HTML render exists for this paper');
+    expect(text).toContain('confirmed_version');
+
+    const unavailable = arxivReadPaper.errors?.find((e) => e.reason === 'content_unavailable');
+    const extraction = arxivReadPaper.errors?.find((e) => e.reason === 'pdf_extraction_failed');
+    expect(unavailable?.when).toContain('confirmed_version');
+    expect(extraction?.when).toContain('confirmed_version');
   });
 
   it('puts the version_not_served recovery on both surfaces, as a failure not to retry (#53)', async () => {
@@ -613,7 +741,7 @@ describe('arxivReadPaper — the header title reads back as written (#87, #91)',
         '⟨code_inline:Sgr A* and <Fe>⟩',
         '⟨heading_close⟩',
         'arXiv:2401.12345v1 | Source: ar5iv | Raw: 44 chars | Body: 44 chars\nAbstract: ⟨a href=https://arxiv.org/abs/2401.12345v1⟩https://arxiv.org/abs/2401.12345v1⟨/a⟩\nPDF: ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩\nMetadata source (not the body): arxiv_api',
-        '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2401.12345v1. The PDF at ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩ is exactly arXiv:2401.12345v1.]',
+        '[Revision unconfirmed: ar5iv keeps one render per paper, so this body may be another revision than arXiv:2401.12345v1. ⟨a href=https://arxiv.org/pdf/2401.12345v1⟩https://arxiv.org/pdf/2401.12345v1⟨/a⟩ names arXiv:2401.12345v1, though arXiv may not serve it (for example, a withdrawn version). Pass confirmed_version: true to skip ar5iv and read the versioned PDF text instead.]',
         "Outline (pass an entry's start to read from that heading):",
         '⟨bullet_list_open⟩',
         '⟨list_item_open⟩',
@@ -919,6 +1047,52 @@ describe('arxivReadPaper — corpus bodies read back whole and page by page (#87
       expect(text).toContain('$$');
     }
     expect(arxivReadPaper.output.shape.content.description).toContain('find with id="S1.E3"');
+  });
+
+  it('skips ar5iv for 2411.15218v2 with confirmed_version: true and surfaces comment + PDF text on both surfaces (#147, #151)', async () => {
+    const emptyHtml = gunzipSync(
+      readFileSync(
+        new URL('../../../corpus/empty/arxiv-2411.15218v2/source.html.gz', import.meta.url),
+      ),
+    ).toString('utf8');
+    const requested: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      const parsed = new URL(String(url));
+      requested.push(parsed.href);
+      if (parsed.pathname.includes('/api/query')) {
+        return new Response(
+          `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom"><opensearch:totalResults>1</opensearch:totalResults><entry><id>http://arxiv.org/abs/2411.15218v2</id><title>Academ-AI: documenting the undisclosed use of generative artificial intelligence in academic publishing</title><summary>x</summary><author><name>Alex Glynn</name></author><published>2024-11-20T21:29:36Z</published><updated>2025-11-15T15:24:36Z</updated><arxiv:comment>24 pages, 8 figures</arxiv:comment></entry></feed>`,
+          { status: 200, headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      if (parsed.hostname === 'arxiv.org' && parsed.pathname === '/html/2411.15218v2') {
+        return new Response(emptyHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (parsed.hostname === 'arxiv.org' && parsed.pathname === '/pdf/2411.15218v2') {
+        return pdfResponse('Academ-AI v2 PDF body');
+      }
+      throw new Error(`Unexpected request: ${parsed.href}`);
+    });
+    const { ArxivService } = await vi.importActual<
+      typeof import('@/services/arxiv/arxiv-service.js')
+    >('@/services/arxiv/arxiv-service.js');
+    vi.mocked(getArxivService).mockReturnValue(new ArxivService());
+
+    const { structured, text } = await readText({
+      paper_id: '2411.15218v2',
+      confirmed_version: true,
+    });
+    expect(structured).toMatchObject({
+      paper_id: '2411.15218v2',
+      source: 'pdf_text',
+      comment: '24 pages, 8 figures',
+    });
+    expect(structured).not.toHaveProperty('revision_unconfirmed');
+    expect(structured.content).toContain('Academ-AI v2 PDF body');
+    expect(text).toContain('Comment:\n```text\n24 pages, 8 figures\n```');
+    expect(text).toContain('Academ-AI v2 PDF body');
+    expect(text).not.toContain('Revision unconfirmed');
+    expect(requested.filter((u) => u.includes('ar5iv'))).toEqual([]);
   });
 
   it.each([

@@ -1550,18 +1550,32 @@ export class ArxivService {
     const deadline = startReadDeadline(paperId, getServerConfig().readTimeoutMs);
     const { paper, provenance } = await this.readMetadata(paperId, ctx, deadline);
 
+    // ar5iv keeps one render per paper and serves it for any version, and its
+    // page names no revision. Its body is the requested revision for certain
+    // only when the paper has one: an unversioned read whose live lookup found
+    // v1 the latest. A mirror row's v1 can trail a revision published since its
+    // last refresh. See issues #63, #79, #151.
+    const ar5ivConfirmsRevision =
+      provenance.metadata_source === 'arxiv_api' &&
+      parseVersion(paperId) === undefined &&
+      parseVersion(paper.id) === 1;
+    const skipAr5iv = options.confirmedVersion === true && !ar5ivConfirmsRevision;
+
     // Body fetch with its own retry (2s base delay for heavier pages).
     // Same fail-fast-on-rate-limit policy as API calls — see isArxivTransient.
     // The replay and the backoff before it draw on the deadline's time left; a
     // backoff the deadline cuts short ends with the deadline's own reason.
-    const { content, source, url } = await withRetry(() => this.fetchBody(paper, ctx, deadline), {
-      operation: 'arxivFetchBody',
-      context: ctx as unknown as RequestContext,
-      signal: callSignal(ctx, deadline),
-      isTransient: isArxivTransient,
-      maxRetries: 1,
-      baseDelayMs: 2000,
-    }).catch((err: unknown) => {
+    const { content, source, url } = await withRetry(
+      () => this.fetchBody(paper, ctx, deadline, skipAr5iv),
+      {
+        operation: 'arxivFetchBody',
+        context: ctx as unknown as RequestContext,
+        signal: callSignal(ctx, deadline),
+        isTransient: isArxivTransient,
+        maxRetries: 1,
+        baseDelayMs: 2000,
+      },
+    ).catch((err: unknown) => {
       throw err === deadline.signal.reason
         ? deadline.exceeded('it was waiting to retry its content requests')
         : err;
@@ -1581,21 +1595,11 @@ export class ArxivService {
     const bodyCharacters = cleaned.length;
 
     const start = options.start ?? 0;
-    // ar5iv keeps one render per paper and serves it for any version, and its
-    // page names no revision. Its body is the requested revision for certain
-    // only when the paper has one: an unversioned read whose live lookup found
-    // v1 the latest. A mirror row's v1 can trail a revision published since its
-    // last refresh. See issues #63, #79.
-    const revisionUnconfirmed =
-      source === 'ar5iv' &&
-      !(
-        provenance.metadata_source === 'arxiv_api' &&
-        parseVersion(paperId) === undefined &&
-        parseVersion(paper.id) === 1
-      );
+    const revisionUnconfirmed = source === 'ar5iv' && !ar5ivConfirmsRevision;
     const metadata = {
       paper_id: paper.id,
       title: paper.title,
+      ...(paper.comment ? { comment: paper.comment } : {}),
       source,
       start,
       total_characters: totalCharacters,
@@ -2028,6 +2032,7 @@ export class ArxivService {
     paper: PaperMetadata,
     ctx: Context,
     deadline: ReadDeadline,
+    skipAr5iv = false,
   ): Promise<{ content: string; source: PaperContentSource; url: string }> {
     const config = getServerConfig();
     const paperId = paper.id;
@@ -2036,7 +2041,8 @@ export class ArxivService {
     // the suffix (`/html/2401.12345v1` serves v1), so stripping it would serve
     // another revision (#10). ar5iv keeps one render per paper and serves it
     // whatever the suffix, so its body can be another revision than `paperId`;
-    // `readContent` flags it `revision_unconfirmed` (#63).
+    // `readContent` flags it `revision_unconfirmed` (#63) or skips it under
+    // `confirmed_version` (#151).
 
     /**
      * Native arXiv HTML first. A 200 that holds none of the paper (no structural
@@ -2062,17 +2068,22 @@ export class ArxivService {
         if (!isPlaceholderRender(content)) {
           return { content, source: 'arxiv_html', url: response.url || url };
         }
-        ctx.log.debug('arxiv.org/html served a page with none of the paper; trying ar5iv', {
-          paperId,
-        });
+        ctx.log.debug(
+          skipAr5iv
+            ? 'arxiv.org/html served a page with none of the paper; skipping ar5iv under confirmed_version and trying the PDF'
+            : 'arxiv.org/html served a page with none of the paper; trying ar5iv',
+          { paperId },
+        );
       } else if (response.status >= 500) {
         throw await serverErrorFailure(response, 'arxiv.org/html', signal, ctx, site, deadline);
       }
-      // A placeholder page, a 404, or another 4xx → fall through to ar5iv
+      // A placeholder page, a 404, or another 4xx → fall through to ar5iv (or PDF if skipped)
     }
 
     /**
      * Fallback to ar5iv — don't follow redirects (307 = paper not converted).
+     * Skipped completely when `skipAr5iv` is set (`confirmed_version: true` and
+     * ar5iv cannot confirm the requested revision, #151).
      * A 200 is no render either when it holds none of the paper: only the
      * converter's fatal-error notice (`isConversionFailurePage`, #54; arxiv.org/html
      * answers that failure with a 404), or the placeholders and empty articles
@@ -2088,7 +2099,7 @@ export class ArxivService {
      * is held the same way; a cancellation or the read's deadline still ends it.
      */
     let ar5ivFailure: McpError | undefined;
-    {
+    if (!skipAr5iv) {
       const site = { label: 'ar5iv', timeoutMs, data: { paperId } };
       const signal = requestSignal(ctx, timeoutMs, deadline);
       const url = `https://ar5iv.labs.arxiv.org/html/${paperId}`;
@@ -2124,21 +2135,26 @@ export class ArxivService {
     // verdict about the paper's artifacts that ar5iv never answered.
     if (ar5ivFailure) throw ar5ivFailure;
     const data = { paperId, pdfUrl: paper.pdf_url };
+    const noHtmlLead = skipAr5iv
+      ? `Paper '${paperId}' has no arxiv.org/html render (ar5iv was skipped under confirmed_version)`
+      : `Paper '${paperId}' has no HTML render`;
     switch (pdf.kind) {
       case 'absent':
         throw notFound(
-          `No readable content for paper '${paperId}': neither arxiv.org/html nor ar5iv has an HTML render, and arXiv served no PDF at ${paper.pdf_url}.`,
+          skipAr5iv
+            ? `No readable content for paper '${paperId}': arxiv.org/html has no render (ar5iv was skipped under confirmed_version), and arXiv served no PDF at ${paper.pdf_url}.`
+            : `No readable content for paper '${paperId}': neither arxiv.org/html nor ar5iv has an HTML render, and arXiv served no PDF at ${paper.pdf_url}.`,
           { ...data, reason: 'content_unavailable' },
         );
       case 'unparseable':
         throw notFound(
-          `Paper '${paperId}' has no HTML render, and its PDF could not be parsed — the file arXiv served is damaged, truncated, or not a PDF. Download it at ${paper.pdf_url}.`,
+          `${noHtmlLead}, and its PDF could not be parsed — the file arXiv served is damaged, truncated, or not a PDF. Download it at ${paper.pdf_url}.`,
           { ...data, reason: 'pdf_extraction_failed' },
           { cause: pdf.cause },
         );
       case 'text':
         throw notFound(
-          `Paper '${paperId}' has no HTML render, and its PDF yielded no extractable text — the file is image-only (scanned) or carries no text layer. Download it at ${paper.pdf_url}.`,
+          `${noHtmlLead}, and its PDF yielded no extractable text — the file is image-only (scanned) or carries no text layer. Download it at ${paper.pdf_url}.`,
           { ...data, reason: 'pdf_extraction_failed' },
         );
     }

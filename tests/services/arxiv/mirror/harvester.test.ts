@@ -253,6 +253,293 @@ describe('parseRecordVersions (#139)', () => {
   });
 });
 
+describe('parseRecordVersions — withdrawal status (#148)', () => {
+  const recordWithVersions = (paperId: string, versionsXml: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <GetRecord>
+    <record>
+      <header>
+        <identifier>oai:arXiv.org:${paperId}</identifier>
+        <datestamp>2026-12-20</datestamp>
+      </header>
+      <metadata>
+        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+          <id>${paperId}</id>
+          ${versionsXml}
+          <title>T</title>
+        </arXivRaw>
+      </metadata>
+    </record>
+  </GetRecord>
+</OAI-PMH>`;
+
+  // Captured live from oaipmh.arxiv.org (arXivRaw) on 2026-12-20.
+  const CAPTURED_2403_02902 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-20T00:06:39Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:2403.02902" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:2403.02902</identifier>
+                <datestamp>2024-06-06</datestamp>
+                <setSpec>cs:cs:CL</setSpec>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>2403.02902</id>
+                    <submitter>Chengguang Gan</submitter>
+                    <version version="v1">
+                        <date>Tue, 05 Mar 2024 12:11:32 GMT</date>
+                        <size>9255kb</size>
+                        <source_type>D</source_type>
+                    </version>
+                    <version version="v2">
+                        <date>Wed, 05 Jun 2024 15:47:38 GMT</date>
+                        <size>0kb</size>
+                        <source_type>I</source_type>
+                    </version>
+                    <title>Demonstrating Mutual Reinforcement Effect through Information Flow</title>
+                    <authors>Chengguang Gan, Xuzheng He, Qinghao Zhang, Tatsunori Mori</authors>
+                    <categories>cs.CL</categories>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_2307_09059 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-20T00:06:39Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:2307.09059" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:2307.09059</identifier>
+                <datestamp>2025-01-20</datestamp>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>2307.09059</id>
+                    <version version="v1">
+                        <date>Tue, 18 Jul 2023 08:23:46 GMT</date>
+                        <size>7105kb</size>
+                        <source_type>D</source_type>
+                    </version>
+                    <version version="v2">
+                        <date>Mon, 25 Nov 2024 18:01:56 GMT</date>
+                        <size>1258kb</size>
+                        <source_type>D</source_type>
+                    </version>
+                    <version version="v3">
+                        <date>Tue, 14 Jan 2025 16:11:11 GMT</date>
+                        <size>0kb</size>
+                        <source_type>I</source_type>
+                    </version>
+                    <version version="v4">
+                        <date>Fri, 17 Jan 2025 08:32:40 GMT</date>
+                        <size>1258kb</size>
+                        <source_type>D</source_type>
+                    </version>
+                    <title>Text-guided Image Restoration and Semantic Enhancement for Text-to-Image Person Retrieval</title>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_2610_19388 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-20T00:07:17Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:2610.19388" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:2610.19388</identifier>
+                <datestamp>2026-11-02</datestamp>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>2610.19388</id>
+                    <version version="v1">
+                        <date>Wed, 14 Oct 2026 01:32:49 GMT</date>
+                        <size>455kb</size>
+                        <source_type>I</source_type>
+                    </version>
+                    <version version="v2">
+                        <date>Mon, 19 Oct 2026 23:45:24 GMT</date>
+                        <size>0kb</size>
+                        <source_type>I</source_type>
+                    </version>
+                    <title>Title Redacted</title>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_2402_18121 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-20T00:06:40Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:2402.18121" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:2402.18121</identifier>
+                <datestamp>2026-07-22</datestamp>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>2402.18121</id>
+                    <version version="v1">
+                        <date>Wed, 28 Feb 2024 07:22:13 GMT</date>
+                        <size>160kb</size>
+                        <source_type>D</source_type>
+                    </version>
+                    <version version="v2">
+                        <date>Tue, 21 Jul 2026 17:26:53 GMT</date>
+                        <size>0kb</size>
+                        <source_type>I</source_type>
+                    </version>
+                    <title>Saving the legacy of Hero Ibash: Evaluating Four Language Models for Aminoacian</title>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_1706_03762 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-18T14:29:38Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:1706.03762" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:1706.03762</identifier>
+                <datestamp>2023-08-03</datestamp>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>1706.03762</id>
+                    <version version="v1"><date>Mon, 12 Jun 2017 17:57:34 GMT</date><size>1102kb</size><source_type>D</source_type></version>
+                    <version version="v2"><date>Mon, 19 Jun 2017 16:49:45 GMT</date><size>1124kb</size><source_type>D</source_type></version>
+                    <version version="v3"><date>Tue, 20 Jun 2017 05:20:02 GMT</date><size>1124kb</size><source_type>D</source_type></version>
+                    <version version="v4"><date>Fri, 30 Jun 2017 17:29:30 GMT</date><size>1124kb</size><source_type>D</source_type></version>
+                    <version version="v5"><date>Wed, 06 Dec 2017 03:30:32 GMT</date><size>1123kb</size><source_type>D</source_type></version>
+                    <version version="v6"><date>Mon, 24 Jul 2023 00:48:54 GMT</date><size>1124kb</size><source_type>D</source_type></version>
+                    <version version="v7"><date>Wed, 02 Aug 2023 00:41:18 GMT</date><size>1124kb</size><source_type>D</source_type></version>
+                    <title>Attention Is All You Need</title>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_HEP_TH_9711200 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-19T02:40:05Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:hep-th/9711200" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:hep-th/9711200</identifier>
+                <datestamp>2014-11-17</datestamp>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>hep-th/9711200</id>
+                    <version version="v1"><date>Thu, 27 Nov 1997 23:53:13 GMT</date><size>21kb</size></version>
+                    <version version="v2"><date>Mon, 08 Dec 1997 18:59:11 GMT</date><size>23kb</size></version>
+                    <version version="v3"><date>Thu, 22 Jan 1998 15:42:41 GMT</date><size>23kb</size></version>
+                    <title>The Large N Limit of Superconformal Field Theories and Supergravity</title>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  // Characterization: active records with <source_type>D</source_type> or omitted <source_type> omit withdrawn.
+  it('omits withdrawn on active records with D source_type (1706.03762) and omitted source_type (hep-th/9711200)', () => {
+    const activeD = parseRecordVersions(CAPTURED_1706_03762, '1706.03762');
+    expect(activeD).toHaveLength(7);
+    for (const entry of activeD) {
+      expect(Object.hasOwn(entry, 'withdrawn')).toBe(false);
+    }
+
+    const omitted = parseRecordVersions(CAPTURED_HEP_TH_9711200, 'hep-th/9711200');
+    expect(omitted).toHaveLength(3);
+    for (const entry of omitted) {
+      expect(Object.hasOwn(entry, 'withdrawn')).toBe(false);
+    }
+  });
+
+  // Reproducing tests against real captured upstream records.
+  it('marks withdrawn versions from real captured arXivRaw records (withdrawn, re-uploaded, and admin-removed non-zero size)', () => {
+    expect(parseRecordVersions(CAPTURED_2403_02902, '2403.02902')).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(2024, 2, 5, 12, 11, 32) },
+      { version: 'v2', submittedAt: Date.UTC(2024, 5, 5, 15, 47, 38), withdrawn: true },
+    ]);
+
+    expect(parseRecordVersions(CAPTURED_2307_09059, '2307.09059')).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(2023, 6, 18, 8, 23, 46) },
+      { version: 'v2', submittedAt: Date.UTC(2024, 10, 25, 18, 1, 56) },
+      { version: 'v3', submittedAt: Date.UTC(2025, 0, 14, 16, 11, 11), withdrawn: true },
+      { version: 'v4', submittedAt: Date.UTC(2025, 0, 17, 8, 32, 40) },
+    ]);
+
+    // 2610.19388v1 was retroactively admin-removed while retaining 455kb size.
+    expect(parseRecordVersions(CAPTURED_2610_19388, '2610.19388')).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(2026, 9, 14, 1, 32, 49), withdrawn: true },
+      { version: 'v2', submittedAt: Date.UTC(2026, 9, 19, 23, 45, 24), withdrawn: true },
+    ]);
+
+    expect(parseRecordVersions(CAPTURED_2402_18121, '2402.18121')).toEqual([
+      { version: 'v1', submittedAt: Date.UTC(2024, 1, 28, 7, 22, 13) },
+      { version: 'v2', submittedAt: Date.UTC(2026, 6, 21, 17, 26, 53), withdrawn: true },
+    ]);
+  });
+
+  it.each(['I', 'AI', 'SI', 'ASI', ' I '])(
+    'marks withdrawn: true when <source_type> contains uppercase I (%j)',
+    (sourceType) => {
+      const xml = recordWithVersions(
+        '2401.00001',
+        `<version version="v1"><date>Mon, 01 Jan 2024 00:00:00 GMT</date><size>10kb</size><source_type>${sourceType}</source_type></version>`,
+      );
+      expect(parseRecordVersions(xml, '2401.00001')).toEqual([
+        { version: 'v1', submittedAt: Date.UTC(2024, 0, 1, 0, 0, 0), withdrawn: true },
+      ]);
+    },
+  );
+
+  it.each([
+    ['D', '<size>100kb</size><source_type>D</source_type>'],
+    ['P', '<size>100kb</size><source_type>P</source_type>'],
+    ['H', '<size>100kb</size><source_type>H</source_type>'],
+    ['X', '<size>100kb</size><source_type>X</source_type>'],
+    ['A', '<size>100kb</size><source_type>A</source_type>'],
+    ['S', '<size>100kb</size><source_type>S</source_type>'],
+    ['AD', '<size>100kb</size><source_type>AD</source_type>'],
+    ['ASD', '<size>100kb</size><source_type>ASD</source_type>'],
+    ['lowercase i', '<size>100kb</size><source_type>i</source_type>'],
+    ['empty source_type', '<size>100kb</size><source_type></source_type>'],
+    ['self-closing source_type', '<size>100kb</size><source_type/>'],
+    ['0kb with D source_type', '<size>0kb</size><source_type>D</source_type>'],
+    ['0kb with omitted source_type', '<size>0kb</size>'],
+  ])('omits withdrawn when source_type lacks uppercase I (%s)', (_label, body) => {
+    const xml = recordWithVersions(
+      '2401.00001',
+      `<version version="v1"><date>Mon, 01 Jan 2024 00:00:00 GMT</date>${body}</version>`,
+    );
+    const [entry] = parseRecordVersions(xml, '2401.00001');
+    expect(entry).toEqual({ version: 'v1', submittedAt: Date.UTC(2024, 0, 1, 0, 0, 0) });
+    expect(Object.hasOwn(entry!, 'withdrawn')).toBe(false);
+  });
+});
+
 describe('parseListRecords — character references (#88)', () => {
   /** A one-record page whose `arXivRaw` holds `fields`, each value written into the XML as is. */
   const pageWith = (fields: Record<string, string>, doctype = '') =>

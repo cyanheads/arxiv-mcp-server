@@ -130,7 +130,7 @@ const OutputSchema = partialResultSchema({
     .array(VersionHistorySchema)
     .optional()
     .describe(
-      'Dated versions of each distinct paper looked up, in request order. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
+      'Dated versions of each distinct paper looked up, in request order, with withdrawn marked on versions arXiv has withdrawn or removed. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
     ),
   mirror_ids: z
     .array(z.string())
@@ -252,7 +252,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       .boolean()
       .default(false)
       .describe(
-        `Also return version_history: every version arXiv lists for each paper, with the date and time that version was submitted. Use it to find the latest version submitted by a date, or to date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
+        `Also return version_history: every version arXiv lists for each paper, with the date and time that version was submitted and whether it was withdrawn. Use it to find the latest version submitted by a date, check whether a version was withdrawn, or date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
       ),
   }),
 
@@ -422,7 +422,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
               `- ${escapeMarkdownInline(history.id)}`,
               ...history.versions.map(
                 (version) =>
-                  `  - ${escapeMarkdownInline(version.id)}: ${escapeMarkdownInline(version.submitted)}`,
+                  `  - ${escapeMarkdownInline(version.id)}: ${escapeMarkdownInline(version.submitted)}${version.withdrawn ? ' (withdrawn)' : ''}`,
               ),
             ]
           : [`- ${escapeMarkdownInline(history.id)} (${history.reason})`],

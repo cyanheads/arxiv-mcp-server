@@ -176,7 +176,7 @@ export interface PaperLookupMiss {
 
 /**
  * One paper's dated versions, or the reason there are none to give. The tool
- * layer advertises it verbatim as its `version_history` entry. See issue #139.
+ * layer advertises it verbatim as its `version_history` entry. See issues #139, #148.
  */
 export const VersionHistorySchema = z
   .union([
@@ -193,8 +193,14 @@ export const VersionHistorySchema = z
                   .describe(
                     'Instant this version was submitted to arXiv, ISO 8601 UTC (e.g., "1997-11-27T23:53:13Z"). arXiv announces a version after it is submitted.',
                   ),
+                withdrawn: z
+                  .literal(true)
+                  .optional()
+                  .describe(
+                    'Present and true when arXiv marks this version as withdrawn or administrator-removed; absent for active versions.',
+                  ),
               })
-              .describe('One version and when it was submitted.'),
+              .describe('One version, when it was submitted, and whether it was withdrawn.'),
           )
           .describe(
             "Every version in arXiv's record of the paper, oldest first. arXiv serves the record from a cache that can be hours old, so a version submitted very recently may be missing.",
@@ -238,19 +244,25 @@ export interface PaperLookupResult {
  * - `arxiv_html` — arXiv's own LaTeXML render at `arxiv.org/html/{id}`.
  * - `ar5iv` — the ar5iv LaTeXML conversion at `ar5iv.labs.arxiv.org/html/{id}`.
  *   ar5iv keeps one render per paper, whatever version is requested. See issue #63.
- * - `pdf_text` — text extracted from the PDF, used when neither render exists.
+ * - `pdf_text` — text extracted from the PDF, used when neither render exists
+ *   or when `confirmed_version` skips an unconfirmed ar5iv render.
  *   Both HTML pipelines run LaTeXML, so a submission that breaks one usually
- *   breaks the other and the PDF is the only artifact left. See issue #23.
+ *   breaks the other and the PDF is the only artifact left. See issue #23, #151.
  */
 export const PaperContentSourceSchema = z
   .enum(['arxiv_html', 'ar5iv', 'pdf_text'])
   .describe(
-    'Which upstream artifact the body was read from. arxiv_html and ar5iv are HTML renders; pdf_text is text extracted from the PDF, where prose is reliable but math, tables, and heading structure are flattened. ar5iv keeps one render per paper, so an ar5iv body can be another revision than paper_id (see revision_unconfirmed).',
+    'Which upstream artifact the body was read from. arxiv_html and ar5iv are HTML renders; pdf_text is text extracted from the PDF, where prose is reliable but math, tables, and heading structure are flattened. ar5iv keeps one render per paper, so an ar5iv body can be another revision than paper_id (see revision_unconfirmed and confirmed_version).',
   );
 
 export type PaperContentSource = z.infer<typeof PaperContentSourceSchema>;
 
 export interface ReadContentOptions {
+  /**
+   * Skip ar5iv whenever it cannot confirm the requested revision and read the
+   * versioned PDF text instead. Defaults to `false`.
+   */
+  confirmedVersion?: boolean;
   /** Trimmed literal to locate in the full body instead of taking a slice. */
   find?: string;
   /**
@@ -298,6 +310,8 @@ export interface PassagePage {
 export interface PaperRead extends Partial<PassagePage> {
   abstract_url: string;
   body_characters: number;
+  /** Author or arXiv admin comment from metadata (e.g., page count, withdrawal notice). */
+  comment?: string;
   content: string;
   /**
    * Sectioning headings of the cleaned body, in document order. Present only

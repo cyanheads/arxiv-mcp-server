@@ -2,9 +2,9 @@
  * @fileoverview A paper's dated versions, read from the `arXivRaw` record arXiv
  * publishes over OAI-PMH. The search API dates a paper's first version and the
  * one asked for, and answers HTTP 500 for some superseded ones, while this
- * record lists every version with its submission date. `ArxivService` sends the
- * requests; this module says which papers get one and reads the answers.
- * See issue #139.
+ * record lists every version with its submission date and withdrawal status.
+ * `ArxivService` sends the requests; this module says which papers get one and
+ * reads the answers. See issues #139, #148.
  * @module services/arxiv/version-history
  */
 
@@ -74,9 +74,10 @@ export function versionRecordUrl(oaiBaseUrl: string, paperId: string): string {
  * would state something arXiv did not.
  */
 export function readVersionRecord(paperId: string, xml: string): VersionHistory {
-  const versions = parseRecordVersions(xml, paperId).map(({ version, submittedAt }) => ({
+  const versions = parseRecordVersions(xml, paperId).map(({ version, submittedAt, withdrawn }) => ({
     id: `${paperId}${version}`,
     submitted: apiInstant(new Date(submittedAt).toISOString()),
+    ...(withdrawn && { withdrawn }),
   }));
   return versions.length > 0 ? { id: paperId, versions } : historyUnavailable(paperId);
 }

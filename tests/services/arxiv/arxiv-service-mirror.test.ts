@@ -33,6 +33,7 @@ import { MirrorStore, resetStore } from '@/services/arxiv/mirror/store.js';
 import type { ArxivRawRecord } from '@/services/arxiv/mirror/types.js';
 import type { ReadContentOptions, SearchOptions } from '@/services/arxiv/types.js';
 import { readCommonMarkText } from '../../helpers/commonmark-text.js';
+import { pdfResponse } from '../../helpers/pdf-fixture.js';
 
 // Hoisted with the config mock: the search tool reads its config when it is
 // imported, before this file's own statements run (#121).
@@ -1927,6 +1928,117 @@ describe('ArxivService — mirror integration', () => {
       expect(result.paper_id).toBe('2401.10001v1');
       expect(result.source).toBe('ar5iv');
       expect(result.revision_unconfirmed).toBe(true);
+    });
+
+    it('surfaces mirror comment when present and omits it when absent (#147)', async () => {
+      const store = await MirrorStore.open(configOverrides.mirrorPath);
+      store.applyBatch(
+        [
+          mkRecord({
+            paper_id: '2403.02902',
+            title: 'Withdrawn Mirror Paper',
+            comments: 'The co-authors have requested that the manuscript be withdrawn.',
+            versions: [
+              { version: 'v1', date: '2024-03-05T12:11:32Z' },
+              { version: 'v2', date: '2024-06-05T15:47:38Z' },
+            ],
+          }),
+        ],
+        [],
+      );
+      store.close();
+      resetStore();
+
+      mockLiveDownAndAr5ivOnly();
+      const withComment = await service.readContent('2403.02902v2', {}, createMockContext());
+      expect(withComment.comment).toBe(
+        'The co-authors have requested that the manuscript be withdrawn.',
+      );
+
+      const withoutComment = await service.readContent('2401.10001', {}, createMockContext());
+      expect(withoutComment).not.toHaveProperty('comment');
+    });
+
+    it('skips ar5iv for unversioned mirror v1-only and pinned mirror reads when confirmedVersion is true (#151)', async () => {
+      const requested: string[] = [];
+      mockFetch.mockImplementation(async (request: string) => {
+        const url = new URL(String(request));
+        if (url.hostname === 'export.arxiv.org') {
+          return new Response('Rate exceeded.', {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+        requested.push(url.href);
+        if (url.hostname === 'arxiv.org' && url.pathname.startsWith('/html/')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (url.hostname === 'arxiv.org' && url.pathname.startsWith('/pdf/')) {
+          return pdfResponse(`PDF for ${url.pathname.slice(5)}`);
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      // (b) Unversioned mirror v1-only read via fallback: skips ar5iv (mirror v1 may trail live).
+      const unversioned = await service.readContent(
+        '2401.10001',
+        { confirmedVersion: true },
+        createMockContext(),
+      );
+      expect(unversioned).toMatchObject({
+        paper_id: '2401.10001v1',
+        source: 'pdf_text',
+        metadata_source: 'mirror',
+        mirror_fallback: true,
+      });
+      expect(unversioned.content).toContain('PDF for 2401.10001v1');
+      expect(unversioned).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2401.10001v1',
+        'https://arxiv.org/pdf/2401.10001v1',
+      ]);
+
+      // (c) Version-pinned mirror read served directly (0 API calls): skips ar5iv.
+      requested.length = 0;
+      const pinned = await service.readContent(
+        '2401.10002v3',
+        { confirmedVersion: true },
+        createMockContext(),
+      );
+      expect(pinned).toMatchObject({
+        paper_id: '2401.10002v3',
+        source: 'pdf_text',
+        metadata_source: 'mirror',
+      });
+      expect(pinned.content).toContain('PDF for 2401.10002v3');
+      expect(pinned).not.toHaveProperty('mirror_fallback');
+      expect(pinned).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2401.10002v3',
+        'https://arxiv.org/pdf/2401.10002v3',
+      ]);
+
+      // End-to-end through arxiv_read_paper tool contract.
+      requested.length = 0;
+      initArxivService();
+      const toolResult = await runToolContract(arxivReadPaper, {
+        paper_id: '2401.10001',
+        confirmed_version: true,
+      });
+      expect(toolResult.isError, JSON.stringify(toolResult)).not.toBe(true);
+      expect(toolResult.structuredContent).toMatchObject({
+        paper_id: '2401.10001v1',
+        source: 'pdf_text',
+        metadata_source: 'mirror',
+        mirror_fallback: true,
+      });
+      expect(toolResult.structuredContent).not.toHaveProperty('revision_unconfirmed');
+      expect(textOf(toolResult)).toContain('PDF for 2401.10001v1');
+      expect(textOf(toolResult)).not.toContain('no HTML render exists for this paper');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2401.10001v1',
+        'https://arxiv.org/pdf/2401.10001v1',
+      ]);
     });
 
     it('fails with the live error, not no_match, for a paper the mirror does not hold at all (#68)', async () => {

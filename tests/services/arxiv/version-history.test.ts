@@ -360,6 +360,35 @@ describe('a GetRecord request and its record', () => {
     );
     expect(readVersionRecord('2401.00001', deleted)).toEqual(unavailable('2401.00001'));
   });
+
+  it('forwards withdrawn: true for source_type containing I and omits it on active versions (#148)', () => {
+    const xml = recordOf(
+      '2307.09059',
+      [
+        '<version version="v1"><date>Tue, 18 Jul 2023 08:23:46 GMT</date><size>7105kb</size><source_type>D</source_type></version>',
+        '<version version="v2"><date>Mon, 25 Nov 2024 18:01:56 GMT</date><size>0kb</size><source_type>D</source_type></version>',
+        '<version version="v3"><date>Tue, 14 Jan 2025 16:11:11 GMT</date><size>0kb</size><source_type>I</source_type></version>',
+        '<version version="v4"><date>Fri, 17 Jan 2025 08:32:40 GMT</date><size>455kb</size><source_type>ASI</source_type></version>',
+        '<version version="v5"><date>Sat, 18 Jan 2025 08:32:40 GMT</date><size>1258kb</size></version>',
+      ].join('\n'),
+    );
+    const history = readVersionRecord('2307.09059', xml);
+    expect(history).toEqual({
+      id: '2307.09059',
+      versions: [
+        { id: '2307.09059v1', submitted: '2023-07-18T08:23:46Z' },
+        { id: '2307.09059v2', submitted: '2024-11-25T18:01:56Z' },
+        { id: '2307.09059v3', submitted: '2025-01-14T16:11:11Z', withdrawn: true },
+        { id: '2307.09059v4', submitted: '2025-01-17T08:32:40Z', withdrawn: true },
+        { id: '2307.09059v5', submitted: '2025-01-18T08:32:40Z' },
+      ],
+    });
+    if ('versions' in history) {
+      expect(Object.hasOwn(history.versions[0]!, 'withdrawn')).toBe(false);
+      expect(Object.hasOwn(history.versions[1]!, 'withdrawn')).toBe(false);
+      expect(Object.hasOwn(history.versions[4]!, 'withdrawn')).toBe(false);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -383,6 +412,102 @@ describe('arxiv_get_metadata include_versions', () => {
       for (const { id, submitted } of HEP_HISTORY.versions) {
         expect(read, preset).toContain(`${id}: ${submitted}`);
       }
+    }
+  });
+
+  it('surfaces withdrawn versions end to end on both surfaces with one GetRecord per paper (#148)', async () => {
+    serveArxiv({
+      api: () =>
+        new Response(
+          `<feed><title>arXiv Query</title>
+            <entry><id>http://arxiv.org/abs/2403.02902v2</id><title>MRE</title><summary>s</summary><author><name>A</name></author><published>2024-03-05T12:11:32Z</published><updated>2024-06-05T15:47:38Z</updated></entry>
+            <entry><id>http://arxiv.org/abs/2307.09059v4</id><title>TIPR</title><summary>s</summary><author><name>A</name></author><published>2023-07-18T08:23:46Z</published><updated>2025-01-17T08:32:40Z</updated></entry>
+            <entry><id>http://arxiv.org/abs/2610.19388v2</id><title>Title Redacted</title><summary>s</summary><author><name>A</name></author><published>2026-10-14T01:32:49Z</published><updated>2026-10-19T23:45:24Z</updated></entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        ),
+      records: {
+        '2403.02902': () =>
+          xmlResponse(
+            recordOf(
+              '2403.02902',
+              [
+                '<version version="v1"><date>Tue, 05 Mar 2024 12:11:32 GMT</date><size>9255kb</size><source_type>D</source_type></version>',
+                '<version version="v2"><date>Wed, 05 Jun 2024 15:47:38 GMT</date><size>0kb</size><source_type>I</source_type></version>',
+              ].join('\n'),
+            ),
+          ),
+        '2307.09059': () =>
+          xmlResponse(
+            recordOf(
+              '2307.09059',
+              [
+                '<version version="v1"><date>Tue, 18 Jul 2023 08:23:46 GMT</date><size>7105kb</size><source_type>D</source_type></version>',
+                '<version version="v2"><date>Mon, 25 Nov 2024 18:01:56 GMT</date><size>1258kb</size><source_type>D</source_type></version>',
+                '<version version="v3"><date>Tue, 14 Jan 2025 16:11:11 GMT</date><size>0kb</size><source_type>I</source_type></version>',
+                '<version version="v4"><date>Fri, 17 Jan 2025 08:32:40 GMT</date><size>1258kb</size><source_type>D</source_type></version>',
+              ].join('\n'),
+            ),
+          ),
+        '2610.19388': () =>
+          xmlResponse(
+            recordOf(
+              '2610.19388',
+              [
+                '<version version="v1"><date>Wed, 14 Oct 2026 01:32:49 GMT</date><size>455kb</size><source_type>I</source_type></version>',
+                '<version version="v2"><date>Mon, 19 Oct 2026 23:45:24 GMT</date><size>0kb</size><source_type>I</source_type></version>',
+              ].join('\n'),
+            ),
+          ),
+      },
+    });
+
+    const { output, text } = await lookUp({
+      paper_ids: ['2403.02902', '2307.09059', '2610.19388'],
+      include_versions: true,
+    });
+
+    expect(sent()).toEqual([
+      'api 2403.02902,2307.09059,2610.19388',
+      'oai 2403.02902',
+      'oai 2307.09059',
+      'oai 2610.19388',
+    ]);
+    expect(output.version_history).toEqual([
+      {
+        id: '2403.02902',
+        versions: [
+          { id: '2403.02902v1', submitted: '2024-03-05T12:11:32Z' },
+          { id: '2403.02902v2', submitted: '2024-06-05T15:47:38Z', withdrawn: true },
+        ],
+      },
+      {
+        id: '2307.09059',
+        versions: [
+          { id: '2307.09059v1', submitted: '2023-07-18T08:23:46Z' },
+          { id: '2307.09059v2', submitted: '2024-11-25T18:01:56Z' },
+          { id: '2307.09059v3', submitted: '2025-01-14T16:11:11Z', withdrawn: true },
+          { id: '2307.09059v4', submitted: '2025-01-17T08:32:40Z' },
+        ],
+      },
+      {
+        id: '2610.19388',
+        versions: [
+          { id: '2610.19388v1', submitted: '2026-10-14T01:32:49Z', withdrawn: true },
+          { id: '2610.19388v2', submitted: '2026-10-19T23:45:24Z', withdrawn: true },
+        ],
+      },
+    ]);
+
+    for (const preset of COMMONMARK_PRESETS) {
+      const read = readCommonMarkText(text, preset);
+      expect(read, preset).toContain('2403.02902v1: 2024-03-05T12:11:32Z\n');
+      expect(read, preset).not.toContain('2403.02902v1: 2024-03-05T12:11:32Z (withdrawn)');
+      expect(read, preset).toContain('2403.02902v2: 2024-06-05T15:47:38Z (withdrawn)');
+      expect(read, preset).toContain('2307.09059v3: 2025-01-14T16:11:11Z (withdrawn)');
+      expect(read, preset).not.toContain('2307.09059v4: 2025-01-17T08:32:40Z (withdrawn)');
+      expect(read, preset).toContain('2610.19388v1: 2026-10-14T01:32:49Z (withdrawn)');
+      expect(read, preset).toContain('2610.19388v2: 2026-10-19T23:45:24Z (withdrawn)');
     }
   });
 

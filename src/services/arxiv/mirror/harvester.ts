@@ -387,8 +387,10 @@ function parseOaiRoot(xml: string): Record<string, unknown> {
 
 /**
  * The versions the `arXivRaw` record of a `GetRecord` response for `paperId`
- * lists, in arXiv's order, each with the epoch ms it was submitted at. Empty when
- * the record lists none. Nothing is filled in, unlike {@link parseListRecords},
+ * lists, in arXiv's order, each with the epoch ms it was submitted at and
+ * `withdrawn: true` when `<source_type>` carries uppercase `'I'` (withdrawn or
+ * administrator-removed, alone or beside `'A'`/`'S'` flags). Empty when the
+ * record lists none. Nothing is filled in, unlike {@link parseListRecords},
  * which invents a v1 for such a record because every mirror row needs a version.
  *
  * @throws `SerializationError` for the record of another paper and for a version
@@ -399,7 +401,7 @@ function parseOaiRoot(xml: string): Record<string, unknown> {
 export function parseRecordVersions(
   xml: string,
   paperId: string,
-): { submittedAt: number; version: string }[] {
+): { submittedAt: number; version: string; withdrawn?: true }[] {
   const { GetRecord } = parseOaiRoot(xml) as {
     GetRecord?: { record?: { metadata?: { arXivRaw?: ArxivRawXml } } };
   };
@@ -417,7 +419,15 @@ export function parseRecordVersions(
         date: entry.date,
       });
     }
-    return { version, submittedAt };
+    /**
+     * arXiv marks withdrawn and admin-removed versions with format code 'I' in
+     * `<source_type>`, optionally prefixed by 'A'/'S' flags (`AI`, `SI`, `ASI`).
+     * Never infer withdrawal from `<size>0kb</size>`: sub-1 KB active papers
+     * also serialize as `0kb`, while retroactively removed versions can keep a
+     * non-zero size (issue #148).
+     */
+    const withdrawn = typeof entry.source_type === 'string' && entry.source_type.includes('I');
+    return { version, submittedAt, ...(withdrawn && { withdrawn: true as const }) };
   });
 }
 

@@ -28,6 +28,7 @@ import {
 import { extractInThread, extractInWorker } from '@/services/arxiv/pdf-text.js';
 import { PaperMetadataSchema, type SearchOptions } from '@/services/arxiv/types.js';
 import { readCommonMarkText } from '../../helpers/commonmark-text.js';
+import { makePdfBytes, pdfResponse } from '../../helpers/pdf-fixture.js';
 import { type RecordedMetrics, recordMetrics } from '../../helpers/recorded-metrics.js';
 
 /** `ARXIV_NORMALIZE_CATEGORY_CASE`, on as shipped; a test turns it off to pin the old behavior (#118). */
@@ -673,41 +674,6 @@ const PLACEHOLDER_PAGES: ReadonlyArray<readonly [string, HtmlRung, string]> = [
   ],
 ];
 
-/**
- * Build a minimal but genuinely parseable single-page PDF carrying `text`. Pass
- * an empty string for the image-only (scanned) case, where a page exists but no
- * text layer does. Hand-built rather than mocked so these tests exercise the
- * real `unpdf` extraction the service depends on.
- */
-function makePdfBytes(text: string): Uint8Array {
-  const stream = text ? `BT /F1 12 Tf 72 720 Td (${text}) Tj ET` : '';
-  const objects = [
-    '<</Type/Catalog/Pages 2 0 R>>',
-    '<</Type/Pages/Kids[3 0 R]/Count 1>>',
-    '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>',
-    `<</Length ${stream.length}>>\nstream\n${stream}\nendstream`,
-    '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
-  ];
-  let body = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  objects.forEach((object, i) => {
-    offsets.push(body.length);
-    body += `${i + 1} 0 obj\n${object}\nendobj\n`;
-  });
-  const xrefStart = body.length;
-  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (const offset of offsets) body += `${String(offset).padStart(10, '0')} 00000 n \n`;
-  body += `trailer\n<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xrefStart}\n%%EOF\n`;
-  return new TextEncoder().encode(body);
-}
-
-function pdfResponse(text: string): Response {
-  return new Response(makePdfBytes(text), {
-    status: 200,
-    headers: { 'content-type': 'application/pdf' },
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
@@ -1263,6 +1229,32 @@ describe('ArxivService.search', () => {
       expect(url.searchParams.get('search_query')).toBe(query);
       expect(result.effective_query).toBe(query);
     });
+  });
+
+  // Issue #149: typographic double quotes read as straight quotes before arXiv sees them.
+  describe('typographic double quotes in search queries (#149)', () => {
+    it.each([
+      ['ti:\u201Cattention is all you need\u201D', 'ti:"attention is all you need"'],
+      ['au:\u201Cgeoffrey hinton\u201D AND cat:cs.LG', 'au:"geoffrey hinton" AND cat:cs.LG'],
+      ['ti:\u00ABattention is all you need\u00BB', 'ti:"attention is all you need"'],
+    ])('sends %s to arXiv with straight ASCII quotes', async (query, plain) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(query, {}, createMockContext());
+      const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+      expect(url.searchParams.get('search_query')).toBe(plain);
+      expect(result.effective_query).toBe(plain);
+    });
+
+    it.each(['ti:"27\u201D monitor"', 'ti:Hinton\u2019s', 'ti:27\u201D AND cat:cs.CL'])(
+      'preserves %s as written',
+      async (query) => {
+        mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+        const result = await getArxivService().search(query, {}, createMockContext());
+        const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+        expect(url.searchParams.get('search_query')).toBe(query);
+        expect(result.effective_query).toBe(query);
+      },
+    );
   });
 
   // Issue #140: arXiv answers HTTP 500 to a term that starts with a wildcard.
@@ -3801,6 +3793,446 @@ describe('ArxivService.readContent', () => {
     expect(flagged.result.content).toBe(
       '<article><section class="ltx_section"><h2 class="ltx_title ltx_title_section">1 Introduction</h2><p>Body.</p></section></article>',
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // comment on readContent (#147)
+  // -------------------------------------------------------------------------
+
+  const ATOM_WITHDRAWN_2403 = `<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2403.02902v2</id>
+    <title>Demonstrating Mutual Reinforcement Effect through Information Flow</title>
+    <updated>2024-06-05T15:47:38Z</updated>
+    <link href="https://arxiv.org/abs/2403.02902v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2403.02902v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Abstract.</summary>
+    <category term="cs.CL" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-03-05T12:11:32Z</published>
+    <arxiv:comment>The co-authors have requested that the manuscript be withdrawn. And the paper has major flaws</arxiv:comment>
+    <arxiv:primary_category term="cs.CL"/>
+    <author><name>Chengguang Gan</name></author>
+  </entry>
+</feed>`;
+
+  const ATOM_WITHDRAWN_2402 = `<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2402.18121v2</id>
+    <title>Saving the legacy of Hero Ibash: Evaluating Four Language Models for Aminoacian</title>
+    <updated>2026-07-21T17:26:53Z</updated>
+    <link href="https://arxiv.org/abs/2402.18121v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2402.18121v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Abstract.</summary>
+    <category term="cs.CL" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-02-28T07:22:13Z</published>
+    <arxiv:comment>arXiv admin note: This submission has been withdrawn due to violation of arXiv policies for acceptable submissions</arxiv:comment>
+    <arxiv:primary_category term="cs.CL"/>
+    <author><name>Yunze Xiao</name></author>
+  </entry>
+</feed>`;
+
+  const ATOM_2411_V2 = `<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2411.15218v2</id>
+    <title>Academ-AI: documenting the undisclosed use of generative artificial intelligence in academic publishing</title>
+    <updated>2025-11-15T15:24:36Z</updated>
+    <link href="https://arxiv.org/abs/2411.15218v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2411.15218v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Abstract.</summary>
+    <category term="cs.DL" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-11-20T21:29:36Z</published>
+    <arxiv:comment>24 pages, 8 figures</arxiv:comment>
+    <arxiv:primary_category term="cs.DL"/>
+    <author><name>Alex Glynn</name></author>
+  </entry>
+</feed>`;
+
+  it.each([
+    [
+      '2403.02902',
+      '2403.02902v2',
+      ATOM_WITHDRAWN_2403,
+      'The co-authors have requested that the manuscript be withdrawn. And the paper has major flaws',
+    ],
+    [
+      '2402.18121',
+      '2402.18121v2',
+      ATOM_WITHDRAWN_2402,
+      'arXiv admin note: This submission has been withdrawn due to violation of arXiv policies for acceptable submissions',
+    ],
+  ])(
+    'surfaces withdrawal comment for %s in slice and find reads with 0 extra requests (#147)',
+    async (paperId, resolvedId, atomXml, expectedComment) => {
+      mockFetch
+        .mockResolvedValueOnce(atomResponse(atomXml))
+        .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+        .mockResolvedValueOnce(htmlResponse(AR5IV_RENDER));
+
+      const slice = await getArxivService().readContent(
+        paperId,
+        { maxCharacters: 500 },
+        createMockContext(),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(slice).toMatchObject({
+        paper_id: resolvedId,
+        source: 'ar5iv',
+        revision_unconfirmed: true,
+        comment: expectedComment,
+      });
+
+      mockFetch.mockReset();
+      mockFetch
+        .mockResolvedValueOnce(atomResponse(atomXml))
+        .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+        .mockResolvedValueOnce(htmlResponse(AR5IV_RENDER));
+
+      const found = await getArxivService().readContent(
+        paperId,
+        { find: 'Body' },
+        createMockContext(),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(found).toMatchObject({
+        paper_id: resolvedId,
+        source: 'ar5iv',
+        revision_unconfirmed: true,
+        comment: expectedComment,
+        total_matches: 1,
+      });
+    },
+  );
+
+  it('omits comment when absent or empty in slice and find reads (#147)', async () => {
+    const emptyCommentAtom = ATOM_SPARSE.replace(
+      '</entry>',
+      '<arxiv:comment></arxiv:comment></entry>',
+    );
+    for (const atomXml of [ATOM_SPARSE, emptyCommentAtom]) {
+      mockFetch.mockReset();
+      mockFetch
+        .mockResolvedValueOnce(atomResponse(atomXml))
+        .mockResolvedValueOnce(htmlResponse(AR5IV_RENDER));
+      const slice = await getArxivService().readContent('2401.99999', {}, createMockContext());
+      expect(slice).not.toHaveProperty('comment');
+
+      mockFetch.mockReset();
+      mockFetch
+        .mockResolvedValueOnce(atomResponse(atomXml))
+        .mockResolvedValueOnce(htmlResponse(AR5IV_RENDER));
+      const found = await getArxivService().readContent(
+        '2401.99999',
+        { find: 'Body' },
+        createMockContext(),
+      );
+      expect(found).not.toHaveProperty('comment');
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // confirmed_version skips unconfirmed ar5iv renders (issue #151)
+  // -------------------------------------------------------------------------
+
+  describe('confirmedVersion (#151)', () => {
+    it('(a) keeps ar5iv for an unversioned live v1-only read, with no revision_unconfirmed', async () => {
+      const requested = serveRungs('1601.00002v1', {
+        native: { status: 404 },
+        ar5iv: { html: AR5IV_RENDER },
+      });
+
+      const result = await getArxivService().readContent(
+        '1601.00002',
+        { confirmedVersion: true },
+        createMockContext(),
+      );
+
+      expect(result.source).toBe('ar5iv');
+      expect(result).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual(wholeChain('1601.00002v1').slice(0, 2));
+    });
+
+    it('(c) skips ar5iv for pinned 2411.15218v2 with empty arxiv.org/html and reads v2 PDF text', async () => {
+      const requested: string[] = [];
+      mockFetch.mockImplementation(async (request) => {
+        const url = new URL(String(request));
+        if (url.hostname === 'export.arxiv.org') return atomResponse(ATOM_2411_V2);
+        requested.push(url.href);
+        if (url.hostname === 'arxiv.org' && url.pathname === '/html/2411.15218v2') {
+          return servedPage(corpusPage('empty/arxiv-2411.15218v2'), url.href);
+        }
+        if (url.hostname === 'arxiv.org' && url.pathname === '/pdf/2411.15218v2') {
+          return pdfResponse('Academ-AI: documenting the undisclosed use of generative AI');
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const result = await getArxivService().readContent(
+        '2411.15218v2',
+        { confirmedVersion: true },
+        createMockContext(),
+      );
+
+      expect(result.paper_id).toBe('2411.15218v2');
+      expect(result.source).toBe('pdf_text');
+      expect(result.comment).toBe('24 pages, 8 figures');
+      expect(result.content).toContain('Academ-AI: documenting the undisclosed use');
+      expect(result).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+    });
+
+    it.each([
+      ['pinned v1', '1601.00002v1', '1601.00002v1'],
+      ['unversioned revised paper', '2411.15218', '2411.15218v2'],
+    ])('(c) skips ar5iv (0 ar5iv requests) for %s', async (_label, inputId, resolvedId) => {
+      const requested = serveRungs(resolvedId, {
+        native: { status: 404 },
+        pdf: { pdfText: `PDF text for ${resolvedId}` },
+      });
+
+      const result = await getArxivService().readContent(
+        inputId,
+        { confirmedVersion: true },
+        createMockContext(),
+      );
+
+      expect(result.source).toBe('pdf_text');
+      expect(result.content).toBe(`PDF text for ${resolvedId}`);
+      expect(result).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual([
+        `https://arxiv.org/html/${resolvedId}`,
+        `https://arxiv.org/pdf/${resolvedId}`,
+      ]);
+    });
+
+    it('(d) skips ar5iv on a withdrawn version (HTML 404 + PDF 404) and fails content_unavailable honestly', async () => {
+      const requested: string[] = [];
+      mockFetch.mockImplementation(async (request) => {
+        const url = new URL(String(request));
+        if (url.hostname === 'export.arxiv.org') return atomResponse(ATOM_WITHDRAWN_2403);
+        requested.push(url.href);
+        if (url.hostname === 'arxiv.org') return new Response('Not Found', { status: 404 });
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const error = await getArxivService()
+        .readContent('2403.02902v2', { confirmedVersion: true }, createMockContext())
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'content_unavailable', paperId: '2403.02902v2' },
+      });
+      expect((error as McpError).message).toContain('confirmed_version');
+      expect((error as McpError).message).not.toContain('neither arxiv.org/html nor ar5iv');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2403.02902v2',
+        'https://arxiv.org/pdf/2403.02902v2',
+      ]);
+    });
+
+    it('(e) surfaces access_denied (403) from PDF with 0 ar5iv requests and no replay', async () => {
+      const requested = serveRungs('2411.15218v2', {
+        native: { status: 404 },
+        pdf: { status: 403 },
+      });
+
+      await expect(
+        getArxivService().readContent(
+          '2411.15218v2',
+          { confirmedVersion: true },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'access_denied' },
+      });
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+    });
+
+    it('(e) surfaces rate_limited (429) from PDF with 0 ar5iv requests and no replay', async () => {
+      const requested: string[] = [];
+      mockFetch.mockImplementation(async (request) => {
+        const url = new URL(String(request));
+        if (url.hostname === 'export.arxiv.org') return atomResponse(ATOM_2411_V2);
+        requested.push(url.href);
+        if (url.pathname.startsWith('/html/')) return new Response('Not Found', { status: 404 });
+        if (url.pathname.startsWith('/pdf/')) {
+          return new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': '8' } });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      await expect(
+        getArxivService().readContent(
+          '2411.15218v2',
+          { confirmedVersion: true },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        data: { reason: 'rate_limited', cooldownAppliedMs: 8000 },
+      });
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+    });
+
+    it.each([
+      ['image-only PDF', () => pdfResponse(''), 'yielded no extractable text'],
+      ['unparseable PDF', () => unparseablePdf(), 'could not be parsed'],
+    ])(
+      '(e) surfaces pdf_extraction_failed honestly for %s with 0 ar5iv requests',
+      async (_label, makePdf, phrase) => {
+        const requested: string[] = [];
+        mockFetch.mockImplementation(async (request) => {
+          const url = new URL(String(request));
+          if (url.hostname === 'export.arxiv.org') return atomResponse(ATOM_2411_V2);
+          requested.push(url.href);
+          if (url.pathname.startsWith('/html/')) return new Response('Not Found', { status: 404 });
+          if (url.pathname.startsWith('/pdf/')) return makePdf();
+          throw new Error(`Unexpected request: ${url}`);
+        });
+
+        const error = await getArxivService()
+          .readContent('2411.15218v2', { confirmedVersion: true }, createMockContext())
+          .catch((err: unknown) => err);
+
+        expect(error).toBeInstanceOf(McpError);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'pdf_extraction_failed', paperId: '2411.15218v2' },
+        });
+        expect((error as McpError).message).toContain(phrase);
+        expect((error as McpError).message).toContain('confirmed_version');
+        expect((error as McpError).message).not.toContain('has no HTML render');
+        expect(requested).toEqual([
+          'https://arxiv.org/html/2411.15218v2',
+          'https://arxiv.org/pdf/2411.15218v2',
+        ]);
+      },
+    );
+
+    it('(e) skips ar5iv on both attempts when a PDF 5xx triggers withRetry replay', async () => {
+      const requested = serveRungs('2411.15218v2', {
+        native: { status: 404 },
+        pdf: { status: 503 },
+      });
+
+      await expect(
+        getArxivService().readContent(
+          '2411.15218v2',
+          { confirmedVersion: true },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+    }, 30_000);
+
+    it('(e) surfaces Timeout from PDF with 0 ar5iv requests', async () => {
+      const requested: string[] = [];
+      mockFetch.mockImplementation(async (request) => {
+        const url = new URL(String(request));
+        if (url.hostname === 'export.arxiv.org') return atomResponse(ATOM_2411_V2);
+        requested.push(url.href);
+        if (url.pathname.startsWith('/html/')) return new Response('Not Found', { status: 404 });
+        if (url.pathname.startsWith('/pdf/')) {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      await expect(
+        getArxivService().readContent(
+          '2411.15218v2',
+          { confirmedVersion: true },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.Timeout });
+
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+    });
+
+    it('(f) applies find, start, and maxCharacters to extracted PDF text with 0 ar5iv requests', async () => {
+      const pdfBody = 'Academ-AI first 768 examples and Academ-AI dataset.';
+      const requested = serveRungs('2411.15218v2', {
+        native: { status: 404 },
+        pdf: { pdfText: pdfBody },
+      });
+
+      const found = await getArxivService().readContent(
+        '2411.15218v2',
+        { confirmedVersion: true, find: 'academ-ai', start: 0 },
+        createMockContext(),
+      );
+      expect(found).toMatchObject({
+        source: 'pdf_text',
+        total_matches: 2,
+        matches_truncated: false,
+        content: '',
+        truncated: false,
+      });
+      expect(found.matches?.map((m) => m.start)).toEqual([0, 33]);
+      expect(found).not.toHaveProperty('revision_unconfirmed');
+      expect(requested).toEqual([
+        'https://arxiv.org/html/2411.15218v2',
+        'https://arxiv.org/pdf/2411.15218v2',
+      ]);
+
+      const pastEnd = await getArxivService().readContent(
+        '2411.15218v2',
+        { confirmedVersion: true, start: 500, maxCharacters: 20 },
+        createMockContext(),
+      );
+      expect(pastEnd).toMatchObject({
+        source: 'pdf_text',
+        content: '',
+        truncated: false,
+        start: 500,
+      });
+    });
+
+    it('(g) preserves v1.9.2 ar5iv fallback when confirmedVersion is false or omitted', async () => {
+      for (const options of [{}, { confirmedVersion: false }] as const) {
+        const requested = serveRungs('2411.15218v2', {
+          native: { html: corpusPage('empty/arxiv-2411.15218v2') },
+          ar5iv: { html: AR5IV_RENDER },
+        });
+        const result = await getArxivService().readContent(
+          '2411.15218v2',
+          options,
+          createMockContext(),
+        );
+        expect(result.source).toBe('ar5iv');
+        expect(result.revision_unconfirmed).toBe(true);
+        expect(requested).toEqual(wholeChain('2411.15218v2').slice(0, 2));
+      }
+    });
   });
 
   // -------------------------------------------------------------------------
