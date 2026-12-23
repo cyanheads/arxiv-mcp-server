@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [1.9.4](changelog/1.9.x/1.9.4.md) — 2026-12-22
+
+arxiv_get_metadata adds license and report_no to version_history, arxiv_read_paper folds passage matching and version-scopes content_unavailable, and search retries empty Atom pages and normalizes query typography.
+
 ## [1.9.3](changelog/1.9.x/1.9.3.md) — 2026-12-20
 
 arxiv_read_paper returns paper comments and adds confirmed_version to skip unconfirmed ar5iv renders, arxiv_get_metadata marks withdrawn versions in version_history, and search fixes typographic double quotes, Unicode dash splits, and query docs.
