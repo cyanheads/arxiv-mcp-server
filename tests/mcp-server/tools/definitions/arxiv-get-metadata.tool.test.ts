@@ -239,6 +239,132 @@ describe('arxivGetMetadata', () => {
     expect(arxivGetMetadata.output.shape.version_history.description).toContain('withdrawn');
   });
 
+  it('parses and renders license and report_no on version_history with CommonMark parity (#158)', () => {
+    const output = arxivGetMetadata.output.parse({
+      papers: [],
+      totalSucceeded: 0,
+      version_history: [
+        {
+          id: '1207.7214',
+          license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+          report_no: 'CERN-PH-EP-2012-218',
+          versions: [
+            { id: '1207.7214v1', submitted: '2012-07-31T11:59:59Z' },
+            { id: '1207.7214v2', submitted: '2012-08-31T19:29:54Z' },
+          ],
+        },
+        {
+          id: 'hep-th/9711200',
+          report_no: 'HUTP-98/A097 *special*_`[ref](x)`_<b>',
+          versions: [{ id: 'hep-th/9711200v1', submitted: '1997-11-27T23:53:13Z' }],
+        },
+        {
+          id: '2311.03558',
+          license: 'https://example.org/licenses/by(4.0)/[v1]',
+          versions: [{ id: '2311.03558v1', submitted: '2023-11-06T21:59:46Z' }],
+        },
+        {
+          id: '2401.00001',
+          license: 'javascript:alert(1)',
+          versions: [{ id: '2401.00001v1', submitted: '2024-01-01T00:00:00Z' }],
+        },
+        {
+          id: '2401.00002',
+          reason: 'history_unavailable',
+          license: 'http://should-be-stripped.example/',
+          report_no: 'SHOULD-BE-STRIPPED',
+        },
+      ],
+    });
+
+    expect(output.version_history?.[0]).toEqual({
+      id: '1207.7214',
+      license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+      report_no: 'CERN-PH-EP-2012-218',
+      versions: [
+        { id: '1207.7214v1', submitted: '2012-07-31T11:59:59Z' },
+        { id: '1207.7214v2', submitted: '2012-08-31T19:29:54Z' },
+      ],
+    });
+    expect(output.version_history?.[4]).toEqual({
+      id: '2401.00002',
+      reason: 'history_unavailable',
+    });
+    expect(Object.hasOwn(output.version_history![4]!, 'license')).toBe(false);
+    expect(Object.hasOwn(output.version_history![4]!, 'report_no')).toBe(false);
+
+    const blocks = arxivGetMetadata.format?.(output) ?? [];
+    const text = (blocks[0] as { text: string }).text;
+    for (const preset of COMMONMARK_PRESETS) {
+      expect(readCommonMarkText(text, preset), preset).toBe(
+        [
+          'Found 0 of 0 papers.',
+          'Version history (when each version was submitted):',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          '1207.7214',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'License: ⟨a href=http://arxiv.org/licenses/nonexclusive-distrib/1.0/⟩http://arxiv.org/licenses/nonexclusive-distrib/1.0/⟨/a⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          'Report number: CERN-PH-EP-2012-218',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '1207.7214v1: 2012-07-31T11:59:59Z',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '1207.7214v2: 2012-08-31T19:29:54Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'Report number: HUTP-98/A097 *special*_`[ref](x)`_<b>',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          'hep-th/9711200v1: 1997-11-27T23:53:13Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2311.03558',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'License: ⟨a href=https://example.org/licenses/by(4.0)/[v1]⟩https://example.org/licenses/by(4.0)/[v1]⟨/a⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2311.03558v1: 2023-11-06T21:59:46Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2401.00001',
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'License: javascript:alert(1) (javascript:alert(1))',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2401.00001v1: 2024-01-01T00:00:00Z',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+          '⟨list_item_close⟩',
+          '⟨list_item_open⟩',
+          '2401.00002 (history_unavailable)',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+        ].join('\n\n'),
+      );
+    }
+
+    expect(arxivGetMetadata.input.shape.include_versions.description).toContain('license');
+    expect(arxivGetMetadata.input.shape.include_versions.description).toContain('report_no');
+    expect(arxivGetMetadata.output.shape.version_history.description).toContain('license');
+    expect(arxivGetMetadata.output.shape.version_history.description).toContain('report_no');
+  });
+
   it('lists the papers the mirror served in one line that reads back on content[] (#138)', async () => {
     const harvested_at = '2026-12-14T04:12:09.123Z';
     const old = { ...MOCK_PAPER, id: 'hep-th/9901001v3' };

@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createCounter,
   escapeMarkdownInline,
+  markdownLink,
   partialResult,
   partialResultSchema,
 } from '@cyanheads/mcp-ts-core/utils';
@@ -130,7 +131,7 @@ const OutputSchema = partialResultSchema({
     .array(VersionHistorySchema)
     .optional()
     .describe(
-      'Dated versions of each distinct paper looked up, in request order, with withdrawn marked on versions arXiv has withdrawn or removed. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
+      'Dated versions of each distinct paper looked up, in request order, with withdrawn marked on versions arXiv has withdrawn or removed, plus license and report_no when arXiv lists them. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
     ),
   mirror_ids: z
     .array(z.string())
@@ -146,7 +147,7 @@ const OutputSchema = partialResultSchema({
 
 export const arxivGetMetadata = tool('arxiv_get_metadata', {
   description:
-    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Set include_versions to date every version of a paper.',
+    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Set include_versions to date every version of a paper and read its license and report number.',
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -252,7 +253,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       .boolean()
       .default(false)
       .describe(
-        `Also return version_history: every version arXiv lists for each paper, with the date and time that version was submitted and whether it was withdrawn. Use it to find the latest version submitted by a date, check whether a version was withdrawn, or date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
+        `Also return version_history: every version arXiv lists for each paper (with the date and time submitted and whether it was withdrawn), plus the paper's license URI and institutional report number (report_no) when arXiv lists them. Use it to find the latest version submitted by a date, check whether a version was withdrawn, read a paper's license or report number, or date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
       ),
   }),
 
@@ -420,6 +421,12 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
         'versions' in history
           ? [
               `- ${escapeMarkdownInline(history.id)}`,
+              ...(history.license
+                ? [`  - License: ${markdownLink(history.license, history.license)}`]
+                : []),
+              ...(history.report_no
+                ? [`  - Report number: ${escapeMarkdownInline(history.report_no)}`]
+                : []),
               ...history.versions.map(
                 (version) =>
                   `  - ${escapeMarkdownInline(version.id)}: ${escapeMarkdownInline(version.submitted)}${version.withdrawn ? ' (withdrawn)' : ''}`,

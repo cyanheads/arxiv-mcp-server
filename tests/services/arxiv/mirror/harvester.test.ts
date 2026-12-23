@@ -22,6 +22,7 @@ import {
   type HarvesterOptions,
   harvestPages,
   parseListRecords,
+  parseRecordHistory,
   parseRecordVersions,
 } from '@/services/arxiv/mirror/harvester.js';
 import { rawToRow } from '@/services/arxiv/mirror/store.js';
@@ -537,6 +538,190 @@ describe('parseRecordVersions — withdrawal status (#148)', () => {
     const [entry] = parseRecordVersions(xml, '2401.00001');
     expect(entry).toEqual({ version: 'v1', submittedAt: Date.UTC(2024, 0, 1, 0, 0, 0) });
     expect(Object.hasOwn(entry!, 'withdrawn')).toBe(false);
+  });
+});
+
+describe('parseRecordHistory — license and report_no (#158)', () => {
+  const recordWithFields = (paperId: string, extraXml: string, versionsXml?: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <GetRecord>
+    <record>
+      <header>
+        <identifier>oai:arXiv.org:${paperId}</identifier>
+        <datestamp>2026-12-23</datestamp>
+      </header>
+      <metadata>
+        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+          <id>${paperId}</id>
+          ${versionsXml ?? '<version version="v1"><date>Mon, 01 Jan 2024 00:00:00 GMT</date><size>10kb</size></version>'}
+          <title>T</title>
+          ${extraXml}
+        </arXivRaw>
+      </metadata>
+    </record>
+  </GetRecord>
+</OAI-PMH>`;
+
+  // Captured live from oaipmh.arxiv.org (arXivRaw) on 2026-12-23.
+  const CAPTURED_1207_7214 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-23T04:11:40Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:1207.7214" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:1207.7214</identifier>
+                <datestamp>2012-09-04</datestamp>
+                <setSpec>physics:hep-ex</setSpec>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>1207.7214</id>
+                    <submitter>Atlas Publications</submitter>
+                    <version version="v1">
+                        <date>Tue, 31 Jul 2012 11:59:59 GMT</date>
+                        <size>334kb</size>
+                    </version>
+                    <version version="v2">
+                        <date>Fri, 31 Aug 2012 19:29:54 GMT</date>
+                        <size>333kb</size>
+                    </version>
+                    <title>Observation of a new particle in the search for the Standard Model Higgs boson with the ATLAS detector at the LHC</title>
+                    <authors>The ATLAS Collaboration</authors>
+                    <categories>hep-ex</categories>
+                    <report-no>CERN-PH-EP-2012-218</report-no>
+                    <journal-ref>Phys.Lett. B716 (2012) 1-29</journal-ref>
+                    <doi>10.1016/j.physletb.2012.08.020</doi>
+                    <license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_HEP_TH_9711200_FULL = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-18T23:37:41Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:hep-th/9711200" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:hep-th/9711200</identifier>
+                <datestamp>2014-11-17</datestamp>
+                <setSpec>physics:hep-th</setSpec>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>hep-th/9711200</id>
+                    <submitter>Juan Maldacena</submitter>
+                    <version version="v1"><date>Thu, 27 Nov 1997 23:53:13 GMT</date><size>21kb</size></version>
+                    <version version="v2"><date>Mon, 08 Dec 1997 18:59:11 GMT</date><size>23kb</size></version>
+                    <version version="v3"><date>Thu, 22 Jan 1998 15:42:41 GMT</date><size>23kb</size></version>
+                    <title>The Large N Limit of Superconformal Field Theories and Supergravity</title>
+                    <report-no>HUTP-98/A097</report-no>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  const CAPTURED_2311_03558 = `<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+    <responseDate>2026-12-23T04:11:48Z</responseDate>
+    <request verb="GetRecord" identifier="oai:arXiv.org:2311.03558" metadataPrefix="arXivRaw">http://oaipmh.arxiv.org/oai</request>
+    <GetRecord>
+        <record>
+            <header>
+                <identifier>oai:arXiv.org:2311.03558</identifier>
+                <datestamp>2023-11-08</datestamp>
+                <setSpec>physics:cond-mat:supr-con</setSpec>
+            </header>
+            <metadata>
+                <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
+                    <id>2311.03558</id>
+                    <submitter>C. W. Chu</submitter>
+                    <version version="v1"><date>Mon, 06 Nov 2023 21:59:46 GMT</date><size>2654kb</size></version>
+                    <title>Replication and study of anomalies in LK-99--the alleged ambient-pressure, room-temperature superconductor</title>
+                    <license>http://creativecommons.org/licenses/by/4.0/</license>
+                </arXivRaw>
+            </metadata>
+        </record>
+    </GetRecord>
+</OAI-PMH>`;
+
+  it('extracts license and report_no from real captured arXivRaw records (both, report_no only, license only)', () => {
+    expect(parseRecordHistory(CAPTURED_1207_7214, '1207.7214')).toEqual({
+      license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+      report_no: 'CERN-PH-EP-2012-218',
+      versions: [
+        { version: 'v1', submittedAt: Date.UTC(2012, 6, 31, 11, 59, 59) },
+        { version: 'v2', submittedAt: Date.UTC(2012, 7, 31, 19, 29, 54) },
+      ],
+    });
+
+    const hep = parseRecordHistory(CAPTURED_HEP_TH_9711200_FULL, 'hep-th/9711200');
+    expect(hep).toEqual({
+      report_no: 'HUTP-98/A097',
+      versions: [
+        { version: 'v1', submittedAt: Date.UTC(1997, 10, 27, 23, 53, 13) },
+        { version: 'v2', submittedAt: Date.UTC(1997, 11, 8, 18, 59, 11) },
+        { version: 'v3', submittedAt: Date.UTC(1998, 0, 22, 15, 42, 41) },
+      ],
+    });
+    expect(Object.hasOwn(hep, 'license')).toBe(false);
+
+    const lk99 = parseRecordHistory(CAPTURED_2311_03558, '2311.03558');
+    expect(lk99).toEqual({
+      license: 'http://creativecommons.org/licenses/by/4.0/',
+      versions: [{ version: 'v1', submittedAt: Date.UTC(2023, 10, 6, 21, 59, 46) }],
+    });
+    expect(Object.hasOwn(lk99, 'report_no')).toBe(false);
+  });
+
+  it('omits license and report_no when absent, empty, whitespace-only, or self-closing', () => {
+    const cases = [
+      ['absent', ''],
+      ['empty tags', '<license></license><report-no></report-no>'],
+      ['whitespace-only tags', '<license>   \n\t </license><report-no>  \r\n  </report-no>'],
+      ['self-closing tags', '<license/><report-no/>'],
+    ] as const;
+    for (const [label, extra] of cases) {
+      const parsed = parseRecordHistory(recordWithFields('2401.00001', extra), '2401.00001');
+      expect(parsed, label).toEqual({
+        versions: [{ version: 'v1', submittedAt: Date.UTC(2024, 0, 1, 0, 0, 0) }],
+      });
+      expect(Object.hasOwn(parsed, 'license'), label).toBe(false);
+      expect(Object.hasOwn(parsed, 'report_no'), label).toBe(false);
+    }
+  });
+
+  it('trims license, collapses multi-line report_no whitespace, and applies no tex2utf', () => {
+    const xml = recordWithFields(
+      '2401.00001',
+      `<license>  http://arxiv.org/licenses/nonexclusive-distrib/1.0/  </license>
+       <report-no>  CERN-PH-EP-2012-218;
+         DESY\t12-123   M\\&quot;uller&#39;s  </report-no>`,
+    );
+    expect(parseRecordHistory(xml, '2401.00001')).toEqual({
+      license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+      report_no: 'CERN-PH-EP-2012-218; DESY 12-123 M\\"uller\'s',
+      versions: [{ version: 'v1', submittedAt: Date.UTC(2024, 0, 1, 0, 0, 0) }],
+    });
+  });
+
+  it('omits license and report_no when the record lists no versions', () => {
+    const xml = recordWithFields(
+      '2401.00001',
+      '<license>http://creativecommons.org/licenses/by/4.0/</license><report-no>CERN-1</report-no>',
+      '',
+    );
+    const parsed = parseRecordHistory(xml, '2401.00001');
+    expect(parsed).toEqual({ versions: [] });
+    expect(Object.hasOwn(parsed, 'license')).toBe(false);
+    expect(Object.hasOwn(parsed, 'report_no')).toBe(false);
   });
 });
 

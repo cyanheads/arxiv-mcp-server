@@ -385,31 +385,52 @@ function parseOaiRoot(xml: string): Record<string, unknown> {
   return root;
 }
 
+/** One version parsed from an `arXivRaw` `GetRecord` response. */
+export interface ParsedRecordVersion {
+  submittedAt: number;
+  version: string;
+  withdrawn?: true;
+}
+
 /**
- * The versions the `arXivRaw` record of a `GetRecord` response for `paperId`
- * lists, in arXiv's order, each with the epoch ms it was submitted at and
- * `withdrawn: true` when `<source_type>` carries uppercase `'I'` (withdrawn or
- * administrator-removed, alone or beside `'A'`/`'S'` flags). Empty when the
- * record lists none. Nothing is filled in, unlike {@link parseListRecords},
- * which invents a v1 for such a record because every mirror row needs a version.
+ * The versions and record-level metadata (`license`, `report_no`) parsed from
+ * an `arXivRaw` `GetRecord` response.
+ */
+export interface ParsedRecordHistory {
+  license?: string;
+  report_no?: string;
+  versions: ParsedRecordVersion[];
+}
+
+/**
+ * The versions, license URI, and report number the `arXivRaw` record of a
+ * `GetRecord` response for `paperId` lists. Each version carries the epoch ms
+ * it was submitted at and `withdrawn: true` when `<source_type>` carries
+ * uppercase `'I'` (withdrawn or administrator-removed, alone or beside `'A'`/`'S'`
+ * flags). `<license>` is passed through trimmed; `<report-no>` has internal
+ * whitespace runs collapsed to single spaces so wrapped multi-line values stay
+ * single-line; neither runs through `tex2utf`, and absent or blank tags are
+ * omitted. When the record lists no versions, returns `{ versions: [] }` with
+ * neither `license` nor `report_no`. Nothing is filled in, unlike
+ * {@link parseListRecords}, which invents a v1 for such a record because every
+ * mirror row needs a version.
  *
  * @throws `SerializationError` for the record of another paper and for a version
  *   whose label or date does not read as one; `ServiceUnavailable` for a response
  *   cut short; and an error carrying the OAI code as `data.code` for a protocol
  *   error (`idDoesNotExist` for an ID arXiv has no record of).
  */
-export function parseRecordVersions(
-  xml: string,
-  paperId: string,
-): { submittedAt: number; version: string; withdrawn?: true }[] {
+export function parseRecordHistory(xml: string, paperId: string): ParsedRecordHistory {
   const { GetRecord } = parseOaiRoot(xml) as {
     GetRecord?: { record?: { metadata?: { arXivRaw?: ArxivRawXml } } };
   };
-  const { id, version: listed = [] } = GetRecord?.record?.metadata?.arXivRaw ?? {};
-  if (listed.length > 0 && id?.trim() !== paperId) {
+  const raw = GetRecord?.record?.metadata?.arXivRaw;
+  const { id, version: listed = [] } = raw ?? {};
+  if (listed.length === 0) return { versions: [] };
+  if (id?.trim() !== paperId) {
     throw serializationError('OAI-PMH answered with the record of another paper', { paperId, id });
   }
-  return listed.map((entry) => {
+  const versions = listed.map((entry) => {
     const version = entry['@_version'];
     // arXivRaw writes each date as an IMF-fixdate: Thu, 27 Nov 1997 23:53:13 GMT
     const submittedAt = parseHttpDate(entry.date ?? '');
@@ -429,6 +450,24 @@ export function parseRecordVersions(
     const withdrawn = typeof entry.source_type === 'string' && entry.source_type.includes('I');
     return { version, submittedAt, ...(withdrawn && { withdrawn: true as const }) };
   });
+  const license = typeof raw?.license === 'string' ? raw.license.trim() || undefined : undefined;
+  const report_no =
+    typeof raw?.['report-no'] === 'string'
+      ? raw['report-no'].replace(/\s+/g, ' ').trim() || undefined
+      : undefined;
+  return {
+    versions,
+    ...(license && { license }),
+    ...(report_no && { report_no }),
+  };
+}
+
+/**
+ * The versions listed in an `arXivRaw` `GetRecord` response for `paperId`.
+ * Convenience wrapper around {@link parseRecordHistory}.
+ */
+export function parseRecordVersions(xml: string, paperId: string): ParsedRecordVersion[] {
+  return parseRecordHistory(xml, paperId).versions;
 }
 
 /** Parse a `ListRecords` response. Exported for tests. */

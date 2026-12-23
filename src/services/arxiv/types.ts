@@ -175,14 +175,27 @@ export interface PaperLookupMiss {
 }
 
 /**
- * One paper's dated versions, or the reason there are none to give. The tool
- * layer advertises it verbatim as its `version_history` entry. See issues #139, #148.
+ * One paper's dated versions, license URI, and report number, or the reason
+ * there are none to give. The tool layer advertises it verbatim as its
+ * `version_history` entry. See issues #139, #148, #158.
  */
 export const VersionHistorySchema = z
   .union([
     z
       .object({
         id: z.string().describe('arXiv paper ID without a version (e.g., "hep-th/9711200").'),
+        license: z
+          .string()
+          .optional()
+          .describe(
+            'License URI declared on arXiv for this paper (e.g., "http://creativecommons.org/licenses/by/4.0/"); absent when arXiv lists none.',
+          ),
+        report_no: z
+          .string()
+          .optional()
+          .describe(
+            'Institutional report number(s) declared on arXiv (e.g., "CERN-PH-EP-2012-218"); absent when arXiv lists none.',
+          ),
         versions: z
           .array(
             z
@@ -218,7 +231,9 @@ export const VersionHistorySchema = z
       })
       .describe('A paper whose versions could not be read.'),
   ])
-  .describe("One paper's dated versions, or history_unavailable in their place.");
+  .describe(
+    "One paper's dated versions, license, and report number, or history_unavailable in their place.",
+  );
 
 export type VersionHistory = z.infer<typeof VersionHistorySchema>;
 

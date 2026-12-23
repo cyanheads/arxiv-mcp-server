@@ -126,13 +126,14 @@ const oaiDocument = (content: string) => `<?xml version="1.0" encoding="UTF-8"?>
 </OAI-PMH>`;
 
 /** A `GetRecord` response whose arXivRaw record holds `versions` verbatim. */
-const recordOf = (paper: string, versions: string) =>
+const recordOf = (paper: string, versions: string, extra = '') =>
   oaiDocument(`<GetRecord><record>
       <header><identifier>oai:arXiv.org:${paper}</identifier><datestamp>2014-11-17</datestamp></header>
       <metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/">
         <id>${paper}</id><submitter>S</submitter>
             ${versions}
         <title>The latest title</title><authors>A</authors><categories>hep-th</categories>
+        ${extra}
         <abstract>  The latest abstract.</abstract>
       </arXivRaw></metadata>
     </record></GetRecord>`);
@@ -389,6 +390,83 @@ describe('a GetRecord request and its record', () => {
       expect(Object.hasOwn(history.versions[4]!, 'withdrawn')).toBe(false);
     }
   });
+
+  it('extracts license and report_no when present, omits when absent/blank, and omits on history_unavailable (#158)', () => {
+    const both = readVersionRecord(
+      '1207.7214',
+      recordOf(
+        '1207.7214',
+        [
+          versionElement('v1', 'Tue, 31 Jul 2012 11:59:59 GMT'),
+          versionElement('v2', 'Fri, 31 Aug 2012 19:29:54 GMT'),
+        ].join('\n'),
+        '<report-no>CERN-PH-EP-2012-218</report-no><license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>',
+      ),
+    );
+    expect(both).toEqual({
+      id: '1207.7214',
+      license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+      report_no: 'CERN-PH-EP-2012-218',
+      versions: [
+        { id: '1207.7214v1', submitted: '2012-07-31T11:59:59Z' },
+        { id: '1207.7214v2', submitted: '2012-08-31T19:29:54Z' },
+      ],
+    });
+
+    const reportOnly = readVersionRecord(
+      'hep-th/9711200',
+      recordOf(
+        'hep-th/9711200',
+        (VERSION_DATES['hep-th/9711200'] ?? [])
+          .map((d, i) => versionElement(`v${i + 1}`, d))
+          .join('\n'),
+        '<report-no>  HUTP-98/A097;\n   DESY\t98-001  </report-no>',
+      ),
+    );
+    expect(reportOnly).toEqual({
+      ...HEP_HISTORY,
+      report_no: 'HUTP-98/A097; DESY 98-001',
+    });
+    expect(Object.hasOwn(reportOnly, 'license')).toBe(false);
+
+    const licenseOnly = readVersionRecord(
+      '2311.03558',
+      recordOf(
+        '2311.03558',
+        versionElement('v1', 'Mon, 06 Nov 2023 21:59:46 GMT'),
+        '<license>http://creativecommons.org/licenses/by/4.0/</license><report-no>   </report-no>',
+      ),
+    );
+    expect(licenseOnly).toEqual({
+      id: '2311.03558',
+      license: 'http://creativecommons.org/licenses/by/4.0/',
+      versions: [{ id: '2311.03558v1', submitted: '2023-11-06T21:59:46Z' }],
+    });
+    expect(Object.hasOwn(licenseOnly, 'report_no')).toBe(false);
+
+    const blankAndSelfClosing = readVersionRecord(
+      '2401.00001',
+      recordOf(
+        '2401.00001',
+        versionElement('v1', 'Sat, 18 Nov 2023 05:01:37 GMT'),
+        '<license/><report-no/>',
+      ),
+    );
+    expect(Object.hasOwn(blankAndSelfClosing, 'license')).toBe(false);
+    expect(Object.hasOwn(blankAndSelfClosing, 'report_no')).toBe(false);
+
+    const noVersions = readVersionRecord(
+      '1207.7214',
+      recordOf(
+        '1207.7214',
+        '',
+        '<report-no>CERN-PH-EP-2012-218</report-no><license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>',
+      ),
+    );
+    expect(noVersions).toEqual(unavailable('1207.7214'));
+    expect(Object.hasOwn(noVersions, 'license')).toBe(false);
+    expect(Object.hasOwn(noVersions, 'report_no')).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -508,6 +586,105 @@ describe('arxiv_get_metadata include_versions', () => {
       expect(read, preset).not.toContain('2307.09059v4: 2025-01-17T08:32:40Z (withdrawn)');
       expect(read, preset).toContain('2610.19388v1: 2026-10-14T01:32:49Z (withdrawn)');
       expect(read, preset).toContain('2610.19388v2: 2026-10-19T23:45:24Z (withdrawn)');
+    }
+  });
+
+  it('surfaces license and report_no end to end on both surfaces with zero extra requests (#158)', async () => {
+    serveArxiv({
+      api: () =>
+        new Response(
+          `<feed><title>arXiv Query</title>
+            <entry><id>http://arxiv.org/abs/1207.7214v2</id><title>ATLAS Higgs</title><summary>s</summary><author><name>A</name></author><published>2012-07-31T11:59:59Z</published><updated>2012-08-31T19:29:54Z</updated></entry>
+            <entry><id>http://arxiv.org/abs/hep-th/9711200v3</id><title>AdS/CFT</title><summary>s</summary><author><name>A</name></author><published>1997-11-27T23:53:13Z</published><updated>1998-01-22T15:42:41Z</updated></entry>
+            <entry><id>http://arxiv.org/abs/2311.03558v1</id><title>LK-99</title><summary>s</summary><author><name>A</name></author><published>2023-11-06T21:59:46Z</published><updated>2023-11-06T21:59:46Z</updated></entry>
+            <entry><id>http://arxiv.org/abs/2402.00001v1</id><title>Unavailable</title><summary>s</summary><author><name>A</name></author><published>2024-02-01T10:00:00Z</published><updated>2024-02-01T10:00:00Z</updated></entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        ),
+      records: {
+        '1207.7214': () =>
+          xmlResponse(
+            recordOf(
+              '1207.7214',
+              [
+                versionElement('v1', 'Tue, 31 Jul 2012 11:59:59 GMT'),
+                versionElement('v2', 'Fri, 31 Aug 2012 19:29:54 GMT'),
+              ].join('\n'),
+              '<report-no>CERN-PH-EP-2012-218</report-no><license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>',
+            ),
+          ),
+        'hep-th/9711200': () =>
+          xmlResponse(
+            recordOf(
+              'hep-th/9711200',
+              (VERSION_DATES['hep-th/9711200'] ?? [])
+                .map((d, i) => versionElement(`v${i + 1}`, d))
+                .join('\n'),
+              '<report-no>HUTP-98/A097</report-no>',
+            ),
+          ),
+        '2311.03558': () =>
+          xmlResponse(
+            recordOf(
+              '2311.03558',
+              versionElement('v1', 'Mon, 06 Nov 2023 21:59:46 GMT'),
+              '<license>http://creativecommons.org/licenses/by/4.0/</license>',
+            ),
+          ),
+        '2402.00001': () => xmlResponse('<html/>', { status: 503 }),
+      },
+    });
+
+    const { output, text } = await lookUp({
+      paper_ids: ['1207.7214', 'hep-th/9711200', '2311.03558', '2402.00001'],
+      include_versions: true,
+    });
+
+    // Exactly 1 API id_list call + 1 OAI GetRecord per paper (0 extra upstream requests).
+    expect(sent()).toEqual([
+      'api 1207.7214,hep-th/9711200,2311.03558,2402.00001',
+      'oai 1207.7214',
+      'oai hep-th/9711200',
+      'oai 2311.03558',
+      'oai 2402.00001',
+    ]);
+    expect(output.version_history).toEqual([
+      {
+        id: '1207.7214',
+        license: 'http://arxiv.org/licenses/nonexclusive-distrib/1.0/',
+        report_no: 'CERN-PH-EP-2012-218',
+        versions: [
+          { id: '1207.7214v1', submitted: '2012-07-31T11:59:59Z' },
+          { id: '1207.7214v2', submitted: '2012-08-31T19:29:54Z' },
+        ],
+      },
+      {
+        ...HEP_HISTORY,
+        report_no: 'HUTP-98/A097',
+      },
+      {
+        id: '2311.03558',
+        license: 'http://creativecommons.org/licenses/by/4.0/',
+        versions: [{ id: '2311.03558v1', submitted: '2023-11-06T21:59:46Z' }],
+      },
+      unavailable('2402.00001'),
+    ]);
+    expect(Object.hasOwn(output.version_history![1]!, 'license')).toBe(false);
+    expect(Object.hasOwn(output.version_history![2]!, 'report_no')).toBe(false);
+    expect(Object.hasOwn(output.version_history![3]!, 'license')).toBe(false);
+    expect(Object.hasOwn(output.version_history![3]!, 'report_no')).toBe(false);
+
+    for (const preset of COMMONMARK_PRESETS) {
+      const read = readCommonMarkText(text, preset);
+      expect(read, preset).toContain(
+        'License: ⟨a href=http://arxiv.org/licenses/nonexclusive-distrib/1.0/⟩http://arxiv.org/licenses/nonexclusive-distrib/1.0/⟨/a⟩',
+      );
+      expect(read, preset).toContain('Report number: CERN-PH-EP-2012-218');
+      expect(read, preset).toContain('Report number: HUTP-98/A097');
+      expect(read, preset).toContain(
+        'License: ⟨a href=http://creativecommons.org/licenses/by/4.0/⟩http://creativecommons.org/licenses/by/4.0/⟨/a⟩',
+      );
+      expect(read, preset).toContain('2402.00001 (history_unavailable)');
     }
   });
 
