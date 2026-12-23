@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
+import { foldFindTerm } from '@/services/arxiv/find-passages.js';
 import { PAPER_SEARCH_HINT, paperIdForms, paperIdFromInput } from '@/services/arxiv/paper-id.js';
 import {
   MetadataSourceSchema,
@@ -65,7 +66,7 @@ function formatOutline(
 
 export const arxivReadPaper = tool('arxiv_read_paper', {
   description:
-    "Fetch the full text of an arXiv paper or use find to locate literal passages. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF — pass confirmed_version: true to skip ar5iv whenever it cannot confirm the requested revision and read the versioned PDF text instead. Check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
+    "Fetch the full text of an arXiv paper or use find to locate passages. Tries arxiv.org/html first, falls back to ar5iv.labs.arxiv.org, and falls back again to text extracted from the PDF — pass confirmed_version: true to skip ar5iv whenever it cannot confirm the requested revision and read the versioned PDF text instead. Check the source field to know which one answered. Page through long papers with start and max_characters, or pass max_characters null to get the entire body in one call. To read one section, take the outline from the first page (start 0) and pass an entry's start.",
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -74,6 +75,14 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'paper_id is not an arXiv identifier in an accepted form.',
       recovery: `Send an ID like "2401.12345", "2401.12345v2" (versions count from v1), or "hep-th/9901001" (a pre-2007 archive spelled as arXiv issued it); a citation like "arXiv:2401.12345v2 [cs.CL] 1 Jan 2024" or an arxiv.org abs, pdf, or html URL also works. ${PAPER_SEARCH_HINT}`,
+    },
+    {
+      reason: 'invalid_find',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'find has fewer than 2 searchable characters after folding whitespace, quotes, dashes, and combining accents.',
+      recovery:
+        'Send a find phrase with at least 2 searchable characters (combining accent marks alone do not count).',
+      severity: 'notice',
     },
     {
       reason: 'no_match',
@@ -87,9 +96,9 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     {
       reason: 'content_unavailable',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Paper exists but no HTML render was available (or ar5iv was skipped under confirmed_version) and arXiv served no PDF either.',
+      when: 'This version of the paper exists, but no HTML render was available (or ar5iv was skipped under confirmed_version) and arXiv served no PDF for it.',
       recovery:
-        'Read the abstract via arxiv_get_metadata, since no full-text artifact exists for this paper.',
+        'This version has no readable full text; another version may. Call arxiv_get_metadata with include_versions for the abstract and the version list, then read another by its pinned ID. If there is no other, only the abstract is available.',
       thrownBy: 'service',
       severity: 'notice',
     },
@@ -161,12 +170,9 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .string()
       .trim()
       .min(2, 'Use at least 2 characters after trimming whitespace.')
-      .refine((term) => term.length !== 2 || [...term].length === 2, {
-        message: 'Use at least 2 characters after trimming whitespace.',
-      })
       .optional()
       .describe(
-        'Literal text to locate, at least 2 characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case and max_characters. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.',
+        'Text to locate, at least 2 searchable characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case, whitespace runs, curly or typographic quotes, Unicode dashes, accents, and max_characters. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.',
       ),
     max_characters: z
       .number()
@@ -215,9 +221,11 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
         z
           .object({
             start: z.number().int().describe('UTF-16 offset of this match in the cleaned body.'),
-            context: z.string().describe('Match with up to 100 UTF-16 units on each side.'),
+            context: z
+              .string()
+              .describe('Original matched span with up to 100 UTF-16 units on each side.'),
           })
-          .describe('One literal match with surrounding text in its original case.'),
+          .describe('One match with surrounding text verbatim as it appears in the cleaned body.'),
       )
       .optional()
       .describe('First 20 matches in body order, including overlaps. Only present with find.'),
@@ -295,6 +303,15 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       ),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Hint emitted only when find returns 0 matches, noting that markup or a line-end hyphen can still split a phrase and suggesting a shorter fragment.',
+      ),
+  },
+
   async handler(input, ctx) {
     const paperId = paperIdFromInput(input.paper_id, ctx);
     if (!paperId) {
@@ -303,6 +320,21 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
         `'${input.paper_id}' is not an arXiv ID. Use ${paperIdForms()}.`,
         { paperId: input.paper_id },
       );
+    }
+    if (input.find !== undefined) {
+      const folded = foldFindTerm(input.find);
+      if (folded.length === 0) {
+        throw ctx.fail(
+          'invalid_find',
+          'find contains no searchable characters after folding accents and whitespace; send at least 2 searchable characters.',
+        );
+      }
+      if (folded.length < 2) {
+        throw ctx.fail(
+          'invalid_find',
+          'Use at least 2 searchable characters after folding accents and whitespace.',
+        );
+      }
     }
     const service = getArxivService();
     const result = await service.readContent(
@@ -315,6 +347,11 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       },
       ctx,
     );
+    if (input.find !== undefined && result.total_matches === 0) {
+      ctx.enrich.notice(
+        'No matches found; HTML markup or a line-end hyphen can still split a phrase across tags or lines. Try a shorter fragment.',
+      );
+    }
     ctx.log.info('Paper content fetched', {
       paperId: result.paper_id,
       source: result.source,

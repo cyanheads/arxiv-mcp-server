@@ -555,6 +555,59 @@ describe('arxivReadPaper', () => {
     expect(extraction?.when).toContain('confirmed_version');
   });
 
+  it('scopes content_unavailable recovery and when to the requested version on both surfaces (#157)', async () => {
+    const expectedRecovery =
+      'This version has no readable full text; another version may. Call arxiv_get_metadata with include_versions for the abstract and the version list, then read another by its pinned ID. If there is no other, only the abstract is available.';
+    const message =
+      "No readable content for version '2403.02902v2': arxiv.org/html has no render (ar5iv was skipped under confirmed_version), and arXiv served no PDF at https://arxiv.org/pdf/2403.02902v2.";
+    mockReadContent.mockRejectedValue(
+      notFound(message, {
+        paperId: '2403.02902v2',
+        pdfUrl: 'https://arxiv.org/pdf/2403.02902v2',
+        reason: 'content_unavailable',
+      }),
+    );
+
+    const result = await runToolContract(arxivReadPaper, {
+      paper_id: '2403.02902v2',
+      confirmed_version: true,
+    });
+
+    expect(result.isError).toBe(true);
+    const contract = arxivReadPaper.errors?.find((e) => e.reason === 'content_unavailable');
+    expect(contract).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      severity: 'notice',
+      thrownBy: 'service',
+      recovery: expectedRecovery,
+    });
+    expect(contract?.when.toLowerCase()).toContain('version');
+    expect(contract?.when).toContain('confirmed_version');
+    expect(contract?.recovery).not.toContain('for this paper');
+
+    const error = (
+      result.structuredContent as {
+        error: {
+          code: number;
+          message: string;
+          data: { reason?: string; recovery?: { hint: string } };
+        };
+      }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('content_unavailable');
+    expect(error.data.recovery?.hint).toBe(expectedRecovery);
+
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain(expectedRecovery);
+    expect(text).not.toContain('for this paper');
+    expect(text).not.toContain('no full-text artifact exists');
+
+    // pdf_extraction_failed recovery stays unchanged (#157).
+    const pdfExtraction = arxivReadPaper.errors?.find((e) => e.reason === 'pdf_extraction_failed');
+    expect(pdfExtraction?.recovery).toContain('optical character recognition');
+  });
+
   it('puts the version_not_served recovery on both surfaces, as a failure not to retry (#53)', async () => {
     mockReadContent.mockRejectedValue(
       notFound(
@@ -679,15 +732,19 @@ describe('arxivReadPaper', () => {
 // literal is the body itself
 // ---------------------------------------------------------------------------
 
-/** The one text block of a successful call. */
+/** The main text block (plus optional enrichment trailer on zero-match find) of a successful call. */
 async function readText(input: Parameters<typeof runToolContract<typeof arxivReadPaper>>[1]) {
   const result = await runToolContract(arxivReadPaper, input);
   expect(result.isError, JSON.stringify(result)).not.toBe(true);
-  expect(result.content).toHaveLength(1);
+  const structured = result.structuredContent as PaperContent & { notice?: string };
+  const expectTrailer = input.find !== undefined && structured.total_matches === 0;
+  expect(result.content).toHaveLength(expectTrailer ? 2 : 1);
   const block = result.content[0];
+  const trailer = result.content[1];
   return {
-    structured: result.structuredContent as PaperContent,
+    structured,
     text: block?.type === 'text' ? block.text : '',
+    trailer: trailer?.type === 'text' ? trailer.text : undefined,
   };
 }
 
@@ -909,13 +966,148 @@ describe('arxivReadPaper — the body reads back byte-for-byte from its fence (#
   });
 });
 
-describe('arxivReadPaper — find (#128)', () => {
+describe('arxivReadPaper — find (#128, #156)', () => {
   it.each(['', '  ', ' x ', '🚀'])('rejects %j before fetching', async (find) => {
     const result = await runToolContract(arxivReadPaper, { paper_id: '2401.12345', find });
     expect(result.isError).toBe(true);
     expect(mockReadContent).not.toHaveBeenCalled();
     expect(JSON.stringify(result.structuredContent)).toContain('at least 2 characters');
     expect(JSON.stringify(result.content)).toContain('at least 2 characters');
+  });
+
+  it('emits a single Zod issue for a single astral code point ("🚀") without duplicate refine errors (#156)', () => {
+    const parsed = arxivReadPaper.input.shape.find.safeParse('🚀');
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['combining marks only', '\u0301\u0302', 'no searchable characters'],
+    ['NFD 1 folded char (e + combining acute)', 'e\u0301', 'at least 2 searchable characters'],
+    ['combining marks separated by spaces', '\u0301 \u0302', 'no searchable characters'],
+    [
+      'three combining marks separated by spaces',
+      '\u0301 \u0302 \u0303',
+      'no searchable characters',
+    ],
+    [
+      'one letter wrapped in combining marks and spaces',
+      '\u0301 a \u0302',
+      'at least 2 searchable characters',
+    ],
+    ['leading combining mark + space + one letter', '\u0301 a', 'at least 2 searchable characters'],
+    [
+      'one letter + space + trailing combining mark',
+      'a \u0302',
+      'at least 2 searchable characters',
+    ],
+  ])(
+    'rejects %s (%j) pre-fetch with invalid_find on both surfaces (#156)',
+    async (_label, find, expectedSnippet) => {
+      const result = await runToolContract(arxivReadPaper, { paper_id: '2401.12345', find });
+      expect(result.isError).toBe(true);
+      expect(mockReadContent).not.toHaveBeenCalled();
+
+      const contract = arxivReadPaper.errors?.find((e) => e.reason === 'invalid_find');
+      expect(contract).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        severity: 'notice',
+      });
+
+      const error = (
+        result.structuredContent as {
+          error: {
+            code: number;
+            message: string;
+            data: { reason?: string; recovery?: { hint: string } };
+          };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toContain(expectedSnippet);
+      expect(error.data.reason).toBe('invalid_find');
+      expect(error.data.recovery?.hint).toBe(contract?.recovery);
+
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(text).toContain(expectedSnippet);
+      expect(text).toContain(contract?.recovery ?? '<missing>');
+      expect(text).toContain('reason invalid_find');
+    },
+  );
+
+  it.each(['e\u0301a', 'a\u00A0b', '\u0301 ab \u0302'])(
+    'accepts valid 2-folded-char find %j (#156)',
+    async (find) => {
+      mockReadContent.mockResolvedValue({
+        ...MOCK_CONTENT,
+        content: '',
+        matches: [{ start: 0, context: find }],
+        total_matches: 1,
+        matches_truncated: false,
+      });
+      const { structured, trailer } = await readText({ paper_id: '2401.12345', find });
+      expect(mockReadContent).toHaveBeenCalledTimes(1);
+      expect(structured.total_matches).toBe(1);
+      expect(structured).not.toHaveProperty('notice');
+      expect(trailer).toBeUndefined();
+    },
+  );
+
+  it('emits enrichment notice on zero-match find and omits it on non-empty find and slice reads (#156)', async () => {
+    // Zero-match find emits notice on both surfaces.
+    mockReadContent.mockResolvedValue({
+      ...MOCK_CONTENT,
+      content: '',
+      matches: [],
+      total_matches: 0,
+      matches_truncated: false,
+    });
+    const zero = await readText({ paper_id: '2401.12345', find: 'absent phrase' });
+    expect(zero.structured.notice).toBeDefined();
+    expect(zero.structured.notice).toMatch(/markup|hyphen/i);
+    expect(zero.structured.notice).toMatch(/shorter/i);
+    expect(zero.trailer).toContain(zero.structured.notice!);
+    expect(zero.trailer).not.toMatch(/past end|continue|final chunk/);
+
+    // 1-match find: no notice, 1 content block.
+    mockReadContent.mockResolvedValue({
+      ...MOCK_CONTENT,
+      content: '',
+      matches: [{ start: 0, context: 'present phrase' }],
+      total_matches: 1,
+      matches_truncated: false,
+    });
+    const one = await readText({ paper_id: '2401.12345', find: 'present phrase' });
+    expect(one.structured).not.toHaveProperty('notice');
+    expect(one.trailer).toBeUndefined();
+
+    // >20-match truncated find: no notice, 1 content block.
+    mockReadContent.mockResolvedValue({
+      ...MOCK_CONTENT,
+      content: '',
+      matches: Array.from({ length: 20 }, (_, i) => ({ start: i, context: 'hit' })),
+      total_matches: 25,
+      matches_truncated: true,
+    });
+    const many = await readText({ paper_id: '2401.12345', find: 'hit' });
+    expect(many.structured).not.toHaveProperty('notice');
+    expect(many.trailer).toBeUndefined();
+
+    // Normal slice read: no notice, 1 content block.
+    mockReadContent.mockResolvedValue(MOCK_CONTENT);
+    const slice = await readText({ paper_id: '2401.12345' });
+    expect(slice.structured).not.toHaveProperty('notice');
+    expect(slice.trailer).toBeUndefined();
+  });
+
+  it('documents folded find behavior in tool input descriptions (#156)', () => {
+    const findDesc = arxivReadPaper.input.shape.find.description ?? '';
+    expect(findDesc).toContain('whitespace');
+    expect(findDesc).toContain('quotes');
+    expect(findDesc).toContain('dashes');
+    expect(findDesc).toContain('accents');
   });
 
   it.each(['ar5iv', 'pdf_text'] as const)('fences %s contexts', async (source) => {
@@ -1024,7 +1216,44 @@ describe('arxivReadPaper — corpus bodies read back whole and page by page (#87
     });
     expect(last.text).toContain(`0 of 0 matches from start=${start}`);
     expect(last.text).not.toMatch(/past end|continue|final chunk/);
+    expect(last.structured.notice).toMatch(/markup|hyphen/i);
+    expect(last.trailer).toContain(last.structured.notice!);
+    expect(last.trailer).not.toMatch(/past end|continue|final chunk/);
     expect(readCommonMarkFences(last.text)).toEqual([]);
+  });
+
+  it('finds folded passages (line wraps, NBSP, curly quotes, en-dash, accents) through ArxivService and reads back matched spans (#156)', async () => {
+    const html =
+      '<html><body><article><p>The models\nproposed recently for neural machine\u00A0translation use RNN\u2019s encoder\u2013decoder at Universit\u00E9\u2009de\u00A0Montre\u0301al.</p></article></body></html>';
+    vi.stubGlobal('fetch', async (url: string) => {
+      const { pathname } = new URL(String(url));
+      if (pathname.includes('/api/query')) {
+        return new Response(
+          `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"><opensearch:totalResults>1</opensearch:totalResults><entry><id>http://arxiv.org/abs/1409.0473v7</id><title>Neural Machine Translation</title><summary>x</summary><author><name>Dzmitry Bahdanau</name></author><published>2014-09-01T00:00:00Z</published><updated>2016-05-19T00:00:00Z</updated></entry></feed>`,
+          { status: 200, headers: { 'content-type': 'application/atom+xml' } },
+        );
+      }
+      if (pathname === '/html/1409.0473v7') {
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+    const { ArxivService } = await vi.importActual<
+      typeof import('@/services/arxiv/arxiv-service.js')
+    >('@/services/arxiv/arxiv-service.js');
+    vi.mocked(getArxivService).mockReturnValue(new ArxivService());
+
+    const found = await readText({
+      paper_id: '1409.0473v7',
+      find: "neural machine translation use RNN's encoder-decoder at Universite de Montreal",
+    });
+    expect(found.structured.total_matches).toBe(1);
+    expect(found.structured).not.toHaveProperty('notice');
+    const offset = found.structured.matches![0]!.start;
+    const slice = await readText({ paper_id: '1409.0473v7', start: offset, max_characters: 80 });
+    expect(slice.structured.content).toContain(
+      'neural machine\u00A0translation use RNN\u2019s encoder\u2013decoder at Universit\u00E9\u2009de\u00A0Montre\u0301al',
+    );
   });
 
   it('finds the target of an in-page link by its id, on both surfaces (#133)', async () => {

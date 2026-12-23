@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { findPassages } from '@/services/arxiv/find-passages.js';
+import { findPassages, foldFindTerm } from '@/services/arxiv/find-passages.js';
 
 describe('findPassages', () => {
   it.each<[string, string, number, number[]]>([
@@ -15,12 +15,18 @@ describe('findPassages', () => {
     ['a+[]()$?', '+[]()$?', 1, [1]],
     ['ΟΣ ος οσ', 'οσ', 0, [0, 3, 6]],
     ['aẞaßass', 'aß', 0, [0, 2]],
-    ['İaıaIa', 'ia', 0, [4]],
+    ['İaıaIa', 'ia', 0, [0, 4]],
+    ['ıaIa', 'ıa', 0, [0]],
     ['𐐀𐐨𐐀', '𐐨𐐨', 0, [0, 2]],
     ['𐐀𐐨𐐀', '𐐨𐐨', 1, [2]],
     ['abababaca', 'ababaca', 0, [2]],
     ['body', 'bo', 4, []],
+    ['body', 'bo', 10, []],
     ['', 'bo', 0, []],
+    // Characterization: markup id attributes and math primes stay literal.
+    ['<table id="S1.E3">x</table>', 'id="S1.E3"', 0, [7]],
+    ["f′(x) and f'(x)", "f'(x)", 0, [10]],
+    ['a″b and a"b', 'a"b', 0, [8]],
   ])('searches %j for %j from %i', (body, term, start, offsets) => {
     expect(findPassages(body, term, start)).toEqual({
       matches: offsets.map((offset) => ({ start: offset, context: body })),
@@ -50,6 +56,198 @@ describe('findPassages', () => {
       { start: size + 2, context: `${side}${term}${side}` },
     ]);
   });
+
+  // -------------------------------------------------------------------------
+  // Issue #156: whitespace, quotes, dashes, accents, and offset mapping
+  // -------------------------------------------------------------------------
+
+  describe('folding whitespace, quotes, dashes, and accents (#156)', () => {
+    it.each<[string, string, string, number[]]>([
+      [
+        'line wraps and multi-space runs in body',
+        'The models\nproposed   recently\r\n\tfor neural machine\u00A0translation',
+        'The models proposed recently for neural machine translation',
+        [0],
+      ],
+      [
+        'NBSP and thin space (4.8 fb)',
+        'collected 4.8\u00A0fb and 4.8\u2009fb and 4.8\u00A0fb total',
+        '4.8 fb',
+        [10, 21, 32],
+      ],
+      ['longer folded-down term than body (no raw length shortcut)', 'a b', 'a   \t\n  b', [0]],
+      [
+        'single quotes U+2018 U+2019 U+02BC with ASCII apostrophe',
+        "RNN's RNN\u2018s RNN\u2019s RNN\u02BCs RNN\u2032s",
+        "RNN's",
+        [0, 6, 12, 18],
+      ],
+      [
+        'curly single quote in find matches ASCII and other single quotes',
+        "RNN's RNN\u2018s RNN\u2019s RNN\u02BCs",
+        'RNN\u2019s',
+        [0, 6, 12, 18],
+      ],
+      [
+        'all 10 typographic double quotes fold to ASCII double quote (excluding U+2033)',
+        '"a" \u201Ca\u201D \u201Ea\u201F \u00ABa\u00BB \uFF02a\uFF02 \u301Da\u301E \u301Fa" \u2033a\u2033',
+        '"a"',
+        [0, 4, 8, 12, 16, 20, 24],
+      ],
+      [
+        'all 13 Unicode dashes fold to ASCII hyphen',
+        [
+          'x-y',
+          'x\u2010y',
+          'x\u2011y',
+          'x\u2012y',
+          'x\u2013y',
+          'x\u2014y',
+          'x\u2015y',
+          'x\u2043y',
+          'x\u2212y',
+          'x\u2E3Ay',
+          'x\u301Cy',
+          'x\uFE58y',
+          'x\uFE63y',
+          'x\uFF0Dy',
+        ].join(' '),
+        'x-y',
+        Array.from({ length: 14 }, (_, i) => i * 4),
+      ],
+      [
+        'Unicode en-dash in find matches ASCII hyphen and em-dash',
+        'encoder-decoder and encoder\u2013decoder and encoder\u2014decoder',
+        'encoder\u2013decoder',
+        [0, 20, 40],
+      ],
+      [
+        'precomposed and decomposed accents match ASCII base letters and each other',
+        'Universite Universit\u00E9 Universite\u0301 UNIVERSIT\u00C9',
+        'Universite',
+        [0, 11, 22, 34],
+      ],
+      [
+        'accented find matches ASCII and decomposed body (NFD term longer than NFC body)',
+        'Universite Universit\u00E9',
+        'Universite\u0301',
+        [0, 11],
+      ],
+      [
+        'combined whitespace + curly quotes + Unicode dash + precomposed and decomposed accents in one phrase',
+        'The \u201CRNN\u2019s\u201D\nencoder\u2013decoder at\u00A0Universit\u00E9\u2009de\u00A0Montre\u0301al',
+        'The "RNN\'s" encoder-decoder at Universite de Montreal',
+        [0],
+      ],
+      [
+        'empty folded term (combining marks only) returns zero matches cleanly',
+        'abc e\u0301',
+        '\u0301\u0302',
+        [],
+      ],
+      [
+        'combining-mark-wrapped outer spaces trim cleanly without phantom matches on multi-space runs',
+        '   ab   ',
+        '\u0301 ab \u0302',
+        [3],
+      ],
+    ])('%s', (_label, body, term, offsets) => {
+      const page = findPassages(body, term, 0);
+      expect(page.total_matches).toBe(offsets.length);
+      expect(page.matches_truncated).toBe(false);
+      expect(page.matches.map((hit) => hit.start)).toEqual(offsets);
+    });
+
+    it('drops leading and trailing space tokens exposed by edge combining marks in foldFindTerm', () => {
+      expect(foldFindTerm('\u0301 \u0302')).toEqual([]);
+      expect(foldFindTerm('\u0301 \u0302 \u0303')).toEqual([]);
+      expect(foldFindTerm('\u0301 a \u0302')).toEqual(['A']);
+      expect(foldFindTerm('\u0301 a')).toEqual(['A']);
+      expect(foldFindTerm('a \u0302')).toEqual(['A']);
+      expect(foldFindTerm('\u0301 ab \u0302')).toEqual(['A', 'B']);
+      expect(foldFindTerm('a\u0301 b\u0302')).toEqual(['A', ' ', 'B']);
+      // Continuing from last.start + 1 after matching "\u0301 ab \u0302" in "   ab   " finds no duplicates.
+      expect(findPassages('   ab   ', '\u0301 ab \u0302', 4).total_matches).toBe(0);
+    });
+
+    it('covers the full original matched span plus 100 UTF-16 units on each side without splitting surrogate pairs', () => {
+      const leftPad = 'x'.repeat(100);
+      const rightPad = 'y'.repeat(100);
+      const matched = `a${' \n\t\u00A0'.repeat(50)}b\u0301\u0302`;
+      const body = `🚀${leftPad}${matched}${rightPad}🚀`;
+      const expectedStart = 2 + 100;
+      const page = findPassages(body, 'a b', 0);
+      expect(page.total_matches).toBe(1);
+      expect(page.matches).toEqual([
+        {
+          start: expectedStart,
+          context: `${leftPad}${matched}${rightPad}`,
+        },
+      ]);
+      // Reading at start returns the exact matched span.
+      expect(body.slice(expectedStart, expectedStart + matched.length)).toBe(matched);
+    });
+
+    it('excludes split surrogate pairs at context edges even when matched span expands under folding', () => {
+      const leftPad = 'x'.repeat(99);
+      const rightPad = 'y'.repeat(99);
+      const matched = 'e\u0301\n\u00A0f\u0302';
+      const body = `🚀${leftPad}${matched}${rightPad}🚀`;
+      const page = findPassages(body, 'e f', 0);
+      expect(page.matches).toEqual([
+        {
+          start: 2 + 99,
+          context: `${leftPad}${matched}${rightPad}`,
+        },
+      ]);
+    });
+
+    it('never splits a base char from its combining marks and preserves overlaps when paging with last.start + 1', () => {
+      // 25 decomposed accented e's -> 24 overlapping matches of "ee".
+      const unit = 'e\u0301\u0302'; // 3 UTF-16 units per folded char
+      const body = unit.repeat(25);
+      const page1 = findPassages(body, 'ee', 0);
+      expect(page1.total_matches).toBe(24);
+      expect(page1.matches_truncated).toBe(true);
+      expect(page1.matches).toHaveLength(20);
+      expect(page1.matches.map((m) => m.start)).toEqual(
+        Array.from({ length: 20 }, (_, i) => i * 3),
+      );
+      // Every context includes the full trailing combining marks of the matched span.
+      expect(page1.matches[0]?.context).toBe(body);
+
+      const nextStart = (page1.matches.at(-1)?.start ?? -1) + 1; // lands on '\u0301' of index 19
+      expect(body[nextStart]).toBe('\u0301');
+      const page2 = findPassages(body, 'ee', nextStart);
+      expect(page2.total_matches).toBe(4);
+      expect(page2.matches_truncated).toBe(false);
+      expect(page2.matches.map((m) => m.start)).toEqual([60, 63, 66, 69]);
+    });
+
+    it('preserves remaining overlaps across pages when matches start at astral graphemes or span whitespace runs', () => {
+      // 23 astral units -> 22 overlapping matches of "🚀a🚀a"
+      const astralBody = '🚀a'.repeat(23); // 3 UTF-16 units per "🚀a"
+      const p1 = findPassages(astralBody, '🚀a🚀a', 0);
+      expect(p1.total_matches).toBe(22);
+      expect(p1.matches_truncated).toBe(true);
+      expect(p1.matches.map((m) => m.start)).toEqual(Array.from({ length: 20 }, (_, i) => i * 3));
+      const p2 = findPassages(astralBody, '🚀a🚀a', (p1.matches.at(-1)?.start ?? -1) + 1);
+      expect(p2.total_matches).toBe(2);
+      expect(p2.matches_truncated).toBe(false);
+      expect(p2.matches.map((m) => m.start)).toEqual([60, 63]);
+
+      // 23 "a   " runs + trailing "a" -> 23 overlapping matches of "a a"
+      const wsBody = `${'a \n '.repeat(23)}a`; // 4 UTF-16 units per "a \n "
+      const w1 = findPassages(wsBody, 'a a', 0);
+      expect(w1.total_matches).toBe(23);
+      expect(w1.matches_truncated).toBe(true);
+      expect(w1.matches.map((m) => m.start)).toEqual(Array.from({ length: 20 }, (_, i) => i * 4));
+      const w2 = findPassages(wsBody, 'a a', (w1.matches.at(-1)?.start ?? -1) + 1);
+      expect(w2.total_matches).toBe(3);
+      expect(w2.matches_truncated).toBe(false);
+      expect(w2.matches.map((m) => m.start)).toEqual([80, 84, 88]);
+    });
+  });
 });
 
 /** Average thread CPU per call over a batch, in microseconds. */
@@ -70,6 +268,11 @@ describe('findPassages scan cost', { timeout: 0 }, () => {
     ['long partial matches', (n) => ['a'.repeat(n), `${'a'.repeat(n / 2)}b`]],
     ['a final break', (n) => [`${'§1 x'.repeat(n / 4)}\ny`, 'xy']],
     ['breaks throughout', (n) => ['  \r\n'.repeat(n / 4), 'xy']],
+    ['combining-mark runs', (n) => [`a${'\u0301'.repeat(n - 1)}`, 'ab']],
+    [
+      'repeated folded near-matches',
+      (n) => ['a\u2013b\u00A0'.repeat(n / 4), `${'a-b '.repeat(Math.max(1, n / 16))}z`],
+    ],
   ])('stays linear with %s', (_shape, make) => {
     const small = make(5000);
     for (let size = 5000; size <= 320_000; size *= 2) {
