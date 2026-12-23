@@ -2142,8 +2142,8 @@ export class ArxivService {
       case 'absent':
         throw notFound(
           skipAr5iv
-            ? `No readable content for paper '${paperId}': arxiv.org/html has no render (ar5iv was skipped under confirmed_version), and arXiv served no PDF at ${paper.pdf_url}.`
-            : `No readable content for paper '${paperId}': neither arxiv.org/html nor ar5iv has an HTML render, and arXiv served no PDF at ${paper.pdf_url}.`,
+            ? `No readable content for version '${paperId}': arxiv.org/html has no render (ar5iv was skipped under confirmed_version), and arXiv served no PDF at ${paper.pdf_url}.`
+            : `No readable content for version '${paperId}': neither arxiv.org/html nor ar5iv has an HTML render, and arXiv served no PDF at ${paper.pdf_url}.`,
           { ...data, reason: 'content_unavailable' },
         );
       case 'unparseable':
@@ -2168,8 +2168,8 @@ export class ArxivService {
    * other than 403 and 429) from "a PDF with no text this tool can read" and
    * report the one that happened. A 429 is not an absent artifact — it is the
    * same throttle `fetchApi` classifies, so it is raised as `rate_limited` rather
-   * than collapsing into a `content_unavailable` that would tell the caller the
-   * paper has no full text. A 403 is arXiv refusing this server, so it is
+   * than collapsing into a `content_unavailable` that would tell the caller this
+   * version has no full text. A 403 is arXiv refusing this server, so it is
    * raised as `access_denied`, as `fetchApi` raises it (#124).
    *
    * A PDF the parser rejects (`data.reason` `pdf_text_extract_failed`: a damaged
@@ -2273,11 +2273,27 @@ export class ArxivService {
     const feed = parsed.feed;
     if (!feed) throw serializationError('Invalid arXiv API response: missing feed element');
 
-    return {
-      totalResults: Number(feed['opensearch:totalResults'] ?? 0),
-      startIndex: Number(feed['opensearch:startIndex'] ?? 0),
-      entries: (feed.entry ?? []).map((entry: RawAtomEntry) => this.parseEntry(entry)),
-    };
+    const totalResults = Number(unwrapXmlText(feed['opensearch:totalResults']) ?? 0);
+    const startIndex = Number(unwrapXmlText(feed['opensearch:startIndex']) ?? 0);
+    const entries = (feed.entry ?? []).map((entry: RawAtomEntry) => this.parseEntry(entry));
+
+    // arXiv intermittently returns HTTP 200 with a valid Atom feed holding no
+    // <entry> elements while totalResults > startIndex (#154). Treat it as a
+    // transient upstream failure so withRetry replays once and mirror fallbacks apply.
+    if (
+      entries.length === 0 &&
+      Number.isFinite(totalResults) &&
+      Number.isFinite(startIndex) &&
+      totalResults > startIndex
+    ) {
+      throw serviceUnavailable('arXiv API returned an empty page despite matching results.', {
+        retryable: true,
+        totalResults,
+        startIndex,
+      });
+    }
+
+    return { totalResults, startIndex, entries };
   }
 
   private parseEntry(entry: RawAtomEntry): PaperMetadata {
@@ -2321,6 +2337,13 @@ export class ArxivService {
       abstract_url: abstractUrl,
     };
   }
+}
+
+/** Text value of an Atom/OpenSearch element that may carry inline XML attributes (#154). */
+function unwrapXmlText(value: unknown): unknown {
+  return typeof value === 'object' && value !== null && '#text' in value
+    ? (value as { '#text': unknown })['#text']
+    : value;
 }
 
 // ---------------------------------------------------------------------------

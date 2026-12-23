@@ -222,9 +222,8 @@ describe('readUrlEncoding — typographic double quotes (issue #149)', () => {
     // Unclosed typographic opener stays as written.
     'ti:“unclosed',
     'ti:“unclosed AND cat:cs.CL',
-    // Excluded punctuation: double prime (U+2033), single curly quotes/apostrophes, doi: values.
+    // Excluded punctuation: double prime (U+2033), non-inter-letter single curly quotes, doi: values.
     'ti:27″ monitor',
-    'ti:Hinton’s',
     'ti:‘attention’',
     'doi:10.1016/S0370-2693%2898%2900377-3',
     'doi:10.1234/foo“bar”',
@@ -241,6 +240,83 @@ describe('readUrlEncoding — typographic double quotes (issue #149)', () => {
       expect(readUrlEncoding(echo)).toBe(echo);
     },
   );
+});
+
+describe('readUrlEncoding — NFC, f-ligatures, and inter-letter apostrophes (issue #155)', () => {
+  it.each([
+    // Inter-letter curly apostrophes: U+2019 (’), U+2018 (‘), U+02BC (ʼ), quoted and unquoted.
+    ['ti:Hinton’s', "ti:Hinton's"],
+    ['ti:d’alembert', "ti:d'alembert"],
+    ['ti:"d’alembert"', 'ti:"d\'alembert"'],
+    ['abs:"l’hôpital"', 'abs:"l\'hôpital"'],
+    ['ti:"Hawai‘i"', 'ti:"Hawai\'i"'],
+    ['ti:"dʼalembert"', 'ti:"d\'alembert"'],
+    ['au:O’Connor', "au:O'Connor"],
+    ['ti:"Newton’s method"', 'ti:"Newton\'s method"'],
+    ['ti:"d’alembert’s"', 'ti:"d\'alembert\'s"'],
+    ['ti:%22d’alembert+method%22', 'ti:"d\'alembert method"'],
+    // All 5 Latin f-ligatures U+FB00–U+FB04.
+    ['ti:ﬀ', 'ti:ff'],
+    ['ti:"ﬁnite elements"', 'ti:"finite elements"'],
+    ['ti:ﬂow', 'ti:flow'],
+    ['ti:oﬃce', 'ti:office'],
+    ['ti:baﬄe', 'ti:baffle'],
+    ['ti:ﬀ+AND+ti:ﬁ+AND+ti:ﬂ+AND+ti:ﬃ+AND+ti:ﬄ', 'ti:ff AND ti:fi AND ti:fl AND ti:ffi AND ti:ffl'],
+    // NFC composition (and NFC before inter-letter apostrophe check).
+    ['ti:"schro\u0308dinger operators"', 'ti:"schrödinger operators"'],
+    ['au:Poincare\u0301', 'au:Poincaré'],
+    ['ti:e\u0301’s', "ti:é's"],
+    // Combinations: URL-encoding + typographic double quotes + ligatures + curly apostrophe + NFD.
+    [
+      'cat:cs.CL+AND+ti:“ﬁnite d’alembert schro\u0308dinger”',
+      'cat:cs.CL AND ti:"finite d\'alembert schrödinger"',
+    ],
+    ['%28ti:%22ﬁnite+Hawai‘i%22+OR+au:O’Connor%29', '(ti:"finite Hawai\'i" OR au:O\'Connor)'],
+    // Outer typographic double quotes convert while inner single curly quotes stay untouched.
+    ['ti:“‘attention’”', 'ti:"‘attention’"'],
+  ])('reads %s as %s', (query, plain) => {
+    expect(readUrlEncoding(query)).toBe(plain);
+    // Strictly idempotent.
+    expect(readUrlEncoding(plain)).toBe(plain);
+  });
+
+  it.each([
+    // Non-inter-letter curly apostrophes and single quotes stay as written.
+    'ti:‘attention’',
+    'ti:27’',
+    'ti:27”',
+    'ti:a’ b',
+    'ti:’tis',
+    'ti:foo’',
+    'ti:’99',
+    'ti:O’2',
+    'ti:"27” monitor"',
+    'ti:a’’b',
+    'ti:"‘quoted’"',
+    // NFC only (NOT NFKC): preserve superscripts, subscripts, math/compatibility chars, and U+FB05/U+FB06.
+    'ti:x²',
+    'ti:H₂O',
+    'ti:½',
+    'ti:ﬅ',
+    'ti:ﬆ',
+    // No accent is added or stripped.
+    'ti:schrödinger',
+    'ti:schrodinger',
+  ])('leaves %j as written', (query) => {
+    expect(readUrlEncoding(query)).toBe(query);
+  });
+
+  it.each([
+    'ti:Hinton’s',
+    'ti:"Hawai‘i"',
+    'ti:"ﬁnite elements"',
+    'ti:"schro\u0308dinger operators"',
+    'ti:‘attention’',
+    'ti:27’',
+  ])('reads the echo of %s beside a filter as it stands', (query) => {
+    const echo = `(${readUrlEncoding(query)}) AND cat:cs.LG`;
+    expect(readUrlEncoding(echo)).toBe(echo);
+  });
 });
 
 // The bounds are thread CPU, so no wall-clock timeout applies.
@@ -298,6 +374,16 @@ describe('readUrlEncoding — linear on caller-sized input (issue #144)', { time
       (n) => `"${'a '.repeat(n / 2)}”`,
     ],
     ['a long line of typographic quotes ending in a break', (n) => `${'“x '.repeat(n / 3)}\ny`],
+    // Issue #155 worst-case NFC, f-ligature, and curly apostrophe shapes.
+    ['repeated inter-letter curly apostrophes', (n) => 'a’'.repeat(n / 2)],
+    ['one long run of curly apostrophes', (n) => '’'.repeat(n)],
+    ['one long run of f-ligatures', (n) => 'ﬁ'.repeat(n)],
+    ['repeated NFD decomposed accented letters', (n) => 'o\u0308'.repeat(n / 2)],
+    [
+      'a long line of ligatures, NFD accents, and curly apostrophes ending in a break',
+      (n) => `${'ﬁo\u0308a’b '.repeat(n / 7)}\ny`,
+    ],
+    ['breaks throughout with curly apostrophes and ligatures', (n) => 'a’b\r\nﬁ\r\n'.repeat(n / 8)],
   ])('stays linear for %s from 5k to 320k characters', (_shape, build) => {
     for (let size = 5_000; size < 320_000; size *= 2) {
       // Each size meets its bound before the next runs.

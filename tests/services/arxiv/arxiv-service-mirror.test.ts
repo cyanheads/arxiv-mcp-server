@@ -6363,4 +6363,215 @@ describe('ArxivService — mirror integration', () => {
       });
     });
   });
+
+  // -------------------------------------------------------------------------
+  // Issue #154: empty Atom page with totalResults > startIndex triggers existing
+  // ServiceUnavailable mirror fallbacks across all four surfaces.
+  // -------------------------------------------------------------------------
+
+  describe('empty Atom page with totalResults > startIndex — mirror fallbacks (#154)', () => {
+    const emptyPage = (total = 1234, start = 0): Response =>
+      atomResponse(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <opensearch:totalResults>${total}</opensearch:totalResults>
+  <opensearch:startIndex>${start}</opensearch:startIndex>
+</feed>`);
+
+    it('falls back to mirror with mirror_fallback: true on recency bypass when mirror has matches', async () => {
+      configOverrides.mirrorRecentDaysLive = 2;
+      mockFetch.mockResolvedValueOnce(emptyPage(1234, 0)).mockResolvedValueOnce(emptyPage(1234, 0));
+      initArxivService();
+
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'transformers',
+        max_results: 5,
+        sort_by: 'submitted',
+        sort_order: 'descending',
+      });
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      const output = arxivSearchPapers.output.parse(result.structuredContent);
+      expect(output.papers.map((p) => p.id)).toEqual(['2401.10001v1']);
+      expect(result.structuredContent).toMatchObject({
+        metadataSource: 'mirror',
+        mirrorFallback: true,
+      });
+      expect(textOf(result)).toContain('arXiv:2401.10001v1');
+    }, 30_000);
+
+    it('rethrows ServiceUnavailable on recency bypass when mirror has 0 matches', async () => {
+      configOverrides.mirrorRecentDaysLive = 2;
+      mockFetch.mockResolvedValueOnce(emptyPage(1234, 0)).mockResolvedValueOnce(emptyPage(1234, 0));
+      initArxivService();
+
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'quasicrystal',
+        max_results: 5,
+        sort_by: 'submitted',
+        sort_order: 'descending',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      const error = (
+        result.structuredContent as {
+          error: { code: number; message: string; data?: Record<string, unknown> };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({ retryable: true, totalResults: 1234, startIndex: 0 });
+      expect(textOf(result)).not.toContain('No papers found');
+    }, 30_000);
+
+    it('preserves mirror papers and marks missing IDs live_lookup_failed in arxiv_get_metadata', async () => {
+      mockFetch.mockResolvedValueOnce(emptyPage(1, 0)).mockResolvedValueOnce(emptyPage(1, 0));
+      initArxivService();
+
+      const result = await runToolContract(arxivGetMetadata, {
+        paper_ids: ['2401.10001', '2402.99999'],
+      });
+
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      const output = arxivGetMetadata.output.parse(result.structuredContent);
+      expect(output.papers.map((p) => p.id)).toEqual(['2401.10001v1']);
+      expect(output.not_found).toEqual([
+        {
+          id: '2402.99999',
+          reason: 'live_lookup_failed',
+          detail: expect.stringContaining('empty page despite matching results'),
+        },
+      ]);
+      expect(textOf(result)).toContain('live_lookup_failed');
+    }, 30_000);
+
+    it('fails ServiceUnavailable before OAI calls when 0 mirror hits and include_versions: true', async () => {
+      mockFetch.mockResolvedValueOnce(emptyPage(1, 0)).mockResolvedValueOnce(emptyPage(1, 0));
+      initArxivService();
+
+      const result = await runToolContract(arxivGetMetadata, {
+        paper_ids: ['2402.99999'],
+        include_versions: true,
+      });
+
+      expect(result.isError).toBe(true);
+      const error = (
+        result.structuredContent as {
+          error: { code: number; data?: Record<string, unknown> };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({ retryable: true, totalResults: 1, startIndex: 0 });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      for (const [request] of mockFetch.mock.calls) {
+        expect(new URL(String(request)).hostname).toBe('export.arxiv.org');
+      }
+    }, 30_000);
+
+    it('falls back to mirror with mirror_fallback: true in readContent() for unversioned reads and fails version_unavailable on mismatched pins', async () => {
+      mockFetch.mockImplementation(async (request) => {
+        const { hostname } = new URL(String(request));
+        if (hostname === 'export.arxiv.org') return emptyPage(1, 0);
+        if (hostname === 'arxiv.org') {
+          return new Response(
+            '<html><head></head><body><article>Body text.</article></body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          );
+        }
+        throw new Error(`Unexpected request: ${request}`);
+      });
+
+      const unversioned = await service.readContent('2401.10002', {}, createMockContext());
+      expect(unversioned).toMatchObject({
+        paper_id: '2401.10002v3',
+        metadata_source: 'mirror',
+        mirror_fallback: true,
+      });
+      expect(
+        mockFetch.mock.calls.filter(([u]) => new URL(String(u)).hostname === 'export.arxiv.org'),
+      ).toHaveLength(2);
+
+      mockFetch.mockClear();
+      await expect(
+        service.readContent('2401.10002v1', {}, createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'version_unavailable', paperId: '2401.10002v1', mirrorVersion: '3' },
+      });
+      expect(
+        mockFetch.mock.calls.filter(([u]) => new URL(String(u)).hostname === 'export.arxiv.org'),
+      ).toHaveLength(2);
+      expect(
+        mockFetch.mock.calls.filter(([u]) => new URL(String(u)).hostname === 'arxiv.org'),
+      ).toHaveLength(0);
+    }, 30_000);
+
+    it('fails arxiv://paper/{paperId} with ServiceUnavailable when paper is absent from mirror', async () => {
+      mockFetch.mockResolvedValueOnce(emptyPage(1, 0)).mockResolvedValueOnce(emptyPage(1, 0));
+      initArxivService();
+      const ctx = createMockContext({ errors: paperResource.errors! }) as Parameters<
+        typeof paperResource.handler
+      >[1];
+
+      await expect(paperResource.handler({ paperId: '2402.99999' }, ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { retryable: true, totalResults: 1, startIndex: 0 },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    }, 30_000);
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #155: NFC, f-ligatures, and inter-letter curly apostrophes on mirror
+  // -------------------------------------------------------------------------
+
+  describe('Unicode typography normalization on mirror search (#155)', () => {
+    beforeEach(async () => {
+      resetStore();
+      const store = await MirrorStore.open(configOverrides.mirrorPath);
+      store.applyBatch(
+        [
+          mkRecord({
+            paper_id: '2401.20001',
+            title: "Finite Elements for Schrödinger Operators in d'Alembert's Hawai'i",
+            authors: 'Erwin Schrödinger',
+            abstract: "Uses finite elements for l'hôpital and d'alembert.",
+            categories: 'math.AP',
+          }),
+        ],
+        [],
+      );
+      store.close();
+      service = new ArxivService({ mirrorSearcher: searchInThread });
+    });
+
+    it.each([
+      ['ti:"ﬁnite elements"', 'ti:"finite elements"'],
+      ['ti:"schro\u0308dinger operators"', 'ti:"schrödinger operators"'],
+      ['ti:"d’alembert"', 'ti:"d\'alembert"'],
+      ['ti:"Hawai‘i"', 'ti:"Hawai\'i"'],
+      ['ti:"dʼalembert"', 'ti:"d\'alembert"'],
+      ['au:Schro\u0308dinger', 'au:Schrödinger'],
+    ])(
+      'normalizes %s to %s and matches on the mirror without calling live',
+      async (query, expectedEffective) => {
+        const result = await service.search(query, {}, createMockContext());
+
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(result.metadata_source).toBe('mirror');
+        expect(result.effective_query).toBe(expectedEffective);
+        expect(result.papers.map((p) => p.id)).toEqual(['2401.20001v1']);
+      },
+    );
+
+    it('neither adds nor strips accents in effective_query', async () => {
+      const accented = await service.search('ti:schrödinger', {}, createMockContext());
+      const unaccented = await service.search('ti:schrodinger', {}, createMockContext());
+
+      expect(accented.effective_query).toBe('ti:schrödinger');
+      expect(unaccented.effective_query).toBe('ti:schrodinger');
+    });
+  });
 });

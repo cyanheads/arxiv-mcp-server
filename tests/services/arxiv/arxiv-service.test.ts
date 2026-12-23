@@ -1231,13 +1231,18 @@ describe('ArxivService.search', () => {
     });
   });
 
-  // Issue #149: typographic double quotes read as straight quotes before arXiv sees them.
-  describe('typographic double quotes in search queries (#149)', () => {
+  // Issues #149, #155: typographic double quotes, inter-letter curly apostrophes,
+  // f-ligatures, and decomposed accents normalize before arXiv sees them.
+  describe('typographic quotes and Unicode normalization in search queries (#149, #155)', () => {
     it.each([
       ['ti:\u201Cattention is all you need\u201D', 'ti:"attention is all you need"'],
       ['au:\u201Cgeoffrey hinton\u201D AND cat:cs.LG', 'au:"geoffrey hinton" AND cat:cs.LG'],
       ['ti:\u00ABattention is all you need\u00BB', 'ti:"attention is all you need"'],
-    ])('sends %s to arXiv with straight ASCII quotes', async (query, plain) => {
+      ['ti:Hinton\u2019s', "ti:Hinton's"],
+      ['ti:"Hawai\u2018i"', 'ti:"Hawai\'i"'],
+      ['ti:"\uFB01nite elements"', 'ti:"finite elements"'],
+      ['ti:"schro\u0308dinger"', 'ti:"schr\u00F6dinger"'],
+    ])('sends %s to arXiv normalized as %s', async (query, plain) => {
       mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
       const result = await getArxivService().search(query, {}, createMockContext());
       const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
@@ -1245,16 +1250,18 @@ describe('ArxivService.search', () => {
       expect(result.effective_query).toBe(plain);
     });
 
-    it.each(['ti:"27\u201D monitor"', 'ti:Hinton\u2019s', 'ti:27\u201D AND cat:cs.CL'])(
-      'preserves %s as written',
-      async (query) => {
-        mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
-        const result = await getArxivService().search(query, {}, createMockContext());
-        const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
-        expect(url.searchParams.get('search_query')).toBe(query);
-        expect(result.effective_query).toBe(query);
-      },
-    );
+    it.each([
+      'ti:"27\u201D monitor"',
+      'ti:\u2018attention\u2019',
+      'ti:27\u2019',
+      'ti:27\u201D AND cat:cs.CL',
+    ])('preserves %s as written', async (query) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_EMPTY));
+      const result = await getArxivService().search(query, {}, createMockContext());
+      const url = new URL(String(mockFetch.mock.calls[0]?.[0]));
+      expect(url.searchParams.get('search_query')).toBe(query);
+      expect(result.effective_query).toBe(query);
+    });
   });
 
   // Issue #140: arXiv answers HTTP 500 to a term that starts with a wildcard.

@@ -1,8 +1,8 @@
 /**
  * @fileoverview Reads a search query written URL-encoded, as arXiv's API manual
- * writes its query examples, or with typographic double quotes as the plain
- * query it stands for. Runs before any other reader of the query, on both
- * paths. See issues #144, #149.
+ * writes its query examples, or with typographic punctuation, decomposed
+ * accents, or Latin f-ligatures as the plain query it stands for. Runs before
+ * any other reader of the query, on both paths. See issues #144, #149, #155.
  * @module services/arxiv/mirror/url-encoding
  */
 
@@ -39,10 +39,55 @@ const readPhrase = (text: string): string =>
   text.replaceAll('+', ' ').replaceAll('%28', '(').replaceAll('%29', ')');
 
 /**
+ * Latin f-ligatures expanded to ASCII letters before scanning (#155).
+ * Scoped to U+FB00–U+FB04; U+FB05 (`ﬅ`) and U+FB06 (`ﬆ`) stay untouched.
+ */
+const F_LIGATURES: ReadonlyMap<string, string> = new Map([
+  ['\uFB00', 'ff'],
+  ['\uFB01', 'fi'],
+  ['\uFB02', 'fl'],
+  ['\uFB03', 'ffi'],
+  ['\uFB04', 'ffl'],
+]);
+
+const F_LIGATURE_PATTERN = /[\uFB00-\uFB04]/g;
+
+/**
+ * Curly apostrophes (`’` U+2019, `‘` U+2018) and modifier letter apostrophe
+ * (`ʼ` U+02BC) between two Unicode letters, rewritten to ASCII `'` (#155).
+ * Fixed-width lookaround keeps matching linear on any input.
+ */
+const INTER_LETTER_APOSTROPHE = /(?<=\p{L})[\u2018\u2019\u02BC](?=\p{L})/gu;
+
+/** Whether `text` holds any code unit outside ASCII. */
+function hasNonAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Linear, idempotent pre-scan normalization (#155):
+ * 1. NFC composition (not NFKC, preserving superscripts, subscripts, and math symbols)
+ *    so decomposed accents compose before the inter-letter apostrophe check and before
+ *    mirror tokenization/author folding.
+ * 2. Expand Latin f-ligatures U+FB00–U+FB04 to ASCII letters.
+ * 3. Replace inter-letter `‘`, `’`, and `ʼ` with ASCII `'`.
+ */
+function normalizeQueryTypography(query: string): string {
+  if (!hasNonAscii(query)) return query;
+  return query
+    .normalize('NFC')
+    .replace(F_LIGATURE_PATTERN, (ch) => F_LIGATURES.get(ch) ?? ch)
+    .replace(INTER_LETTER_APOSTROPHE, "'");
+}
+
+/**
  * Typographic double-quote delimiters read as ASCII `"` at phrase boundaries
  * (#149): `“` (U+201C), `”` (U+201D), `„` (U+201E), `‟` (U+201F), `«` (U+00AB),
  * `»` (U+00BB), `＂` (U+FF02), `〝` (U+301D), `〞` (U+301E), `〟` (U+301F).
- * Single curly quotes (`‘ ’ '`) and double prime (`″` U+2033) are excluded.
+ * Double prime (`″` U+2033) and non-inter-letter single quotes are excluded.
  */
 const TYPOGRAPHIC_QUOTE: ReadonlySet<string> = new Set(
   '\u201C\u201D\u201E\u201F\u00AB\u00BB\uFF02\u301D\u301E\u301F',
@@ -80,10 +125,18 @@ function findTypographicQuote(text: string, from: number, allowStraight: boolean
  *   straight `"` closes at the next typographic quote when it opens a phrase;
  *   balanced straight `"…"` phrases stay verbatim.
  *
- * A phrase already in balanced straight quotes is kept as written. One scan,
- * linear in the query's length.
+ * - Before scanning (#155): compose to NFC (not NFKC), expand Latin f-ligatures
+ *   (`ﬀ ﬁ ﬂ ﬃ ﬄ`, U+FB00–U+FB04) to ASCII letters, and replace inter-letter
+ *   curly/modifier apostrophes (`‘` U+2018, `’` U+2019, `ʼ` U+02BC between two
+ *   `\p{L}` letters) with ASCII `'` (inside quoted phrases too). Non-inter-letter
+ *   single quotes/apostrophes (`ti:‘attention’`, `ti:27’`, `ti:a’ b`, `ti:’tis`)
+ *   and accents stay as written.
+ *
+ * A phrase already in balanced straight quotes keeps its URL-encoding and double
+ * quotes as written. Linear in the query's length.
  */
-export function readUrlEncoding(query: string): string {
+export function readUrlEncoding(rawQuery: string): string {
+  const query = normalizeQueryTypography(rawQuery);
   /** Whether a term, or the value of a prefix, starts at `i`, or `i` is inside a word. */
   let at = 'term' as 'term' | 'value' | 'word';
   /** Whether the current word has passed its first `:`, the only one that can end a prefix. */

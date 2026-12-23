@@ -5,12 +5,17 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { Worker } from 'node:worker_threads';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { pdfParser } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { paperResource } from '@/mcp-server/resources/definitions/paper.resource.js';
+import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
 import { arxivReadPaper } from '@/mcp-server/tools/definitions/arxiv-read-paper.tool.js';
+import { arxivSearchPapers } from '@/mcp-server/tools/definitions/arxiv-search-papers.tool.js';
 import { getArxivService, initArxivService } from '@/services/arxiv/arxiv-service.js';
 import { extractInThread } from '@/services/arxiv/pdf-text.js';
 
@@ -60,6 +65,7 @@ const testConfig = vi.hoisted(() => ({
 
 vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => testConfig }));
 
+const originalFetch = globalThis.fetch;
 const mockFetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 vi.stubGlobal('fetch', mockFetch);
 
@@ -1681,4 +1687,337 @@ describe('arxiv_read_paper — a PDF the parser cannot read (#81)', () => {
     expect(text).not.toContain(contract?.recovery ?? '<missing>');
     expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'pdf', 'html', 'ar5iv', 'pdf']);
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// Empty Atom page with totalResults > startIndex (#154)
+// ---------------------------------------------------------------------------
+
+describe('ArxivService — empty Atom page with totalResults > startIndex (#154)', () => {
+  const EMPTY_PAGE_SENTINEL = 'upstream-empty-page-sentinel-body';
+
+  function emptyFeed(total: string, start?: string, attrs = ''): string {
+    const startTag =
+      start === undefined ? '' : `<opensearch:startIndex${attrs}>${start}</opensearch:startIndex>`;
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <title>${EMPTY_PAGE_SENTINEL}</title>
+  <opensearch:totalResults${attrs}>${total}</opensearch:totalResults>
+  ${startTag}
+</feed>`;
+  }
+
+  /** Captured live genuine miss for `id_list=2401.99999&max_results=1` (issue #154). */
+  const CAPTURED_ID_LIST_MISS = `<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/h2eHmZJ4CmsSSgbsJH226aa04io</id>
+  <title>arXiv Query: search_query=&amp;id_list=2401.99999&amp;start=0&amp;max_results=1</title>
+  <updated>2026-12-23T03:12:53Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=&amp;start=0&amp;max_results=1&amp;id_list=2401.99999" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>1</opensearch:itemsPerPage>
+  <opensearch:totalResults>0</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+</feed>`;
+
+  it('retries search() once and fails ServiceUnavailable with retryable: true and no XML body on persistent empty page', async () => {
+    const body = emptyFeed('1234', '0');
+    mockFetch.mockResolvedValueOnce(atomResponse(body)).mockResolvedValueOnce(atomResponse(body));
+
+    const failure = await failureOf(
+      getArxivService().search('ti:transformer', { maxResults: 5 }, createMockContext()),
+    );
+
+    expect(failure).toBeInstanceOf(McpError);
+    const error = failure as McpError;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toContain('empty page despite matching results');
+    expect(error.data).toMatchObject({
+      retryable: true,
+      totalResults: 1234,
+      startIndex: 0,
+    });
+    expect(error.data).not.toHaveProperty('body');
+    expect(JSON.stringify(error.data)).not.toContain(EMPTY_PAGE_SENTINEL);
+    expect(error.message).not.toContain(EMPTY_PAGE_SENTINEL);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('recovers search() on retry when the second attempt returns entries', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(emptyFeed('1234', '0')))
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+
+    const result = await getArxivService().search(
+      'ti:transformer',
+      { maxResults: 5 },
+      createMockContext(),
+    );
+
+    expect(result.papers).toHaveLength(1);
+    expect(result.papers[0]?.id).toBe('2401.12345v1');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('reports persistent empty page as ServiceUnavailable on both surfaces of arxiv_search_papers, never "No papers found"', async () => {
+    const body = emptyFeed('1234', '0');
+    mockFetch.mockResolvedValueOnce(atomResponse(body)).mockResolvedValueOnce(atomResponse(body));
+
+    const result = await runToolContract(arxivSearchPapers, {
+      query: 'ti:transformer',
+      max_results: 5,
+    });
+
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as {
+        error: { code: number; message: string; data?: Record<string, unknown> };
+      }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({ retryable: true, totalResults: 1234, startIndex: 0 });
+    expect(JSON.stringify(error)).not.toContain(EMPTY_PAGE_SENTINEL);
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain('empty page despite matching results');
+    expect(text).not.toContain('No papers found');
+    expect(text).not.toContain(EMPTY_PAGE_SENTINEL);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('triggers the empty-page guard when opensearch:totalResults carries inline XML attributes', async () => {
+    const body = emptyFeed(
+      '320665',
+      '0',
+      ' xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"',
+    );
+    mockFetch.mockResolvedValueOnce(atomResponse(body)).mockResolvedValueOnce(atomResponse(body));
+
+    const failure = await failureOf(
+      getArxivService().search('ti:transformer', { maxResults: 5 }, createMockContext()),
+    );
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: true, totalResults: 320665, startIndex: 0 },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('retries getPapers() and arxiv_get_metadata once and fails ServiceUnavailable, never not_in_arxiv', async () => {
+    const body = emptyFeed('1', '0');
+    mockFetch.mockResolvedValueOnce(atomResponse(body)).mockResolvedValueOnce(atomResponse(body));
+
+    const result = await runToolContract(arxivGetMetadata, { paper_ids: ['2401.12345'] });
+
+    expect(result.isError).toBe(true);
+    const error = (
+      result.structuredContent as {
+        error: { code: number; message: string; data?: Record<string, unknown> };
+      }
+    ).error;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({ retryable: true, totalResults: 1, startIndex: 0 });
+    expect(JSON.stringify(error)).not.toContain(EMPTY_PAGE_SENTINEL);
+    const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).not.toContain('not_in_arxiv');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('recovers getPapers() on retry when the second attempt returns entries', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(emptyFeed('1', '0')))
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+
+    const result = await getArxivService().getPapers(['2401.12345'], createMockContext());
+
+    expect(result.papers.map((p) => p.id)).toEqual(['2401.12345v1']);
+    expect(result.not_found).toBeUndefined();
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('fails getPapersWithVersions() before any OAI-PMH request on persistent empty page', async () => {
+    const body = emptyFeed('1', '0');
+    mockFetch.mockResolvedValueOnce(atomResponse(body)).mockResolvedValueOnce(atomResponse(body));
+
+    const failure = await failureOf(
+      getArxivService().getPapersWithVersions(['2401.12345'], createMockContext()),
+    );
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: true, totalResults: 1, startIndex: 0 },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    for (const [request] of mockFetch.mock.calls) {
+      expect(new URL(String(request)).hostname).toBe('export.arxiv.org');
+    }
+  }, 30_000);
+
+  it('caps requests at 2 when an old-style pin lookup hits 500 then an empty page on unversioned retry', async () => {
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response('<feed/>', {
+          status: 500,
+          headers: { 'content-type': 'application/atom+xml; charset=UTF-8' },
+        }),
+      )
+      .mockResolvedValueOnce(atomResponse(emptyFeed('1', '0')));
+
+    const failure = await failureOf(
+      getArxivService().getPapers(['hep-th/9901001v1'], createMockContext()),
+    );
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: true, totalResults: 1, startIndex: 0 },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('fails readContent() and arxiv://paper/{paperId} with ServiceUnavailable after 1 retry on persistent empty page', async () => {
+    const body = emptyFeed('1', '0');
+    mockFetch.mockImplementation(async () => atomResponse(body));
+
+    const readResult = await runToolContract(arxivReadPaper, { paper_id: '2401.12345' });
+    expect(readResult.isError).toBe(true);
+    expect(
+      (
+        readResult.structuredContent as {
+          error: { code: number; data?: Record<string, unknown> };
+        }
+      ).error,
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: true, totalResults: 1, startIndex: 0 },
+    });
+    expect(requestedHosts()).toEqual(['api', 'api']);
+
+    mockFetch.mockClear();
+    const ctx = createMockContext({ errors: paperResource.errors! }) as Parameters<
+      typeof paperResource.handler
+    >[1];
+    await expect(paperResource.handler({ paperId: '2401.12345' }, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: true, totalResults: 1, startIndex: 0 },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 30_000);
+
+  it('reproduces and fails ServiceUnavailable over a real loopback HTTP stub', async () => {
+    let requests = 0;
+    const server = createServer((req, res) => {
+      requests += 1;
+      const start = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('start') ?? '0';
+      res.writeHead(200, { 'content-type': 'application/atom+xml; charset=UTF-8' });
+      res.end(emptyFeed('1234', start));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const savedBaseUrl = testConfig.apiBaseUrl;
+    try {
+      const { port } = server.address() as AddressInfo;
+      testConfig.apiBaseUrl = `http://127.0.0.1:${port}/api`;
+      mockFetch.mockImplementation((url, init) => originalFetch(url, init));
+
+      const searchFailure = await failureOf(
+        getArxivService().search('ti:transformer', { maxResults: 5 }, createMockContext()),
+      );
+      expect(searchFailure).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { retryable: true, totalResults: 1234, startIndex: 0 },
+      });
+      expect(requests).toBe(2);
+
+      const lookupFailure = await failureOf(
+        getArxivService().getPapers(['1706.03762'], createMockContext()),
+      );
+      expect(lookupFailure).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { retryable: true, totalResults: 1234, startIndex: 0 },
+      });
+      expect(requests).toBe(4);
+    } finally {
+      testConfig.apiBaseUrl = savedBaseUrl;
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  }, 30_000);
+
+  // Non-triggering boundaries — must stay unchanged before and after the fix.
+  it('keeps a genuine miss (captured id-list-miss.xml, totalResults=0) as a normal miss in 1 request', async () => {
+    mockFetch.mockResolvedValueOnce(atomResponse(CAPTURED_ID_LIST_MISS));
+    const lookup = await getArxivService().getPapers(['2401.99999'], createMockContext());
+    expect(lookup.papers).toEqual([]);
+    expect(lookup.not_found).toEqual([{ id: '2401.99999', reason: 'not_in_arxiv' }]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    mockFetch.mockClear();
+    mockFetch.mockResolvedValueOnce(atomResponse(CAPTURED_ID_LIST_MISS));
+    const search = await getArxivService().search('all:xyzzy_no_match', {}, createMockContext());
+    expect(search.papers).toEqual([]);
+    expect(search.total_results).toBe(0);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['equal to totalResults', '5', '5'],
+    ['greater than totalResults', '5', '10'],
+  ])(
+    'keeps a page past end (startIndex %s) as an empty page with offset notice in 1 request',
+    async (_label, total, start) => {
+      mockFetch.mockResolvedValueOnce(atomResponse(emptyFeed(total, start)));
+
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'ti:transformer',
+        start: Number(start),
+        max_results: 5,
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ papers: [] });
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(text).toContain(`Offset ${start} exceeds total results (${total})`);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps a partial id_list (entries.length > 0 with totalResults > entries.length) as a partial result', async () => {
+    const partialFeed = ATOM_SINGLE.replace(
+      '<opensearch:totalResults>1</opensearch:totalResults>',
+      '<opensearch:totalResults>2</opensearch:totalResults>',
+    );
+    mockFetch.mockResolvedValueOnce(atomResponse(partialFeed));
+
+    const result = await getArxivService().getPapers(
+      ['2401.12345', '2401.99999'],
+      createMockContext(),
+    );
+
+    expect(result.papers.map((p) => p.id)).toEqual(['2401.12345v1']);
+    expect(result.not_found).toEqual([{ id: '2401.99999', reason: 'not_in_arxiv' }]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      'missing totalResults and startIndex',
+      '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>',
+    ],
+    ['unparseable totalResults', emptyFeed('not-a-number', '0')],
+    ['unparseable startIndex', emptyFeed('1234', 'not-a-number')],
+    [
+      'attribute-only empty totalResults',
+      '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"><opensearch:totalResults xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"/><opensearch:startIndex>0</opensearch:startIndex></feed>',
+    ],
+  ])('leaves a feed with %s unchanged in 1 request', async (_label, xml) => {
+    mockFetch.mockResolvedValueOnce(atomResponse(xml));
+
+    const result = await getArxivService().search('all:test', {}, createMockContext());
+
+    expect(result.papers).toEqual([]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
 });
