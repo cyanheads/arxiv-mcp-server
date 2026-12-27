@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: arxiv-mcp-server
-abstract: "Model Context Protocol (MCP) server for the arXiv preprint repository, providing paper search with field prefixes and boolean operators, metadata retrieval, full-text reading via arXiv HTML, ar5iv, or the PDF, and category taxonomy browsing."
+abstract: "Model Context Protocol (MCP) server for the arXiv preprint repository, providing paper search with field prefixes and boolean operators, metadata retrieval, full-text reading via arXiv HTML, ar5iv, or the PDF, category taxonomy browsing, PDF saving, and full-text search, citation lists, and published versions through OpenAlex."
 type: software
 authors:
   - family-names: Hand

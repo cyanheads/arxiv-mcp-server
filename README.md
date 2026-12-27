@@ -73,7 +73,7 @@ Six tools are listed by default. `arxiv_save_paper` makes seven once the server 
 - Searches titles, abstracts, and body text through OpenAlex, best match first; each paper's metadata then comes from arXiv, in the same shape as `arxiv_search_papers`
 - Side-by-side words must all appear and match as spelled, not by stem (`healp*` finds every ending). Quoted phrases, `AND` / `OR` / `NOT` (uppercase), and parentheses work; arXiv field prefixes don't. A name joined by punctuation (`ModelNet40-C`) is searched as a phrase, and a `notice` says when OpenAlex dropped symbols (`C++` is searched as `C`), searched `-word`, `!word`, `or`, or `not` as a plain word, or read the `?` after a one-word query as a wildcard. A topic phrase can also match papers OpenAlex tagged with that topic
 - Up to 100 papers per call (`max_results`, default 10), paged with `start` through the first 10,000. OpenAlex's index leaves out withdrawn and retracted papers and can lack the newest ones
-- A paper arXiv could not supply stays in `not_found` with its title and the reason; an arXiv failure never fails the search
+- A paper arXiv could not supply stays in `not_found` with its title and the reason, so an arXiv outage or a rejected lookup doesn't fail the search
 - Fails `invalid_query` or one of the four [OpenAlex errors](#openalex)
 
 ---

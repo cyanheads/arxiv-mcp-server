@@ -270,7 +270,7 @@ z.object({
 
 **Decision — paging counts the works OpenAlex found.** `start`, `shown`, and the next `start` in `notice` count OpenAlex's works, so a page arXiv answered only in part, or one with a repeat or a work with no readable arXiv ID left out, still says where the next one starts. OpenAlex serves whole pages only, so `fetchWorksWindow` picks the one or two pages that cover `start` … `start + max_results - 1`. At most 100 papers per call, the largest page OpenAlex says to build on.
 
-**Decision — an arXiv failure costs no hit.** `getFoundPapers` puts every ID arXiv left unanswered, all of them included, in `not_found` as `live_lookup_failed`, with the title OpenAlex has: which papers match is already an answer, and one the daily OpenAlex budget paid for. That holds for an outage and for a lookup arXiv rejects; only a cancelled call fails. The `notice` sends those IDs to `arxiv_get_metadata`, since the same call again would spend the budget twice. OpenAlex may take the whole call deadline, leaving arXiv none, with the same result.
+**Decision — an arXiv failure costs no hit.** `getFoundPapers` puts every ID arXiv left unanswered, all of them included, in `not_found` as `live_lookup_failed`, with the title OpenAlex has: which papers match is already an answer, and one the daily OpenAlex budget paid for. That holds for an outage and for a lookup arXiv rejects; a cancelled call still fails. The `notice` sends those IDs to `arxiv_get_metadata`, since the same call again would spend the budget twice. OpenAlex may take the whole call deadline, leaving arXiv none, with the same result.
 
 **Error modes:**
 
@@ -727,7 +727,7 @@ class ArxivService {
   // API methods — Atom XML
   search(query: string, options: SearchOptions, ctx: Context): Promise<SearchResult>
   getPapers(ids: string[], ctx: Context, deadline?: CallDeadline): Promise<PaperLookupResult>
-  getFoundPapers(ids: string[], ctx: Context, deadline: CallDeadline): Promise<PaperLookupResult>  // any arXiv failure leaves not_found; only a cancelled call fails
+  getFoundPapers(ids: string[], ctx: Context, deadline: CallDeadline): Promise<PaperLookupResult>  // an outage or a rejected lookup leaves not_found; a cancelled call fails
   getPapersWithVersions(ids: string[], ctx: Context): Promise<PaperLookupResult>  // + dated versions, via OAI-PMH
 
   // Content methods — full-text fetch, cleaning, passage search and outline; PDF save
