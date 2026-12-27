@@ -1299,10 +1299,10 @@ export class ArxivService {
   }
 
   /**
-   * {@link getPapers} for papers another source found (#163, #164). No arXiv
-   * failure costs the caller a hit, an outage or a lookup it rejects: every ID
-   * left unanswered, all of them included, is in `not_found` as
-   * `live_lookup_failed`. Only a cancelled call fails.
+   * {@link getPapers} for papers another source found (#163, #164). Neither an
+   * arXiv outage nor a lookup it rejects costs the caller a hit: every ID left
+   * unanswered, all of them included, is in `not_found` as `live_lookup_failed`.
+   * A cancelled call fails, and so does an answer that cannot be parsed.
    */
   async getFoundPapers(
     ids: string[],
@@ -1401,8 +1401,8 @@ export class ArxivService {
    * The lookup behind {@link getPapers}: the mirror's rows when it is ready, the
    * live API for the rest, every live request and wait on `deadline`.
    * `liveFailure` is the failure that left IDs as `live_lookup_failed`: an outage
-   * for some of a mirror-served batch, or with `keepsEveryId` any arXiv failure for
-   * any of them (#67, #163).
+   * for some of a mirror-served batch, or with `keepsEveryId` any `McpError` for any
+   * of them (#67, #163).
    */
   private async lookUpPapers(
     ids: string[],
