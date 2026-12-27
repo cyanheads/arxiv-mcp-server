@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [1.10.0](changelog/1.10.x/1.10.0.md) — 2026-12-27
+
+Adds full-text search, citation lists, and saving PDFs, plus published journal versions in arxiv_get_metadata. find no longer matches ≠ as =, and a paper page that arrives cut off is requested again instead of being returned as the whole paper.
+
 ## [1.9.4](changelog/1.9.x/1.9.4.md) — 2026-12-22
 
 arxiv_get_metadata adds license and report_no to version_history, arxiv_read_paper folds passage matching and version-scopes content_unavailable, and search retries empty Atom pages and normalizes query typography.

@@ -1,6 +1,6 @@
 # arxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 19:05:02
+Generated on: 2026-12-27 20:09:42
 
 ```text
 arxiv-mcp-server/
@@ -25,6 +25,7 @@ arxiv-mcp-server/
 │   └── settings.json
 ├── changelog/
 │   ├── 0.1.x/
+│   ├── 1.10.x/
 │   ├── 1.2.x/
 │   ├── 1.3.x/
 │   ├── 1.4.x/
@@ -148,7 +149,6 @@ arxiv-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   ├── tree.ts
@@ -158,6 +158,7 @@ arxiv-mcp-server/
 │       └── SKILL.md
 ├── src/
 │   ├── config/
+│   │   ├── import-time-switches.ts
 │   │   └── server-config.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
@@ -168,39 +169,54 @@ arxiv-mcp-server/
 │   │   │       ├── index.ts
 │   │   │       └── paper.resource.ts
 │   │   └── tools/
-│   │       └── definitions/
-│   │           ├── arxiv-get-metadata.tool.ts
-│   │           ├── arxiv-list-categories.tool.ts
-│   │           ├── arxiv-read-paper.tool.ts
-│   │           ├── arxiv-search-papers.tool.ts
-│   │           └── index.ts
+│   │       ├── definitions/
+│   │       │   ├── arxiv-get-citations.tool.ts
+│   │       │   ├── arxiv-get-metadata.tool.ts
+│   │       │   ├── arxiv-list-categories.tool.ts
+│   │       │   ├── arxiv-read-paper.tool.ts
+│   │       │   ├── arxiv-save-paper.tool.ts
+│   │       │   ├── arxiv-search-full-text.tool.ts
+│   │       │   ├── arxiv-search-papers.tool.ts
+│   │       │   └── index.ts
+│   │       ├── found-papers.ts
+│   │       └── max-results.ts
 │   ├── services/
-│   │   └── arxiv/
-│   │       ├── mirror/
-│   │       │   ├── author-fold.ts
-│   │       │   ├── harvester.ts
-│   │       │   ├── index.ts
-│   │       │   ├── query.ts
-│   │       │   ├── reader-worker.ts
-│   │       │   ├── reader.ts
-│   │       │   ├── refresh-subprocess.ts
-│   │       │   ├── runner.ts
-│   │       │   ├── schema.sql
-│   │       │   ├── schema.ts
-│   │       │   ├── store.ts
-│   │       │   ├── tex2utf.ts
-│   │       │   ├── types.ts
-│   │       │   └── url-encoding.ts
-│   │       ├── arxiv-service.ts
-│   │       ├── categories.ts
-│   │       ├── date-window.ts
-│   │       ├── find-passages.ts
-│   │       ├── html-body.ts
-│   │       ├── paper-id.ts
-│   │       ├── pdf-text-worker.ts
-│   │       ├── pdf-text.ts
-│   │       ├── types.ts
-│   │       └── version-history.ts
+│   │   ├── arxiv/
+│   │   │   ├── mirror/
+│   │   │   │   ├── author-fold.ts
+│   │   │   │   ├── harvester.ts
+│   │   │   │   ├── index.ts
+│   │   │   │   ├── query.ts
+│   │   │   │   ├── reader-worker.ts
+│   │   │   │   ├── reader.ts
+│   │   │   │   ├── refresh-subprocess.ts
+│   │   │   │   ├── runner.ts
+│   │   │   │   ├── schema.sql
+│   │   │   │   ├── schema.ts
+│   │   │   │   ├── store.ts
+│   │   │   │   ├── tex2utf.ts
+│   │   │   │   ├── types.ts
+│   │   │   │   └── url-encoding.ts
+│   │   │   ├── arxiv-service.ts
+│   │   │   ├── call-deadline.ts
+│   │   │   ├── categories.ts
+│   │   │   ├── date-window.ts
+│   │   │   ├── find-passages.ts
+│   │   │   ├── html-body.ts
+│   │   │   ├── paper-id.ts
+│   │   │   ├── pdf-text-worker.ts
+│   │   │   ├── pdf-text.ts
+│   │   │   ├── save-file.ts
+│   │   │   ├── types.ts
+│   │   │   └── version-history.ts
+│   │   ├── openalex/
+│   │   │   ├── arxiv-hits.ts
+│   │   │   ├── citations.ts
+│   │   │   ├── full-text-query.ts
+│   │   │   ├── openalex-client.ts
+│   │   │   ├── published-versions.ts
+│   │   │   └── works-window.ts
+│   │   └── user-agent.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -244,13 +260,19 @@ arxiv-mcp-server/
 │   │   │   ├── hep-th_9901001.xml
 │   │   │   ├── hep-th_9901001+math_0309136.xml
 │   │   │   └── http-500.xml
-│   │   └── arxiv-metadata/
-│   │       ├── atom.xml.gz
-│   │       ├── meta.json
-│   │       └── oai-arxivraw.xml.gz
+│   │   ├── arxiv-metadata/
+│   │   │   ├── atom.xml.gz
+│   │   │   ├── meta.json
+│   │   │   └── oai-arxivraw.xml.gz
+│   │   └── openalex/
+│   │       ├── duplicate-records.json
+│   │       ├── published-versions.json
+│   │       └── works-pages.json
 │   ├── helpers/
 │   │   ├── author-shield.ts
 │   │   ├── commonmark-text.ts
+│   │   ├── fake-timeout-signals.ts
+│   │   ├── found-papers-upstream.ts
 │   │   ├── pdf-fixture.ts
 │   │   ├── pre-v7-fts-statements.ts
 │   │   ├── recorded-metrics.ts
@@ -264,41 +286,53 @@ arxiv-mcp-server/
 │   │   │       └── paper.resource.test.ts
 │   │   ├── tools/
 │   │   │   └── definitions/
+│   │   │       ├── arxiv-get-citations.tool.test.ts
 │   │   │       ├── arxiv-get-metadata.tool.test.ts
 │   │   │       ├── arxiv-list-categories.tool.test.ts
 │   │   │       ├── arxiv-read-paper.tool.test.ts
+│   │   │       ├── arxiv-save-paper.tool.test.ts
+│   │   │       ├── arxiv-search-full-text.tool.test.ts
 │   │   │       ├── arxiv-search-papers.tool.test.ts
 │   │   │       ├── input-validation.test.ts
 │   │   │       └── security.test.ts
 │   │   ├── error-envelope.test.ts
 │   │   ├── id-input-boundary.test.ts
 │   │   └── rate-limit-recovery.test.ts
-│   └── services/
-│       └── arxiv/
-│           ├── mirror/
-│           │   ├── author-fold.test.ts
-│           │   ├── harvester.test.ts
-│           │   ├── migration.test.ts
-│           │   ├── parity.test.ts
-│           │   ├── query.test.ts
-│           │   ├── reader.test.ts
-│           │   ├── refresh-subprocess.test.ts
-│           │   ├── runner.test.ts
-│           │   ├── schema.test.ts
-│           │   ├── store.test.ts
-│           │   ├── tex2utf.test.ts
-│           │   └── url-encoding.test.ts
-│           ├── arxiv-service-errors.test.ts
-│           ├── arxiv-service-mirror.test.ts
-│           ├── arxiv-service.test.ts
-│           ├── categories.test.ts
-│           ├── date-window.test.ts
-│           ├── find-passages.test.ts
-│           ├── paper-id.test.ts
-│           ├── pdf-text.test.ts
-│           ├── types-extra.test.ts
-│           ├── types.test.ts
-│           └── version-history.test.ts
+│   ├── services/
+│   │   ├── arxiv/
+│   │   │   ├── mirror/
+│   │   │   │   ├── author-fold.test.ts
+│   │   │   │   ├── harvester.test.ts
+│   │   │   │   ├── migration.test.ts
+│   │   │   │   ├── parity.test.ts
+│   │   │   │   ├── query.test.ts
+│   │   │   │   ├── reader.test.ts
+│   │   │   │   ├── refresh-subprocess.test.ts
+│   │   │   │   ├── runner.test.ts
+│   │   │   │   ├── schema.test.ts
+│   │   │   │   ├── store.test.ts
+│   │   │   │   ├── tex2utf.test.ts
+│   │   │   │   └── url-encoding.test.ts
+│   │   │   ├── arxiv-service-errors.test.ts
+│   │   │   ├── arxiv-service-mirror.test.ts
+│   │   │   ├── arxiv-service.test.ts
+│   │   │   ├── categories.test.ts
+│   │   │   ├── date-window.test.ts
+│   │   │   ├── find-passages.test.ts
+│   │   │   ├── paper-id.test.ts
+│   │   │   ├── pdf-text.test.ts
+│   │   │   ├── save-file.test.ts
+│   │   │   ├── types-extra.test.ts
+│   │   │   ├── types.test.ts
+│   │   │   └── version-history.test.ts
+│   │   └── openalex/
+│   │       ├── arxiv-hits.test.ts
+│   │       ├── citations.test.ts
+│   │       ├── full-text-query.test.ts
+│   │       ├── openalex-client.test.ts
+│   │       ├── published-versions.test.ts
+│   │       └── works-window.test.ts
+│   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
