@@ -1,6 +1,7 @@
 /**
  * @fileoverview Overlapping passage matches in a cleaned arXiv body with
- * linear-time folding of case, whitespace runs, quotes, dashes, and accents.
+ * linear-time folding of case, whitespace runs, quotes, dashes, and accents. A
+ * negated relation (`≠`) stays distinct from the plain one.
  * @module services/arxiv/find-passages
  */
 
@@ -24,6 +25,41 @@ function isCombiningDiacritic(cp: number): boolean {
   return cp >= 0x0300 && cp <= 0x036f;
 }
 
+/** U+0338, the combining slash that negates a relation: `≠` is `=` and this mark. */
+const NEGATION = '\u0338';
+
+/** Bars that open or close an operand (`∣G∣`, `∥x∥`) as well as relate two. */
+const BARS: ReadonlySet<string> = new Set('\u2223\u2225');
+
+/**
+ * Relations no composition reveals: `≪ ≫ ∝ ⊥`, which TeX negates and Unicode has
+ * no negated character for, and `⫝`, whose `⫝̸` never recomposes.
+ */
+const UNCOMPOSED_RELATIONS: ReadonlySet<string> = new Set('\u226A\u226B\u221D\u22A5\u2ADD');
+
+/** Whether `key` is a relation a slash negates (`=` → `≠`, `∈` → `∉`), not a letter or sign it only crosses. */
+function isNegatable(key: string): boolean {
+  return (
+    UNCOMPOSED_RELATIONS.has(key) || `${key}${NEGATION}`.normalize('NFC').length === key.length
+  );
+}
+
+/**
+ * Whether the slash that ends just before `next` negates the character after it
+ * rather than `base`, the one it follows. TeX overlays the slash ahead of the
+ * relation, so PDF text reads `NP\u0338 = coNP`. A bar after a relation opens an
+ * operand (`p ∤ ∣G∣`), so there the slash stays on the relation. A `<` that opens
+ * an HTML tag is no relation.
+ */
+function negatesNext(text: string, next: number, base: string): boolean {
+  let at = next;
+  while (at < text.length && /\s/.test(text[at] as string)) at++;
+  const relation = text[at];
+  if (relation === undefined || !isNegatable(relation)) return false;
+  if (relation === '<' && /[a-z/!]/i.test(text[at + 1] ?? '')) return false;
+  return !(BARS.has(relation) && isNegatable(base));
+}
+
 /**
  * Each case key stays one token even when casing expands it (ß → SS).
  * Lowering first unifies ẞ and ß, raising unifies ς and σ. Dotless ı is
@@ -45,6 +81,12 @@ function caseKey(point: string): string {
  * - Combining marks in U+0300–U+036F following a non-whitespace token extend
  *   that token's `origEnd`; leading marks (or marks after whitespace) emit no
  *   token, so matches never start or end between a base char and its marks.
+ * - U+0338 is kept on a relation: it ends the key of the one it negates, which is the
+ *   next one past any whitespace when {@link negatesNext} says so, else the one it
+ *   follows. `/` directly before `∈` is the same slash (TeX's `\notin`). A token
+ *   negated from ahead starts at its slash.
+ * - On anything else U+0338 folds like the other marks. It is a Feynman slash there,
+ *   and PDF text sets the one of `\not{p}` on the word or sign before the `p`.
  */
 function scanFolded(
   text: string,
@@ -55,13 +97,24 @@ function scanFolded(
   let pendingKey = '';
   let pendingStart = 0;
   let pendingEnd = 0;
+  /** Offset of a slash waiting for the character it negates, -1 when none is. */
+  let slashStart = -1;
 
   const push = (key: string, origStart: number, origEnd: number): void => {
     if (hasPending) emit(pendingKey, pendingStart, pendingEnd);
-    pendingKey = key;
-    pendingStart = origStart;
+    const negated = slashStart >= 0 && key !== ' ';
+    pendingKey = negated ? key + NEGATION : key;
+    pendingStart = negated ? slashStart : origStart;
     pendingEnd = origEnd;
     hasPending = true;
+    if (negated) slashStart = -1;
+  };
+
+  /** Place the slash at `at`, which ends before `next`, on the character it negates. */
+  const negate = (at: number, next: number): void => {
+    const base = hasPending && pendingKey !== ' ' ? pendingKey : '';
+    if (negatesNext(text, next, base)) slashStart = at;
+    else if (!base.endsWith(NEGATION) && isNegatable(base)) pendingKey += NEGATION;
   };
 
   for (let i = from; i < text.length; ) {
@@ -76,6 +129,8 @@ function scanFolded(
         } else {
           push(' ', i, nextI);
         }
+      } else if (cp === 0x2f && text[nextI] === '\u2208') {
+        slashStart = i;
       } else {
         const key = cp >= 0x61 && cp <= 0x7a ? String.fromCharCode(cp - 32) : (text[i] as string);
         push(key, i, nextI);
@@ -85,6 +140,7 @@ function scanFolded(
     }
 
     if (isCombiningDiacritic(cp)) {
+      if (cp === 0x0338) negate(i, nextI);
       if (hasPending && pendingKey !== ' ') {
         pendingEnd = nextI;
       }
@@ -112,9 +168,8 @@ function scanFolded(
       } else {
         for (const part of nfd) {
           const pcp = part.codePointAt(0) as number;
-          if (!isCombiningDiacritic(pcp)) {
-            push(caseKey(part), i, nextI);
-          }
+          if (!isCombiningDiacritic(pcp)) push(caseKey(part), i, nextI);
+          else if (pcp === 0x0338) negate(i, nextI);
         }
       }
     }

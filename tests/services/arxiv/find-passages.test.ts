@@ -248,6 +248,142 @@ describe('findPassages', () => {
       expect(w2.matches.map((m) => m.start)).toEqual([80, 84, 88]);
     });
   });
+
+  describe('negated relations (#160)', () => {
+    /** The characters whose canonical decomposition ends in the slash, with the character each negates. */
+    const NEGATED = Array.from({ length: 0x30000 }, (_, cp) => cp)
+      .filter((cp) => cp !== 0x338 && (cp < 0xd800 || cp > 0xdfff))
+      .map((cp) => String.fromCodePoint(cp))
+      .filter((ch) => ch.normalize('NFD').endsWith('\u0338'))
+      .map((ch): [string, string] => [ch, ch.normalize('NFD').slice(0, -1)]);
+
+    // Bodies are from arXiv papers math/0206033v2 (HTML), 2612.25558v1, 2612.41348v1,
+    // and 2612.41177v1 (PDF text), where TeX sets the slash before the relation.
+    it.each<[body: string, term: string, offsets: number[]]>([
+      ['Therefore, p\u22600.', 'p=0', []],
+      ['Therefore, p\u22600.', 'p\u22600', [11]],
+      ['Therefore, p=\u03380.', 'p\u22600', [11]],
+      ['Therefore, p=\u03380.', 'p=0', []],
+      ['if x \u2260 xi and x \u2260 xf', 'x = x', []],
+      ['if x \u2260 xi and x \u2260 xf', 'x \u2260 x', [3, 14]],
+      ['under NP\u0338 = coNP', 'NP = coNP', []],
+      ['under NP\u0338 = coNP', 'NP \u2260 coNP', [6]],
+      ['under NP\u0338 = coNP', 'NP\u0338 = coNP', [6]],
+      ['NP \u2260 coNP', 'NP\u0338 = coNP', [0]],
+      ['that NP\u0338 \u2286 coNP/poly', 'NP \u2288 coNP', [5]],
+      ['that NP\u0338 \u2286 coNP/poly', 'NP \u2286 coNP', []],
+      ['B = (\u03c3\u0338=a1', '\u03c3\u2260a1', [5]],
+      ['ar\u0338 = 0', 'ar \u2260 0', [0]],
+      ['and p\u0338 \u2208 sn', 'p \u2209 sn', [4]],
+      ['for i\u0338=j we', 'i\u2260j', [4]],
+      ['for i\u0338=j we', 'i=j', []],
+      ['let \u2205\u0338 = S', '\u2205 \u2260 S', [4]],
+      ['P\u0338\n= NP', 'P \u2260 NP', [0]],
+    ])('searches %j for %j', (body, term, offsets) => {
+      const page = findPassages(body, term, 0);
+      expect(page.matches.map((hit) => hit.start)).toEqual(offsets);
+      expect(page.total_matches).toBe(offsets.length);
+    });
+
+    it('covers all 45 negated characters', () => {
+      expect(NEGATED).toHaveLength(45);
+      expect(NEGATED.map(([ch]) => ch)).toEqual(
+        expect.arrayContaining(['\u2260', '\u2209', '\u2224']),
+      );
+    });
+
+    it.each(NEGATED)(
+      'tells %s from %s, composed, decomposed, and in TeX order',
+      (negated, base) => {
+        const count = (body: string, term: string) => findPassages(body, term, 0).total_matches;
+        const forms = [negated, `${base}\u0338`];
+        for (const body of forms) {
+          for (const term of forms) expect(count(`a ${body} b`, `a ${term} b`)).toBe(1);
+          expect(count(`a ${body} b`, `a ${base} b`)).toBe(0);
+          expect(count(`a ${body} b`, `a ${base}`)).toBe(0);
+          expect(count(`a ${body} b`, `${base} b`)).toBe(0);
+          expect(count(`a ${base} b`, `a ${body} b`)).toBe(0);
+        }
+        expect(count(`a\u0338 ${base} b`, `a ${negated} b`)).toBe(1);
+        expect(count(`a\u0338 ${base} b`, `a ${base} b`)).toBe(0);
+      },
+    );
+
+    it.each<[body: string, term: string, count: number]>([
+      // A norm bar takes the slash as its own when Unicode composes the pair.
+      ['\u2225x\u2225\u0338 = 0', '\u2225x\u2225 \u2260 0', 1],
+      ['\u2225x\u2226 = 0', '\u2225x\u2225 \u2260 0', 1],
+      ['\u2225x\u2226 = 0', '\u2225x\u2225\u0338 = 0', 1],
+      ['\u2225x\u2226 = 0', '\u2225x\u2225 = 0', 0],
+      // The bar after `does not divide` opens an absolute value; it is not a second relation.
+      ['p \u2224 \u2223G\u2223', 'p \u2224', 1],
+      ['p \u2224 \u2223G\u2223', '\u2223G\u2223', 1],
+      ['p \u2223\u0338 \u2223G\u2223', 'p \u2224 \u2223G\u2223', 1],
+      ['p\u0338 \u2223 n', 'p \u2224 n', 1],
+    ])('reads a slash on a bar in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    it.each<[body: string, term: string, count: number]>([
+      ['mplies that p /\u2208 s1', 'p \u2209 s1', 1],
+      ['mplies that p /\u2208 s1', 'p /\u2208 s1', 1],
+      ['mplies that p /\u2208 s1', '\u2208 s1', 0],
+      ['mplies that p \u2209 s1', 'p /\u2208 s1', 1],
+      ['L/ \u2208 K', 'L \u2209 K', 0],
+      ['coNP/poly', 'coNP/poly', 1],
+    ])('reads the slash TeX sets before \u2208 in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    it.each<[body: string, term: string, count: number]>([
+      // PDF text sets the slash of `\\not{p}` on whatever comes before it: arXiv 2510.23065v2, eq. 6.
+      [
+        '(k\u03bc\u03b3\u03bd \u2212\u0338 kg\u03bc\u03bd )v',
+        '\u03b3\u03bd \u2212 kg\u03bc\u03bd',
+        1,
+      ],
+      ['(k\u03bc\u03b3\u03bd \u2212\u0338 kg\u03bc\u03bd )v', '\u2212\u0338 kg', 1],
+      ['the energy\u0338 ET is large', 'the energy', 1],
+      ['the energy\u0338 ET is large', 'energy ET', 1],
+      ['the energy\u0338 ET is large', '\u0338 ET is', 1],
+      ['(p\u0338 \u2212 m)', '(p \u2212 m)', 1],
+      ['(p \u2212 m)', '(p\u0338 \u2212 m)', 1],
+      ['<i>D\u0338</i>', 'D</i>', 1],
+      ['conclude that NP\u0338 = coNP', 'that NP\u0338', 1],
+      ['h\u0335 and o\u0337', 'h and o', 1],
+      ['Universite\u0301', 'Universite', 1],
+    ])('folds a slash that negates no relation in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    it.each(['\u226a', '\u226b', '\u221d', '\u22a5'])(
+      'keeps the slash on %s, which has no negated character of its own',
+      (relation) => {
+        const body = `a\u0338 ${relation} b`;
+        expect(findPassages(body, `a ${relation} b`, 0).total_matches).toBe(0);
+        expect(findPassages(body, body, 0).total_matches).toBe(1);
+      },
+    );
+
+    it.each(['\u2260', '=\u0338', '\u0338=', '/\u2208', 'D\u0338'])(
+      'folds a lone %j to one character',
+      (term) => {
+        expect(foldFindTerm(term)).toHaveLength(1);
+      },
+    );
+
+    it('starts a match on the slash, so the text read from there is still negated', () => {
+      const body = 'under NP\u0338 = coNP; x /\u2208 S';
+      const [relation] = findPassages(body, '\u2260 coNP', 0).matches;
+      expect(relation).toEqual({ start: 8, context: body });
+      expect(body.slice(relation?.start, 11)).toBe('\u0338 =');
+      const [member] = findPassages(body, '\u2209 S', 0).matches;
+      expect(body.slice(member?.start)).toBe('/\u2208 S');
+      // Read on from either, and the next search neither repeats the match nor finds its opposite.
+      expect(findPassages(body, '\u2260 coNP', 9).total_matches).toBe(0);
+      expect(findPassages(body, '= coNP', 8).total_matches).toBe(0);
+    });
+  });
 });
 
 /** Average thread CPU per call over a batch, in microseconds. */
@@ -269,6 +405,10 @@ describe('findPassages scan cost', { timeout: 0 }, () => {
     ['a final break', (n) => [`${'§1 x'.repeat(n / 4)}\ny`, 'xy']],
     ['breaks throughout', (n) => ['  \r\n'.repeat(n / 4), 'xy']],
     ['combining-mark runs', (n) => [`a${'\u0301'.repeat(n - 1)}`, 'ab']],
+    ['negation-slash runs', (n) => [`a${'\u0338'.repeat(n - 1)}`, 'ab']],
+    ['a slash before a long gap', (n) => [`a\u0338${' '.repeat(n - 3)}=`, 'ab']],
+    ['slashes that each look ahead', (n) => ['a\u0338  '.repeat(n / 4), 'ab']],
+    ['negated relations that each look ahead', (n) => ['\u2260 \n\t'.repeat(n / 4), 'ab']],
     [
       'repeated folded near-matches',
       (n) => ['a\u2013b\u00A0'.repeat(n / 4), `${'a-b '.repeat(Math.max(1, n / 16))}z`],

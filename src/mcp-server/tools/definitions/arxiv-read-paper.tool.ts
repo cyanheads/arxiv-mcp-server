@@ -172,7 +172,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .min(2, 'Use at least 2 characters after trimming whitespace.')
       .optional()
       .describe(
-        'Text to locate, at least 2 searchable characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case, whitespace runs, curly or typographic quotes, Unicode dashes, accents, and max_characters. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.',
+        'Text to locate, at least 2 searchable characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case, whitespace runs, curly or typographic quotes, Unicode dashes, accents, and max_characters. A negated relation is kept: = does not find ≠. HTML writes formulas as TeX, where ≠ is \\neq or \\ne. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.',
       ),
     max_characters: z
       .number()
@@ -308,7 +308,7 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
       .string()
       .optional()
       .describe(
-        'Hint emitted only when find returns 0 matches, noting that markup or a line-end hyphen can still split a phrase and suggesting a shorter fragment.',
+        'Hint emitted only when find returns 0 matches: what can still hide a phrase in this source (HTML markup, TeX formulas, a line-end hyphen), and to try a shorter fragment.',
       ),
   },
 
@@ -349,7 +349,9 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
     );
     if (input.find !== undefined && result.total_matches === 0) {
       ctx.enrich.notice(
-        'No matches found; HTML markup or a line-end hyphen can still split a phrase across tags or lines. Try a shorter fragment.',
+        result.source === 'pdf_text'
+          ? 'No matches found; a line-end hyphen can still split a phrase across lines. Try a shorter fragment.'
+          : 'No matches found; HTML markup or a line-end hyphen can still split a phrase across tags or lines, and formulas are written in TeX (\\neq or \\ne, not ≠). Try a shorter fragment.',
       );
     }
     ctx.log.info('Paper content fetched', {
