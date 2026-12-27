@@ -48,7 +48,7 @@ describe('readFullTextQuery — sent as written', () => {
     ['an unclosed group', '(healpy OR astropy'],
     ['an operator with nothing after it', 'healpy AND'],
     ['an operator written against a group', 'healpy NOT(astropy)'],
-    ['a prefix in another case, which is text to arXiv too', 'Ti:sapphire'.replaceAll(':', ': ')],
+    ['a prefix in another case, which is text to arXiv too', 'Ti:"sapphire laser"'],
     ['a field prefix inside quotes', '"cat:cs.LG"'],
     ['a quoted operator', '"AND"'],
   ])('%s', (_case, query) => {
