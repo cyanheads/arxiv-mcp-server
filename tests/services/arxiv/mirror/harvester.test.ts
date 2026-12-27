@@ -1747,7 +1747,7 @@ describe('harvestPages — an error response whose body stalls or drops (#72)', 
     expect(refresh).toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
       message: 'arxiv-oai returned HTTP 503 Service Unavailable.',
-      data: { status: 503, retryAfter: '120' },
+      data: { status: 503, retryAfter: 120 },
     });
     expect(served).toHaveLength(1);
 

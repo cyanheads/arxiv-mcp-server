@@ -5,6 +5,9 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
@@ -1688,10 +1691,46 @@ describe('ArxivService.search', () => {
 
     await expect(service.search('all:test', {}, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { status: 429, retryAfter: '60' },
+      data: { status: 429, retryAfter: 60 },
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
+
+  // The clock reads 2026-10-18T00:00:00Z, so each date below is 12 seconds ahead.
+  it.each([
+    ['delta-seconds', '12', 12, 12_000],
+    ['an IMF-fixdate', 'Sun, 18 Oct 2026 00:00:12 GMT', 12, 12_000],
+    ['an rfc850-date', 'Sunday, 18-Oct-26 00:00:12 GMT', 12, 12_000],
+    ['an asctime-date, which is in GMT', 'Sun Oct 18 00:00:12 2026', 12, 12_000],
+    ['a date already past', 'Sun, 18 Oct 2026 00:00:00 GMT', 0, 5_000],
+    // Neither RFC 9110 form: no wait is reported, and the 5 s base cooldown applies.
+    ['a fraction', '12.5', undefined, 5_000],
+    ['an ISO 8601 date', '2026-10-18T00:00:12Z', undefined, 5_000],
+    ['words', 'soon', undefined, 5_000],
+  ])(
+    'reports a 429 Retry-After given as %s in whole seconds, and cools down for it (#161)',
+    async (_label, header, retryAfter, cooldownAppliedMs) => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 9, 18), toFake: ['Date'] });
+      try {
+        mockFetch.mockResolvedValueOnce(
+          new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': header } }),
+        );
+        const failure = await getArxivService()
+          .search('all:test', {}, createMockContext())
+          .catch((err: unknown) => err);
+
+        expect(failure).toMatchObject({
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'rate_limited', status: 429, cooldownAppliedMs },
+        });
+        const { data } = failure as { data: Record<string, unknown> };
+        expect(data.retryAfter).toBe(retryAfter);
+        expect(Object.hasOwn(data, 'retryAfter')).toBe(retryAfter !== undefined);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('honors Retry-After at the queue level — subsequent calls wait the cooldown', async () => {
     // When arXiv signals throttle, the cooldown applies to ALL queued calls,
@@ -1876,7 +1915,7 @@ describe('ArxivService.search', () => {
     }
     expect(data429).not.toHaveProperty('body');
     expect(data429.status).toBe(429);
-    expect(data429.retryAfter).toBe('4');
+    expect(data429.retryAfter).toBe(4);
   });
 
   it('rate-limit message names the applied cooldown in ms (issue #9)', async () => {
@@ -2571,6 +2610,161 @@ describe('ArxivService.getPapers — superseded old-style versions arXiv answers
 // readContent()
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// savePaper() — the PDF request it shares with readContent's last rung (#162)
+// ---------------------------------------------------------------------------
+
+describe('ArxivService.savePaper', () => {
+  let folder: string;
+
+  beforeEach(async () => {
+    folder = await mkdtemp(join(tmpdir(), 'arxiv-service-save-test-'));
+    // The wait before a replay and a cooldown pass on a fake clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await rm(folder, { recursive: true, force: true });
+  });
+
+  /** Save 2401.12345, letting fake time pass until the save settles. */
+  async function save(): Promise<unknown> {
+    let settled = false;
+    const outcome = getArxivService()
+      .savePaper('2401.12345', { folder }, createMockContext())
+      .catch((err: unknown) => err)
+      .finally(() => {
+        settled = true;
+      });
+    for (let turn = 0; !settled; turn++) {
+      if (turn === 1_000_000) throw new Error('The save never settled');
+      await vi.advanceTimersByTimeAsync(100);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    return outcome;
+  }
+
+  const hosts = () => mockFetch.mock.calls.map(([url]) => new URL(String(url)).hostname);
+
+  const droppedPdf = () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('%PDF-1.4\n'));
+          controller.error(new TypeError('terminated'));
+        },
+      }),
+      { headers: { 'content-type': 'application/pdf' } },
+    );
+
+  it.each<[string, () => Response, JsonRpcErrorCode, string | undefined, number]>([
+    [
+      'a 404',
+      () => new Response('No document for 2401.12345v1', { status: 404 }),
+      JsonRpcErrorCode.NotFound,
+      'content_unavailable',
+      1,
+    ],
+    [
+      'a 403',
+      () => new Response('Forbidden', { status: 403 }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'access_denied',
+      1,
+    ],
+    [
+      'a 429',
+      () => new Response('Rate exceeded.', { status: 429 }),
+      JsonRpcErrorCode.RateLimited,
+      'rate_limited',
+      1,
+    ],
+    [
+      'an HTML page under a 200',
+      () => htmlResponse('<html><body>Checking your browser</body></html>'),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'not_a_pdf',
+      1,
+    ],
+    [
+      'an empty body under a 200',
+      () => new Response('', { headers: { 'content-type': 'application/pdf' } }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      'not_a_pdf',
+      1,
+    ],
+    [
+      'a 500, twice',
+      () => new Response('Server Error', { status: 500 }),
+      JsonRpcErrorCode.ServiceUnavailable,
+      undefined,
+      2,
+    ],
+    [
+      'a body that stops short, twice',
+      droppedPdf,
+      JsonRpcErrorCode.ServiceUnavailable,
+      undefined,
+      2,
+    ],
+  ])('fails on %s and leaves no file', async (_label, answer, code, reason, downloads) => {
+    mockFetch.mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+    for (let i = 0; i < downloads; i++) mockFetch.mockResolvedValueOnce(answer());
+
+    const failure = await save();
+
+    expect(failure).toBeInstanceOf(McpError);
+    expect((failure as McpError).code).toBe(code);
+    expect((failure as McpError).data?.reason).toBe(reason);
+    expect(hosts()).toEqual(['export.arxiv.org', ...Array(downloads).fill('arxiv.org')]);
+    expect(await readdir(folder)).toEqual([]);
+  });
+
+  it('saves the PDF a replay gets after a body that stopped short', async () => {
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(droppedPdf())
+      .mockResolvedValueOnce(pdfResponse('whole'));
+
+    expect(await save()).toMatchObject({ filename: '2401.12345v1.pdf' });
+    expect(new Uint8Array(await readFile(join(folder, '2401.12345v1.pdf')))).toEqual(
+      makePdfBytes('whole'),
+    );
+  });
+
+  it('saves a PDF whose header follows a few other bytes, as readers accept it', async () => {
+    const bytes = new Uint8Array([10, 10, ...makePdfBytes('late header')]);
+    mockFetch
+      .mockResolvedValueOnce(atomResponse(ATOM_SINGLE))
+      .mockResolvedValueOnce(new Response(bytes));
+
+    expect(await save()).toMatchObject({ size_bytes: bytes.length });
+    expect(new Uint8Array(await readFile(join(folder, '2401.12345v1.pdf')))).toEqual(bytes);
+  });
+
+  it('waits out the cooldown of a throttled download at the next save’s lookup', async () => {
+    const requestedAt: number[] = [];
+    const answers = [
+      atomResponse(ATOM_SINGLE),
+      new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': '12' } }),
+      atomResponse(ATOM_SINGLE),
+      pdfResponse('later'),
+    ];
+    mockFetch.mockImplementation(async () => {
+      requestedAt.push(Date.now());
+      return answers[requestedAt.length - 1] as Response;
+    });
+
+    expect(await save()).toMatchObject({ data: { cooldownAppliedMs: 12_000 } });
+    expect(await save()).toMatchObject({ filename: '2401.12345v1.pdf' });
+
+    expect(hosts()).toEqual(['export.arxiv.org', 'arxiv.org', 'export.arxiv.org', 'arxiv.org']);
+    const [, throttledAt = 0, lookedUpAt = 0] = requestedAt;
+    expect(lookedUpAt - throttledAt).toBeGreaterThanOrEqual(12_000);
+  });
+});
+
 describe('ArxivService.readContent', () => {
   it('indexes ordinary slices in UTF-16 units after URL resolution', async () => {
     mockFetch
@@ -3023,7 +3217,7 @@ describe('ArxivService.readContent', () => {
       code: JsonRpcErrorCode.RateLimited,
       data: {
         reason: 'rate_limited',
-        retryAfter: '12',
+        retryAfter: 12,
         cooldownAppliedMs: 12_000,
         consecutiveRateLimits: 1,
         url: 'http://arxiv.org/pdf/2401.12345v1',

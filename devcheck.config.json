@@ -6,6 +6,7 @@
       "typescript",
       "tsc-alias",
       "@cyanheads/mcp-ts-core",
+      "@opentelemetry/api",
       "depcheck",
       "tsx",
       "bun:sqlite",
@@ -14,7 +15,7 @@
     "ignorePatterns": []
   },
   "outdated": {
-    "allowlist": []
+    "allowlist": ["@opentelemetry/api"]
   },
   "lint": {},
   "packaging": {

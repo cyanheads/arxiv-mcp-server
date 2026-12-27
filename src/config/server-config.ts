@@ -3,6 +3,8 @@
  * @module config/server-config
  */
 
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
@@ -13,18 +15,38 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
  */
 const TimerMs = z.coerce.number().int().min(1).max(2_147_483_647);
 
+/**
+ * A folder as an absolute path, a leading `~/` read as the user's home. A
+ * relative path would follow whatever directory the client started the server in.
+ */
+const FolderPath = z
+  .string()
+  .refine((path) => isAbsolute(path) || path.startsWith('~/'), {
+    message: 'Must be an absolute path, or start with ~/',
+  })
+  .transform((path) => (path.startsWith('~/') ? join(homedir(), path.slice(2)) : path));
+
 const ServerConfigSchema = z.object({
   apiBaseUrl: z.string().default('https://export.arxiv.org/api'),
   requestDelayMs: z.coerce.number().default(3000),
   contentTimeoutMs: TimerMs.default(30000),
   apiTimeoutMs: TimerMs.default(15000),
-  // Wall-clock budget for one arxiv_read_paper call (ms): its metadata lookup,
-  // every content request, retry, and wait between them, and PDF text
-  // extraction. Also bounds one arxiv_get_metadata call with include_versions:
-  // its lookup and every history request after it. The default sits under the
-  // 60 s request timeout of MCP SDK clients, leaving room for the work no signal
-  // stops (HTML cleaning). See issues #69, #73, #139.
+  // Wall-clock budget (ms) for one call of any tool that looks papers up by ID
+  // or asks OpenAlex: its lookup, every later request, retry, and wait between
+  // them, and PDF text extraction. The default sits under the 60 s request
+  // timeout of MCP SDK clients, leaving room for the work no signal stops (HTML
+  // cleaning). See issues #69, #73, #139, #163.
   readTimeoutMs: TimerMs.default(50_000),
+
+  // Folder arxiv_save_paper writes PDFs to, over stdio only; unset, the tool is
+  // off (#162).
+  saveDir: FolderPath.optional(),
+
+  // OpenAlex, behind the full-text search, the citation lists, and published
+  // versions. Works without a key, on a daily budget shared by everyone on the
+  // address; a free key raises it (#163).
+  openalexApiKey: z.string().optional(),
+  openalexBaseUrl: z.string().default('https://api.openalex.org'),
 
   // OAI-PMH mirror (issue #12). All optional; mirror is disabled by default.
   mirrorEnabled: z.stringbool().default(false),
@@ -56,7 +78,8 @@ const ServerConfigSchema = z.object({
   clampLimits: z.stringbool().default(true),
   // Let arxiv_search_papers run on its filters alone, with no query (#121).
   optionalQuery: z.stringbool().default(true),
-  // An empty sort field selects its default (#126).
+  // An empty sort field selects its default (#126), and `""` in any other
+  // optional input reads as unset (#134).
   acceptBlankSort: z.stringbool().default(true),
 });
 
@@ -72,6 +95,9 @@ export function getServerConfig(): ServerConfig {
     contentTimeoutMs: 'ARXIV_CONTENT_TIMEOUT_MS',
     apiTimeoutMs: 'ARXIV_API_TIMEOUT_MS',
     readTimeoutMs: 'ARXIV_READ_TIMEOUT_MS',
+    saveDir: 'ARXIV_SAVE_DIR',
+    openalexApiKey: 'OPENALEX_API_KEY',
+    openalexBaseUrl: 'OPENALEX_API_BASE_URL',
     mirrorEnabled: 'ARXIV_MIRROR_ENABLED',
     mirrorPath: 'ARXIV_MIRROR_PATH',
     mirrorRefreshCron: 'ARXIV_MIRROR_REFRESH_CRON',

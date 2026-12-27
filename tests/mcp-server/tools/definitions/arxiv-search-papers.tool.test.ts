@@ -74,12 +74,15 @@ const errorOf = (result: { structuredContent?: unknown }): unknown =>
 
 describe('arxivSearchPapers', () => {
   // Issue #46: the search tool names its object; the old bare name is gone, with no alias.
-  it('registers as arxiv_search_papers beside the other three tools and nothing else', () => {
+  it('registers as arxiv_search_papers beside the other tools and nothing else', () => {
     expect(arxivSearchPapers.name).toBe('arxiv_search_papers');
     expect(allToolDefinitions.map((def) => def.name)).toEqual([
       'arxiv_search_papers',
+      'arxiv_search_full_text',
       'arxiv_get_metadata',
+      'arxiv_get_citations',
       'arxiv_read_paper',
+      'arxiv_save_paper',
       'arxiv_list_categories',
     ]);
   });
@@ -307,6 +310,64 @@ describe('arxivSearchPapers', () => {
       'updated',
       'relevance',
     ]);
+  });
+
+  it('reads a sort_order in another case or padded, and a padded date, as the value it holds', async () => {
+    mockSearch.mockResolvedValue(MOCK_RESULT);
+    for (const args of [
+      { sort_order: 'Ascending' },
+      { sort_order: ' ASCENDING ' },
+      { sort_order: 'ascending', submitted_from: ' 2024-01-01 ', submitted_to: '2024-01-31\n' },
+    ]) {
+      const result = await runToolContract(arxivSearchPapers, { query: 'q', ...args } as never);
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockSearch.mock.lastCall?.[1]).toMatchObject({ sortOrder: 'ascending' });
+    }
+    expect(mockSearch.mock.lastCall?.[1]).toMatchObject({
+      submittedFrom: '2024-01-01',
+      submittedTo: '2024-01-31',
+    });
+  });
+
+  it('refuses a sort_order or date no trimming or case makes valid, before any search', async () => {
+    for (const args of [
+      { sort_order: '  ' },
+      { sort_order: 'desc' },
+      { submitted_from: '  ' },
+      { submitted_from: ' 2024-1-1 ' },
+    ]) {
+      const result = await runToolContract(arxivSearchPapers, { query: 'q', ...args } as never);
+      expect(errorOf(result), JSON.stringify(args)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+    }
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it('records a blank sort field beside a blank the framework reads as unset (#126, #134)', async () => {
+    const metrics = recordMetrics();
+    try {
+      mockSearch.mockResolvedValue(MOCK_RESULT);
+      const result = await runToolContract(arxivSearchPapers, {
+        query: 'q',
+        max_results: '',
+        sort_by: '',
+        start: '',
+      } as never);
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(mockSearch.mock.lastCall?.[1]).toMatchObject({
+        maxResults: 10,
+        sortBy: 'relevance',
+        sortOrder: 'descending',
+        start: 0,
+      });
+      expect(metrics.adds('arxiv.search.blank_sort_defaulted')).toEqual([
+        { value: 1, attributes: { field: 'sort_by' } },
+      ]);
+    } finally {
+      metrics.restore();
+    }
   });
 
   it('sorts by relevance when sort_by is omitted or null', async () => {
@@ -1292,7 +1353,12 @@ describe.each([true, false])('sort fields with optionalQuery=%s', (optional) => 
         { sort_order: '' },
         { sort_by: '', sort_order: '' },
       ] as const) {
-        const result = await runToolContract(search, { query: 'ti:graphene', ...sort });
+        // The switch `src/index.ts` passes createApp() for this setting (#134).
+        const result = await runToolContract(
+          search,
+          { query: 'ti:graphene', ...sort },
+          { input: { blankAsUnset: accept } },
+        );
         const text = readCommonMarkText(textOf(result));
         if (accept) {
           expect(result.structuredContent).toMatchObject({ effectiveQuery: 'ti:graphene' });

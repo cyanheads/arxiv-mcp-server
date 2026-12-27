@@ -1,0 +1,278 @@
+{
+  "\"ModelNet40-C\"": {
+    "meta": {
+      "count": 74,
+      "notice": "No API key, so this request shares one free daily budget ($0.10) with everyone on your network's IP address. Get a free key with its own $1/day at https://openalex.org/settings/api and add api_key=YOUR_KEY to your requests. An AI agent can get one for its user in one call: POST https://api.openalex.org/api-keys with {\"email\": \"<your user's email>\"}; we email them a link, and the key works once they click it. Docs for agents: https://help.openalex.org/llms.txt"
+    },
+    "results": [
+      {
+        "id": "https://openalex.org/W4226335479",
+        "title": "Benchmarking Robustness of 3D Point Cloud Recognition Against Common Corruptions",
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2201.12296"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2201.12296",
+            "landing_page_url": "http://arxiv.org/abs/2201.12296",
+            "pdf_url": "https://arxiv.org/pdf/2201.12296",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          }
+        ]
+      },
+      {
+        "id": "https://openalex.org/W4409263247",
+        "title": "Test-Time Adaptation in Point Clouds: Leveraging Sampling Variation with Weight Averaging",
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2411.01116"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.1109/wacv61041.2025.00036",
+            "landing_page_url": "https://doi.org/10.1109/wacv61041.2025.00036",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4393918690"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2411.01116",
+            "landing_page_url": "http://arxiv.org/abs/2411.01116",
+            "pdf_url": "https://arxiv.org/pdf/2411.01116",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://espace2.etsmtl.ca/id/eprint/30917/",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4306402392"
+            }
+          }
+        ]
+      },
+      {
+        "id": "https://openalex.org/W4414591871",
+        "title": "Purge-Gate: Backpropagation-Free Test-Time Adaptation for Point Clouds Classification via Token Purging",
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2509.09785"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.1109/iccv51701.2025.02566",
+            "landing_page_url": "https://doi.org/10.1109/iccv51701.2025.02566",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4363607764"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2509.09785",
+            "landing_page_url": "http://arxiv.org/abs/2509.09785",
+            "pdf_url": "https://arxiv.org/pdf/2509.09785",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://espace2.etsmtl.ca/id/eprint/34099/",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4306402392"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "arxiv:2112.00167": {
+    "meta": {
+      "count": 1,
+      "notice": "No API key, so this request shares one free daily budget ($0.10) with everyone on your network's IP address. Get a free key with its own $1/day at https://openalex.org/settings/api and add api_key=YOUR_KEY to your requests. An AI agent can get one for its user in one call: POST https://api.openalex.org/api-keys with {\"email\": \"<your user's email>\"}; we email them a link, and the key works once they click it. Docs for agents: https://help.openalex.org/llms.txt"
+    },
+    "results": [
+      {
+        "id": "https://openalex.org/W4312280868",
+        "title": "Event-Based Fusion for Motion Deblurring with Cross-modal Attention",
+        "ids": {
+          "arxiv": null
+        },
+        "cited_by_count": 316,
+        "referenced_works_count": 57,
+        "locations": [
+          {
+            "doi": "https://doi.org/10.1007/978-3-031-19797-0_24",
+            "landing_page_url": "https://doi.org/10.1007/978-3-031-19797-0_24",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S106296714"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://publikationen.bibliothek.kit.edu/1000153672",
+            "pdf_url": "https://publikationen.bibliothek.kit.edu/1000153672/149801339",
+            "source": {
+              "id": "https://openalex.org/S4306401992"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://lirias.kuleuven.be/handle/20.500.12942/728810",
+            "pdf_url": "https://lirias.kuleuven.be/retrieve/ced02fbd-0738-461d-a8ea-30c497232c93",
+            "source": {
+              "id": "https://openalex.org/S7407055369"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "http://hdl.handle.net/20.500.11850/593934",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4306402302"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2112.00167",
+            "landing_page_url": "http://arxiv.org/abs/2112.00167",
+            "pdf_url": "https://arxiv.org/pdf/2112.00167",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.3929/ethz-b-000593934",
+            "landing_page_url": "https://doi.org/10.3929/ethz-b-000593934",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S7407051236"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.5445/ir/1000153672",
+            "landing_page_url": "https://doi.org/10.5445/ir/1000153672",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S7407052948"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "cites:W4312280868": {
+    "meta": {
+      "count": 135,
+      "notice": "No API key, so this request shares one free daily budget ($0.10) with everyone on your network's IP address. Get a free key with its own $1/day at https://openalex.org/settings/api and add api_key=YOUR_KEY to your requests. An AI agent can get one for its user in one call: POST https://api.openalex.org/api-keys with {\"email\": \"<your user's email>\"}; we email them a link, and the key works once they click it. Docs for agents: https://help.openalex.org/llms.txt"
+    },
+    "results": [
+      {
+        "id": "https://openalex.org/W4392543517",
+        "title": "VRT: A Video Restoration Transformer",
+        "cited_by_count": 627,
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2201.12288"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.1109/tip.2024.3372454",
+            "landing_page_url": "https://doi.org/10.1109/tip.2024.3372454",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4210173141"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/38451763",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4306525036"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2201.12288",
+            "landing_page_url": "http://arxiv.org/abs/2201.12288",
+            "pdf_url": "https://arxiv.org/pdf/2201.12288",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          }
+        ]
+      },
+      {
+        "id": "https://openalex.org/W7133203186",
+        "title": "Recurrent Video Restoration Transformer with Guided Deformable Attention",
+        "cited_by_count": 449,
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2206.02146"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.52202/068431-0028",
+            "landing_page_url": "https://doi.org/10.52202/068431-0028",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4363606243"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://proceedings.neurips.cc/paper_files/paper/2022/hash/02687e7b22abc64e651be8da74ec610e-Abstract-Conference.html",
+            "pdf_url": "https://proceedings.neurips.cc/paper_files/paper/2022/file/02687e7b22abc64e651be8da74ec610e-Paper-Conference.pdf",
+            "source": {
+              "id": "https://openalex.org/S4363606243"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2206.02146",
+            "landing_page_url": "http://arxiv.org/abs/2206.02146",
+            "pdf_url": "https://arxiv.org/pdf/2206.02146",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          }
+        ]
+      },
+      {
+        "id": "https://openalex.org/W4319866562",
+        "title": "Attention Spiking Neural Networks",
+        "cited_by_count": 426,
+        "ids": {
+          "arxiv": "https://arxiv.org/abs/2209.13929"
+        },
+        "locations": [
+          {
+            "doi": "https://doi.org/10.1109/tpami.2023.3241201",
+            "landing_page_url": "https://doi.org/10.1109/tpami.2023.3241201",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S199944782"
+            }
+          },
+          {
+            "doi": null,
+            "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/37022261",
+            "pdf_url": null,
+            "source": {
+              "id": "https://openalex.org/S4306525036"
+            }
+          },
+          {
+            "doi": "https://doi.org/10.48550/arxiv.2209.13929",
+            "landing_page_url": "http://arxiv.org/abs/2209.13929",
+            "pdf_url": "https://arxiv.org/pdf/2209.13929",
+            "source": {
+              "id": "https://openalex.org/S4306400194"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

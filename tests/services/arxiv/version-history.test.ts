@@ -18,6 +18,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { paperResource } from '@/mcp-server/resources/definitions/paper.resource.js';
 import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
 import { getArxivService, initArxivService } from '@/services/arxiv/arxiv-service.js';
 import { MirrorStore, resetStore } from '@/services/arxiv/mirror/store.js';
@@ -1277,20 +1278,58 @@ describe('arxiv_get_metadata include_versions on one deadline', () => {
     await timed(() => Promise.all(others));
   });
 
-  it('leaves a call without the flag on no deadline, as before', async () => {
+  // A lookup alone is one request, but its wait behind other callers has no bound of its own (#163).
+  it.each([
+    [
+      'a call without the flag',
+      async () => (await failure({ paper_ids: ['hep-th/9711200'] })).error,
+    ],
+    [
+      'arxiv://paper/{paperId}',
+      () =>
+        Promise.resolve(
+          paperResource.handler(
+            { paperId: 'hep-th%2F9711200' },
+            createMockContext({ errors: paperResource.errors! }) as Parameters<
+              typeof paperResource.handler
+            >[1],
+          ),
+        ).then(
+          () => undefined,
+          (err: unknown) => err,
+        ),
+    ],
+  ])('bounds %s that waits behind other callers', async (_surface, call) => {
+    serveArxiv({ api: hang });
+    const others = queueOthers(4);
+    await untilRequested();
+    const { elapsedMs, value } = await timed(call);
+
+    expect(value).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      message:
+        'Looking up arXiv papers timed out after 50000ms; its arXiv API lookup had not finished.',
+      data: { ids: ['hep-th/9711200'], timeoutMs: 50_000 },
+    });
+    expect(elapsedMs).toBeLessThan(CLIENT_REQUEST_TIMEOUT_MS - 5000);
+    expect(sent().filter((request) => request.includes('hep-th'))).toEqual([]);
+    await timed(() => Promise.all(others));
+  });
+
+  it('answers a call without the flag that waits behind other callers and still has time', async () => {
     let requests = 0;
     serveArxiv({
       api: (signal) => {
         requests += 1;
-        return requests <= 4 ? hang(signal) : answerIdList(['hep-th/9711200']);
+        return requests <= 2 ? hang(signal) : answerIdList(['hep-th/9711200']);
       },
     });
-    const others = queueOthers(4);
+    const others = queueOthers(2);
     await untilRequested();
     const { elapsedMs, value } = await timed(() => lookUp({ paper_ids: ['hep-th/9711200'] }));
     expect(value.output.papers.map((paper) => paper.id)).toEqual(['hep-th/9711200v3']);
-    // Four lookups of 15 s, each followed by the 3 s gap, went first.
-    expect(elapsedMs).toBeGreaterThanOrEqual(72_000);
+    // Two lookups of 15 s, each followed by the 3 s gap, went first.
+    expect(elapsedMs).toBeGreaterThanOrEqual(36_000);
     await Promise.all(others);
   });
 

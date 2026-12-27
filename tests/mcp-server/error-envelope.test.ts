@@ -145,6 +145,21 @@ describe('domain failure envelope', () => {
     expect(text).toContain('(reason rate_limited · retryable)');
   });
 
+  it('names the Retry-After of an HTTP 429 in whole seconds on both surfaces (#161)', async () => {
+    mockFetch.mockResolvedValue(
+      new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': '60' } }),
+    );
+
+    const result = await runToolContract(arxivSearchPapers, { query: 'all:test' });
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { reason: 'rate_limited', status: 429, retryAfter: 60, cooldownAppliedMs: 30_000 },
+    });
+    expect(textOf(result)).toContain('(reason rate_limited · retryable · retry after 60 s)');
+  });
+
   it('carries access_denied and its recovery, never a query-syntax hint, on both surfaces for an HTTP 403 (#124)', async () => {
     mockFetch.mockImplementation(
       async () =>

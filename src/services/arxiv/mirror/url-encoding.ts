@@ -89,7 +89,7 @@ function normalizeQueryTypography(query: string): string {
  * `»` (U+00BB), `＂` (U+FF02), `〝` (U+301D), `〞` (U+301E), `〟` (U+301F).
  * Double prime (`″` U+2033) and non-inter-letter single quotes are excluded.
  */
-const TYPOGRAPHIC_QUOTE: ReadonlySet<string> = new Set(
+export const TYPOGRAPHIC_QUOTE: ReadonlySet<string> = new Set(
   '\u201C\u201D\u201E\u201F\u00AB\u00BB\uFF02\u301D\u301E\u301F',
 );
 

@@ -18,6 +18,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { paperResource } from '@/mcp-server/resources/definitions/paper.resource.js';
+import { arxivGetCitations } from '@/mcp-server/tools/definitions/arxiv-get-citations.tool.js';
 import { arxivGetMetadata } from '@/mcp-server/tools/definitions/arxiv-get-metadata.tool.js';
 import { arxivReadPaper } from '@/mcp-server/tools/definitions/arxiv-read-paper.tool.js';
 import { initArxivService } from '@/services/arxiv/arxiv-service.js';
@@ -100,6 +101,18 @@ describe('whitespace-only paper IDs never reach the arXiv API (#26)', () => {
         typeof arxivReadPaper.handler
       >[1];
       await runIgnoringFailure(() => arxivReadPaper.handler(parsed.data, ctx));
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('arxiv_get_citations — paper_id', async () => {
+    const parsed = arxivGetCitations.input.safeParse({ paper_id: '   ' });
+    expect(parsed.success).toBe(false);
+    if (parsed.success) {
+      const ctx = createMockContext({ errors: arxivGetCitations.errors! }) as Parameters<
+        typeof arxivGetCitations.handler
+      >[1];
+      await runIgnoringFailure(() => arxivGetCitations.handler(parsed.data, ctx));
     }
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -704,7 +717,7 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
     expect(description).toEqual(expect.stringContaining('arXiv paper IDs, up to 1000.'));
   });
 
-  it('advertises paper_ids as its one required key, beside include_versions, with no other key allowed', () => {
+  it('advertises paper_ids as its one required key, beside its two include flags, with no other key allowed', () => {
     // The inputSchema tools/list carries; a key alias must not change it (#102).
     const schema = arxivGetMetadata.input['~standard'].jsonSchema.input({
       target: 'draft-2020-12',
@@ -722,6 +735,11 @@ describe('a malformed ID fails invalid_id before any upstream request (#41)', ()
         },
         include_versions: {
           description: expect.stringContaining('version_history'),
+          type: 'boolean',
+          default: false,
+        },
+        include_published_version: {
+          description: expect.stringContaining('published_versions'),
           type: 'boolean',
           default: false,
         },

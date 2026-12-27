@@ -3,7 +3,8 @@
  * @module mcp-server/tools/definitions/arxiv-list-categories.test
  */
 
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { arxivListCategories } from '@/mcp-server/tools/definitions/arxiv-list-categories.tool.js';
 
@@ -24,6 +25,33 @@ describe('arxivListCategories', () => {
     const result = await arxivListCategories.handler(input, ctx);
     expect(result.categories).toHaveLength(3);
     expect(result.categories.every((c) => c.group === 'econ')).toBe(true);
+  });
+
+  it('returns every category for an empty group, as when it is omitted (#134)', async () => {
+    const omitted = await runToolContract(arxivListCategories, {});
+    const blank = await runToolContract(arxivListCategories, { group: '' } as never);
+    expect(blank.structuredContent).toMatchObject({ totalCount: 155 });
+    expect(blank).toEqual(omitted);
+  });
+
+  it('reads a group in another case or padded as the one it names', async () => {
+    for (const group of ['ECON', ' econ ']) {
+      const result = await runToolContract(arxivListCategories, { group } as never);
+      expect(result.structuredContent, group).toMatchObject({
+        totalCount: 3,
+        categories: [{ group: 'econ' }, { group: 'econ' }, { group: 'econ' }],
+      });
+    }
+  });
+
+  it('refuses a blank-looking or unknown group on both surfaces', async () => {
+    for (const group of ['  ', 'economics']) {
+      const result = await runToolContract(arxivListCategories, { group } as never);
+      expect(result.structuredContent, group).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(JSON.stringify(result.content)).toContain('group');
+    }
   });
 
   it('populates totalCount enrichment', async () => {

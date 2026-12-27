@@ -4,9 +4,11 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { importTimeSwitches } from '@/config/import-time-switches.js';
 import { getServerConfig } from '@/config/server-config.js';
+import { maxResultsSchema } from '@/mcp-server/tools/max-results.js';
 import { getArxivService } from '@/services/arxiv/arxiv-service.js';
 import { wordlessOperands } from '@/services/arxiv/mirror/query.js';
 import { MIRROR_SEARCH_MATCH_CAP } from '@/services/arxiv/mirror/store.js';
@@ -51,49 +53,6 @@ function maxResultsDescription(clamp: boolean): string {
     : `At most ${PAGE_CAP} per call. When`;
   return `Maximum results to return. Default 10. ${limit} more matches exist the response says how to reach them — the start of the next page, or date windows once paging cannot reach them all. arXiv serves only the first ${ARXIV_API_RESULT_LIMIT} results of a query, so a page reaching past result ${ARXIV_API_RESULT_LIMIT} can come back cut short at it, and the response says so. Each result includes title, authors, abstract, and metadata — keep low to limit response size.`;
 }
-
-/**
- * `max_results`: an integer from 1 up. With `ARXIV_CLAMP_LIMITS` on (the
- * default) it advertises no maximum and the handler serves a larger value at
- * {@link PAGE_CAP}; off, it advertises and enforces `maximum: PAGE_CAP`.
- * `.int()` would advertise and enforce `Number.MAX_SAFE_INTEGER`, so the
- * integer test is a `.check()` that `.meta()` advertises as `type: 'integer'`.
- * The advertised `maximum` and description are getters, read each time
- * tools/list is emitted, by which time `setup()` has parsed the config (#120).
- */
-const MaxResultsSchema = z
-  .number()
-  .min(1)
-  .check((payload) => {
-    if (!Number.isInteger(payload.value)) {
-      payload.issues.push({
-        code: 'invalid_type',
-        expected: 'int',
-        format: 'safeint',
-        input: payload.value,
-      });
-    } else if (!getServerConfig().clampLimits && payload.value > PAGE_CAP) {
-      payload.issues.push({
-        code: 'too_big',
-        origin: 'number',
-        maximum: PAGE_CAP,
-        inclusive: true,
-        input: payload.value,
-      });
-    }
-  })
-  .meta({
-    type: 'integer',
-    get maximum() {
-      return getServerConfig().clampLimits ? undefined : PAGE_CAP;
-    },
-  })
-  .default(10)
-  .meta({
-    get description() {
-      return maxResultsDescription(getServerConfig().clampLimits);
-    },
-  });
 
 /**
  * The `category` description. With `ARXIV_NORMALIZE_CATEGORY_CASE` on (the
@@ -179,28 +138,11 @@ const OptionalQuerySchema = z.preprocess(blankAsAbsent, QueryText.optional()).me
 });
 
 /**
- * The search schema switches as this module reads them at import, before `setup()`
- * parses the config. A malformed `ARXIV_*` variable fails that parse here as
- * well; the error is left to `setup()`, which parses again, names the variable
- * in its configuration banner, and stops startup before any schema serves.
- */
-function searchInputAtLoad() {
-  try {
-    return getServerConfig();
-  } catch (err) {
-    if (err instanceof McpError && err.code === JsonRpcErrorCode.ConfigurationError) {
-      return { optionalQuery: true, acceptBlankSort: true };
-    }
-    throw err;
-  }
-}
-
-/**
  * Select the query requirement and sort enums together. Only the field schemas
  * convey both to tools/list, and tool() emits them as it defines the tool,
  * so even a lazy field resolves at import.
  */
-const { optionalQuery, acceptBlankSort } = searchInputAtLoad();
+const { optionalQuery, acceptBlankSort } = importTimeSwitches();
 const QuerySchema = optionalQuery ? OptionalQuerySchema : RequiredQuerySchema;
 const blankSortChoice: readonly ''[] = acceptBlankSort ? [''] : [];
 const DEFAULT_SORT_BY = 'relevance';
@@ -350,7 +292,7 @@ export const arxivSearchPapers = tool('arxiv_search_papers', {
             return categoryDescription(getServerConfig().normalizeCategoryCase);
           },
         }),
-      max_results: MaxResultsSchema,
+      max_results: maxResultsSchema(PAGE_CAP, maxResultsDescription),
       // lint:mcp reads .describe() on the preprocess; tools/list drops a .default() outside it.
       sort_by: z
         .preprocess(

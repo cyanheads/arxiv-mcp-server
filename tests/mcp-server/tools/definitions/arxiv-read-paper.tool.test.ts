@@ -967,7 +967,23 @@ describe('arxivReadPaper — the body reads back byte-for-byte from its fence (#
 });
 
 describe('arxivReadPaper — find (#128, #156)', () => {
-  it.each(['', '  ', ' x ', '🚀'])('rejects %j before fetching', async (find) => {
+  it('reads the page and outline for an empty string, as when find is omitted (#134)', async () => {
+    mockReadContent.mockResolvedValue({
+      ...MOCK_CONTENT,
+      outline: [{ level: 2, title: '1 Introduction', start: 12 }],
+    });
+    const omitted = await runToolContract(arxivReadPaper, { paper_id: '2401.12345' });
+    const blank = await runToolContract(arxivReadPaper, { paper_id: '2401.12345', find: '' });
+
+    expect(blank.isError).not.toBe(true);
+    expect(blank).toEqual(omitted);
+    expect(blank.structuredContent).toMatchObject({ outline: [{ title: '1 Introduction' }] });
+    const [first, second] = mockReadContent.mock.calls as unknown[][];
+    expect(second?.slice(0, 2)).toEqual(first?.slice(0, 2));
+    expect(second?.[1]).not.toHaveProperty('find', '');
+  });
+
+  it.each(['  ', ' x ', '🚀'])('rejects %j before fetching', async (find) => {
     const result = await runToolContract(arxivReadPaper, { paper_id: '2401.12345', find });
     expect(result.isError).toBe(true);
     expect(mockReadContent).not.toHaveBeenCalled();
@@ -998,6 +1014,8 @@ describe('arxivReadPaper — find (#128, #156)', () => {
       'at least 2 searchable characters',
     ],
     ['leading combining mark + space + one letter', '\u0301 a', 'at least 2 searchable characters'],
+    ['a decomposed negated relation', '=\u0338', 'at least 2 searchable characters'],
+    ['a slashed letter', 'D\u0338', 'at least 2 searchable characters'],
     [
       'one letter + space + trailing combining mark',
       'a \u0302',
@@ -1100,6 +1118,34 @@ describe('arxivReadPaper — find (#128, #156)', () => {
     const slice = await readText({ paper_id: '2401.12345' });
     expect(slice.structured).not.toHaveProperty('notice');
     expect(slice.trailer).toBeUndefined();
+  });
+
+  it.each([
+    ['arxiv_html', true],
+    ['ar5iv', true],
+    ['pdf_text', false],
+  ] as const)(
+    'says how a zero-match %s body spells a negated relation (#160)',
+    async (source, tex) => {
+      mockReadContent.mockResolvedValue({
+        ...MOCK_CONTENT,
+        source,
+        content: '',
+        matches: [],
+        total_matches: 0,
+        matches_truncated: false,
+      });
+      const { structured, trailer } = await readText({ paper_id: '2401.12345', find: 'NP ≠ coNP' });
+      expect(structured.notice?.includes('TeX')).toBe(tex);
+      expect(structured.notice?.includes('markup')).toBe(tex);
+      expect(structured.notice).toContain('hyphen');
+      if (tex) expect(structured.notice).toContain(String.raw`\neq`);
+      expect(trailer).toContain(structured.notice);
+    },
+  );
+
+  it('says a negation slash is kept (#160)', () => {
+    expect(arxivReadPaper.input.shape.find.description).toContain('= does not find ≠');
   });
 
   it('documents folded find behavior in tool input descriptions (#156)', () => {

@@ -146,10 +146,10 @@ export const ARXIV_API_RESULT_LIMIT = 10_000;
  * - `version_not_served` — the ID pins a superseded version of an old-style
  *   paper that arXiv's API answered HTTP 500 for; the version exists, and
  *   `detail` names the latest one. See issue #53.
- * - `live_lookup_failed` — the local mirror could not serve the ID and the
- *   live lookup it fell back to failed (arXiv unavailable, timed out, or
- *   throttled); `detail` names the failure, and a later call may serve it.
- *   See issue #67.
+ * - `live_lookup_failed` — the live lookup failed (arXiv unavailable, timed out,
+ *   or throttled) for an ID the local mirror could not serve, or failed in any way
+ *   for a paper OpenAlex found; `detail` names the failure, and a later call may serve it.
+ *   See issues #67, #163.
  * - `invalid_id` — the input is not an arXiv identifier in any accepted
  *   spelling, so it was never looked up. See issue #41.
  */
@@ -173,6 +173,58 @@ export interface PaperLookupMiss {
   id: string;
   reason: PaperNotFoundReason;
 }
+
+/** What OpenAlex adds to a paper it found, on the paper's row and on its `not_found` entry alike. */
+const SharedWithSchema = z
+  .array(z.string())
+  .optional()
+  .describe(
+    'Other arXiv papers OpenAlex keeps in the same record, as IDs without a version. What OpenAlex found may be about one of them rather than this paper. Absent when there are none.',
+  );
+const CitedByCountSchema = z
+  .number()
+  .optional()
+  .describe(
+    "How many works cite this paper, on arXiv or not, by OpenAlex's count. Absent when OpenAlex gives none.",
+  );
+
+/** A paper found through OpenAlex, its metadata arXiv's. See issue #163. */
+export const FoundPaperSchema = PaperMetadataSchema.extend({
+  shared_with: SharedWithSchema,
+}).describe('A matching paper with its arXiv metadata.');
+
+/** A paper OpenAlex found that no metadata came back for, with what OpenAlex knows of it. */
+export const FoundPaperMissSchema = z
+  .object({
+    id: z.string().describe('arXiv paper ID without a version (e.g., "2401.12345").'),
+    title: z
+      .string()
+      .optional()
+      .describe("Title in OpenAlex, which can differ from arXiv's; absent when OpenAlex has none."),
+    reason: PaperNotFoundReasonSchema,
+    detail: z
+      .string()
+      .optional()
+      .describe('What went wrong, and whether the same call can serve the paper later.'),
+    shared_with: SharedWithSchema,
+  })
+  .describe('A paper OpenAlex found whose arXiv metadata could not be returned.');
+
+/** {@link FoundPaperSchema} for a citation list, which OpenAlex counts citations for. See issue #164. */
+export const CitationSchema = FoundPaperSchema.extend({
+  cited_by_count: CitedByCountSchema,
+}).describe('A citing or cited paper with its arXiv metadata.');
+
+/** {@link FoundPaperMissSchema} for a citation list. */
+export const CitationMissSchema = FoundPaperMissSchema.extend({
+  cited_by_count: CitedByCountSchema,
+}).describe('A citing or cited paper whose arXiv metadata could not be returned.');
+
+/** A row of either list: only a request that asks OpenAlex for citation counts gets them. */
+export type FoundPaper = z.infer<typeof CitationSchema>;
+
+/** A `not_found` entry of either list. */
+export type FoundPaperMiss = z.infer<typeof CitationMissSchema>;
 
 /**
  * One paper's dated versions, license URI, and report number, or the reason
@@ -236,6 +288,97 @@ export const VersionHistorySchema = z
   );
 
 export type VersionHistory = z.infer<typeof VersionHistorySchema>;
+
+/**
+ * Why OpenAlex could not answer, whatever was asked of it. Every tool that asks
+ * OpenAlex reports a failure under one of these.
+ */
+export const OpenAlexFailureReasonSchema = z
+  .enum([
+    'openalex_budget_spent',
+    'openalex_rate_limited',
+    'openalex_key_rejected',
+    'openalex_unavailable',
+  ])
+  .describe(
+    "Why OpenAlex could not answer: openalex_budget_spent (this server's daily request budget is used up), openalex_rate_limited (too many requests at once), openalex_key_rejected (the API key this server is set up with), or openalex_unavailable (an outage, or no answer in time).",
+  );
+
+export type OpenAlexFailureReason = z.infer<typeof OpenAlexFailureReasonSchema>;
+
+/**
+ * The journal or conference version OpenAlex links to one arXiv paper, or the
+ * reason there is none to give. The tool layer advertises it verbatim as its
+ * `published_versions` entry. The entry with a reason comes first in the union:
+ * every field but `id` of the other can be absent, so it would match both. See
+ * issue #165.
+ */
+export const PublishedVersionSchema = z
+  .union([
+    z
+      .object({
+        id: z.string().describe('arXiv paper ID without a version (e.g., "1409.4190").'),
+        reason: z
+          .enum(['no_published_version', 'not_in_openalex', 'record_unreadable'])
+          .describe(
+            "no_published_version: OpenAlex has the paper but names no journal, conference, or book it appeared in, or only a repository that holds a copy. The paper can still be published, since OpenAlex misses some. not_in_openalex: OpenAlex has no record under the paper's arXiv DOI. record_unreadable: OpenAlex answered, but what it says about this paper could not be read, so it may have a published version.",
+          ),
+      })
+      .describe('A paper with no published version to return.'),
+    z
+      .object({
+        id: z.string().describe('arXiv paper ID without a version (e.g., "2410.02908").'),
+        title: z
+          .string()
+          .optional()
+          .describe(
+            "Title in OpenAlex, which can differ from arXiv's; absent when OpenAlex has none.",
+          ),
+        venue: z
+          .string()
+          .optional()
+          .describe(
+            'Journal, proceedings, or book it appeared in, as its publisher names it (e.g., "Nature"); absent when OpenAlex has none.',
+          ),
+        year: z
+          .number()
+          .int()
+          .optional()
+          .describe(
+            "Year it was first published online, so it can be a year before the printed issue's; absent when OpenAlex has none, or has only the preprint's.",
+          ),
+        doi: z
+          .string()
+          .optional()
+          .describe(
+            'DOI of the published version (e.g., "10.1038/s41586-025-09318-y"); absent when OpenAlex has none, as for many conference papers.',
+          ),
+        url: z
+          .string()
+          .optional()
+          .describe(
+            'Link to the published version: its DOI link, or its page at the publisher when it has no DOI. Absent when OpenAlex has neither.',
+          ),
+        retracted: z
+          .literal(true)
+          .optional()
+          .describe(
+            'Present and true when OpenAlex marks the work as retracted. Its absence does not establish that it was not.',
+          ),
+        shared_with: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Other arXiv papers OpenAlex keeps in the same record, as IDs without a version. The published version may belong to one of them rather than to this paper. Absent when there are none.',
+          ),
+      })
+      .describe('A paper OpenAlex links to a published version.'),
+  ])
+  .describe(
+    "One paper's journal or conference version, or the reason there is none to give in its place.",
+  );
+
+export type PublishedVersion = z.infer<typeof PublishedVersionSchema>;
 
 export interface PaperLookupResult {
   /**
@@ -400,4 +543,37 @@ export function formatPaper(p: PaperMetadata): string {
   lines.push(`Abstract: ${markdownLink(p.abstract_url, p.abstract_url)}`);
   lines.push(`PDF: ${markdownLink(p.pdf_url, p.pdf_url)}`);
   return lines.join('\n');
+}
+
+/** What OpenAlex adds to a paper it found, one statement each. */
+function foundPaperNotes({
+  cited_by_count,
+  shared_with,
+}: Pick<FoundPaper, 'cited_by_count' | 'shared_with'>): string[] {
+  const notes: string[] = [];
+  if (cited_by_count !== undefined) notes.push(`Cited by (OpenAlex): ${cited_by_count}`);
+  if (shared_with) {
+    const ids = shared_with.map((id) => `arXiv:${escapeMarkdownInline(id)}`).join(', ');
+    notes.push(`Same OpenAlex record as: ${ids}`);
+  }
+  return notes;
+}
+
+/** {@link formatPaper}, then what OpenAlex adds to the paper. */
+export function formatFoundPaper(paper: FoundPaper): string {
+  return [formatPaper(paper), ...foundPaperNotes(paper)].join('\n');
+}
+
+/**
+ * One list item for a paper with no metadata. Its title is upstream text and
+ * mostly TeX, so it sits in a code span as {@link formatPaper} puts one there.
+ */
+export function formatFoundPaperMiss(miss: FoundPaperMiss): string {
+  const facts = [
+    miss.title && markdown().inlineCode(miss.title).build(),
+    ...foundPaperNotes(miss),
+    miss.detail && escapeMarkdownInline(miss.detail),
+  ].filter(Boolean);
+  const head = `- arXiv:${escapeMarkdownInline(miss.id)} (${miss.reason})`;
+  return facts.length > 0 ? `${head}: ${facts.join(' | ')}` : head;
 }

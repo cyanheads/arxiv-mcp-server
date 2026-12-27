@@ -5,6 +5,7 @@
  * @module services/arxiv/arxiv-service
  */
 
+import { join, resolve } from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   invalidRequest,
@@ -26,6 +27,8 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { XMLParser } from 'fast-xml-parser';
 import { getServerConfig } from '@/config/server-config.js';
+import { USER_AGENT } from '@/services/user-agent.js';
+import { type CallDeadline, callSignal, requestSignal, startDeadline } from './call-deadline.js';
 import {
   canonicalCategory,
   categorySearchTerm,
@@ -75,6 +78,7 @@ import { splitAuthors } from './mirror/tex2utf.js';
 import { readUrlEncoding } from './mirror/url-encoding.js';
 import { noSuchPaperMessage } from './paper-id.js';
 import { extractInWorker, type PdfTextExtractor } from './pdf-text.js';
+import { assertNameFree, pdfFileName, prepareFolder, writeNewFile } from './save-file.js';
 import {
   ARXIV_API_RESULT_LIMIT,
   type MetadataProvenance,
@@ -104,13 +108,6 @@ import {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-/**
- * User-Agent identifying this client to arXiv. arXiv's API guidance and
- * established community clients (e.g. arxiv.py) include a descriptive UA so
- * arXiv operators can identify and contact maintainers if a client misbehaves.
- */
-const USER_AGENT = 'arxiv-mcp-server (+https://github.com/cyanheads/arxiv-mcp-server)';
 
 /** An arXiv service whose requests share the API queue: what it is asked for, and its name in failures. */
 interface QueuedService {
@@ -170,21 +167,6 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Parse an HTTP `Retry-After` header (RFC 9110 §10.2.3). Accepts both
- * delta-seconds (`"60"`) and HTTP-date (`"Wed, 21 Oct 2015 07:28:00 GMT"`)
- * formats. Returns the wait duration in milliseconds, or `null` if the value
- * is unparseable.
- */
-function parseRetryAfter(value: string): number | null {
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) {
-    return Number.parseInt(trimmed, 10) * 1000;
-  }
-  const date = Date.parse(trimmed);
-  return Number.isNaN(date) ? null : Math.max(0, date - Date.now());
-}
-
-/**
  * Whether `err` is arXiv throttling or refusing this server rather than failing
  * one request: an explicit throttle, a hang, or an HTTP 403. Whatever is asked
  * next meets the same answer. {@link isArxivTransient} says why for each.
@@ -226,52 +208,52 @@ function isArxivTransient(err: unknown): boolean {
 }
 
 /**
- * One deadline for a whole `readContent` call: the metadata lookup (its wait for
- * the API queue included), every content rung, each retry, and the waits between
- * them. Per-request timeouts alone cannot bound the read, since it chains the
- * lookup and up to three content requests, retries the lookup, and replays the
- * content chain once. Every request and wait the read makes carries `signal`, so
- * it settles once `ARXIV_READ_TIMEOUT_MS` has passed, inside the request timeout
- * of the client waiting on it. See #69. `getPapersWithVersions` runs its lookup
- * and the history requests after it on one too (#139).
+ * A `readContent` call's deadline: it chains the lookup and up to three content
+ * requests, retries the lookup, and replays the content chain once. See #69.
  */
-interface ReadDeadline {
-  /** The `Timeout` the read fails with once `signal` has fired; `detail` says what was pending. */
-  exceeded(detail: string): McpError;
-  /** Aborts once the read's time is up. */
-  readonly signal: AbortSignal;
-}
-
-/** Start a call's deadline; `call` and `data` are how its `Timeout` names the call. */
-function startDeadline(
-  call: string,
-  data: Record<string, unknown>,
-  timeoutMs: number,
-): ReadDeadline {
-  const signal = AbortSignal.timeout(timeoutMs);
-  return {
-    signal,
-    exceeded: (detail) =>
-      timeout(
-        `${call} timed out after ${timeoutMs}ms; ${detail}.`,
-        { ...data, timeoutMs },
-        { cause: signal.reason },
-      ),
-  };
-}
-
-function startReadDeadline(paperId: string, timeoutMs: number): ReadDeadline {
+function startReadDeadline(paperId: string, timeoutMs: number): CallDeadline {
   return startDeadline(`Reading arXiv paper '${paperId}'`, { paperId }, timeoutMs);
 }
 
-/** The signal a call's waits end on: the caller's, joined by the read's deadline when it has one. */
-function callSignal(ctx: Context, deadline?: ReadDeadline): AbortSignal {
-  return deadline ? AbortSignal.any([ctx.signal, deadline.signal]) : ctx.signal;
+/** The deadline of a lookup by ID that is a whole call of its own. */
+function startLookupDeadline(ids: readonly string[]): CallDeadline {
+  return startDeadline('Looking up arXiv papers', { ids }, getServerConfig().readTimeoutMs);
 }
 
-/** One request's signal: the call's, plus the request's own timeout. */
-function requestSignal(ctx: Context, timeoutMs: number, deadline?: ReadDeadline): AbortSignal {
-  return AbortSignal.any([callSignal(ctx, deadline), AbortSignal.timeout(timeoutMs)]);
+/**
+ * Run a call's content requests, replaying them once after 2 s when they fail in
+ * a way a replay can mend, under the same fail-fast-on-rate-limit policy as API
+ * calls ({@link isArxivTransient}). The replay and the wait before it draw on the
+ * deadline's time left.
+ */
+function withContentRetry<T>(
+  fetchContent: () => Promise<T>,
+  operation: string,
+  ctx: Context,
+  deadline: CallDeadline,
+): Promise<T> {
+  return withRetry(fetchContent, {
+    operation,
+    context: ctx as unknown as RequestContext,
+    signal: callSignal(ctx, deadline),
+    isTransient: isArxivTransient,
+    maxRetries: 1,
+    baseDelayMs: 2000,
+  }).catch((err: unknown) => {
+    // A wait the deadline cut short ends with the deadline's own reason.
+    throw err === deadline.signal.reason
+      ? deadline.exceeded('it was waiting to retry its content requests')
+      : err;
+  });
+}
+
+/**
+ * Whether `bytes` are a PDF. Readers, pdf.js among them, accept its header
+ * anywhere in the first 1,024 bytes, so a file `arxiv_read_paper` can read is
+ * never refused here.
+ */
+function isPdf(bytes: Uint8Array): boolean {
+  return Buffer.from(bytes.subarray(0, 1024)).includes('%PDF-');
 }
 
 /** Whether `work` is still pending `ms` after this call; settling either way ends the wait. */
@@ -311,7 +293,7 @@ function requestFailure(
   err: unknown,
   ctx: Context,
   site: RequestSite,
-  deadline?: ReadDeadline,
+  deadline?: CallDeadline,
 ): McpError {
   if (ctx.signal.aborted) throw ctx.signal.reason;
   if (deadline?.signal.aborted) {
@@ -339,13 +321,61 @@ async function serverErrorFailure(
   signal: AbortSignal,
   ctx: Context,
   site: RequestSite,
-  deadline: ReadDeadline,
+  deadline: CallDeadline,
 ): Promise<McpError> {
   const failure = await httpErrorFromResponse(response, {
     service,
     codeOverride: (s) => (s >= 500 && s < 600 ? JsonRpcErrorCode.ServiceUnavailable : undefined),
   });
   return signal.aborted ? requestFailure(signal.reason, ctx, site, deadline) : failure;
+}
+
+/** Whether an HTML page was cut off on its way here: it opens `<html>` and never closes it. */
+function isCutPage(html: string): boolean {
+  return /<html\b/i.test(html) && !/<\/html\s*>/i.test(html);
+}
+
+/**
+ * Request an HTML render. `content` is set on a 200, and `failure` is how the
+ * request failed, for the rung to throw or hold; a cancellation or the read's
+ * deadline throws.
+ *
+ * A page cut off upstream can arrive as a shorter 200 rather than an error: a
+ * compressed body whose transfer still ends cleanly decodes to what came. So a
+ * page cut before its `</html>` is requested once more. The same page again is how
+ * the site has it and is served; a different one, cut short too, fails as the
+ * dropped connection it is.
+ */
+async function fetchHtmlPage(
+  url: string,
+  redirect: 'follow' | 'manual',
+  ctx: Context,
+  site: RequestSite,
+  deadline: CallDeadline,
+): Promise<{ failure: McpError } | { content?: string; response: Response; signal: AbortSignal }> {
+  let cutPage: string | undefined;
+  for (;;) {
+    const signal = requestSignal(ctx, site.timeoutMs, deadline);
+    let response: Response;
+    let content: string;
+    try {
+      response = await fetch(url, {
+        signal,
+        redirect,
+        headers: { 'user-agent': USER_AGENT, accept: 'text/html' },
+      });
+      if (!response.ok) return { response, signal };
+      content = await response.text();
+    } catch (err) {
+      return { failure: requestFailure(err, ctx, site, deadline) };
+    }
+    if (!isCutPage(content) || content === cutPage) return { content, response, signal };
+    if (cutPage !== undefined) {
+      return { failure: serviceUnavailable(`${site.label} cut the page short twice`, site.data) };
+    }
+    cutPage = content;
+    ctx.log.debug(`${site.label} page ended before </html>; requesting it again`, site.data);
+  }
 }
 
 /**
@@ -570,22 +600,25 @@ function isLiveOutage(err: unknown): err is McpError {
 }
 
 /**
- * Explain an ID the mirror could not serve whose live lookup failed: name the
- * failure, say a later call may serve it, and name the version the mirror
- * holds when it holds the paper at another one. See issue #67.
+ * Explain an ID whose live lookup failed: name the failure, say a later call may
+ * serve it, and name the version the mirror holds when it holds the paper at
+ * another one. `rows` is absent when no mirror was read. See issue #67.
  */
 function describeLiveLookupFailure(
   id: string,
-  rows: readonly PaperRow[],
+  rows: readonly PaperRow[] | undefined,
   err: McpError,
 ): PaperLookupMiss {
   const stored =
-    parseVersion(id) === undefined ? undefined : rows.find((row) => row.id === stripVersion(id));
+    parseVersion(id) === undefined ? undefined : rows?.find((row) => row.id === stripVersion(id));
+  const failure = err.message.replace(/\.$/, '');
   return {
     id,
     reason: 'live_lookup_failed',
     detail: [
-      `The local mirror cannot serve this ID, and the live arXiv lookup for it failed: ${err.message}.`,
+      rows
+        ? `The local mirror cannot serve this ID, and the live arXiv lookup for it failed: ${failure}.`
+        : `The arXiv lookup for this ID failed: ${failure}.`,
       'The same call made again may serve it.',
       stored &&
         `The mirror holds version ${stored.version}: request '${stored.id}v${stored.version}' to read that one now.`,
@@ -778,6 +811,18 @@ function foldCategoryCodes(
 // ArxivService
 // ---------------------------------------------------------------------------
 
+/** A paper's PDF as saved to disk, with the provenance of its ID and title. */
+export type SavedPaper = {
+  abstract_url: string;
+  filename: string;
+  paper_id: string;
+  /** Absolute. */
+  path: string;
+  size_bytes: number;
+  /** Absent for a superseded pre-2007 version whose metadata arXiv's API will not return. */
+  title?: string;
+} & MetadataProvenance;
+
 /** Hooks the server wires into the service at setup. */
 export interface ArxivServiceOptions {
   /**
@@ -937,10 +982,11 @@ export class ArxivService {
     });
 
     const withdraw = new AbortController();
-    const withdrawal: ReadDeadline = {
+    const withdrawal: CallDeadline = {
       signal: withdraw.signal,
       // Reaches no caller: a search is withdrawn only once the mirror has answered it.
       exceeded: (detail) => timeout(`The arXiv search was withdrawn; ${detail}.`),
+      remainingMs: () => Number.POSITIVE_INFINITY,
     };
     const live = withRetry(
       async (): Promise<SearchResult> => {
@@ -1238,9 +1284,32 @@ export class ArxivService {
     };
   }
 
-  /** Get full metadata for one or more papers by arXiv ID. */
-  async getPapers(ids: string[], ctx: Context): Promise<PaperLookupResult> {
-    const { result } = await this.lookUpPapers(ids, ctx);
+  /**
+   * Get full metadata for one or more papers by arXiv ID. The lookup runs on
+   * `deadline`, or on its own `ARXIV_READ_TIMEOUT_MS`: the lookup is one request
+   * and its retry, but its wait behind other callers' requests has no other bound.
+   */
+  async getPapers(
+    ids: string[],
+    ctx: Context,
+    deadline: CallDeadline = startLookupDeadline(ids),
+  ): Promise<PaperLookupResult> {
+    const { result } = await this.lookUpPapers(ids, ctx, deadline);
+    return result;
+  }
+
+  /**
+   * {@link getPapers} for papers another source found (#163, #164). No arXiv
+   * failure costs the caller a hit, an outage or a lookup it rejects: every ID
+   * left unanswered, all of them included, is in `not_found` as
+   * `live_lookup_failed`. Only a cancelled call fails.
+   */
+  async getFoundPapers(
+    ids: string[],
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<PaperLookupResult> {
+    const { result } = await this.lookUpPapers(ids, ctx, deadline, true);
     return result;
   }
 
@@ -1260,11 +1329,7 @@ export class ArxivService {
    * the mirror lacks, so a paper it has no record of is `not_in_arxiv` (#143).
    */
   async getPapersWithVersions(ids: string[], ctx: Context): Promise<PaperLookupResult> {
-    const deadline = startDeadline(
-      'Looking up arXiv papers',
-      { ids },
-      getServerConfig().readTimeoutMs,
-    );
+    const deadline = startLookupDeadline(ids);
     const { result, liveFailure } = await this.lookUpPapers(ids, ctx, deadline);
     const { histories, unrecorded } = await this.fetchVersionHistories(
       historyTargets(ids, result),
@@ -1299,7 +1364,7 @@ export class ArxivService {
     targets: readonly HistoryTarget[],
     refused: boolean,
     ctx: Context,
-    deadline: ReadDeadline,
+    deadline: CallDeadline,
   ): Promise<{ histories: VersionHistory[]; unrecorded: ReadonlySet<string> }> {
     const { mirrorOaiBaseUrl } = getServerConfig();
     const histories: VersionHistory[] = [];
@@ -1334,27 +1399,53 @@ export class ArxivService {
 
   /**
    * The lookup behind {@link getPapers}: the mirror's rows when it is ready, the
-   * live API for the rest. `liveFailure` is the outage that left some of a
-   * mirror-served batch as `live_lookup_failed`. With a `deadline`, every live
-   * request and wait draws on it.
+   * live API for the rest, every live request and wait on `deadline`.
+   * `liveFailure` is the failure that left IDs as `live_lookup_failed`: an outage
+   * for some of a mirror-served batch, or with `keepsEveryId` any arXiv failure for
+   * any of them (#67, #163).
    */
   private async lookUpPapers(
     ids: string[],
     ctx: Context,
-    deadline?: ReadDeadline,
+    deadline: CallDeadline,
+    keepsEveryId = false,
   ): Promise<{ liveFailure?: McpError; result: PaperLookupResult }> {
-    const lookUpLive = async (wanted: string[]) => {
+    /** Look `wanted` up live; `rows` is what the mirror holds, absent when it was not read. */
+    const lookUpLive = async (
+      wanted: string[],
+      rows?: readonly PaperRow[],
+    ): Promise<{ liveFailure?: McpError; result: PaperLookupResult }> => {
       try {
-        return await this.fetchLivePapers(wanted, ctx, deadline);
-      } catch (err) {
+        return { result: await this.fetchLivePapers(wanted, ctx, deadline) };
+      } catch (cause) {
+        // A cancelled call fails as cancelled, never as the request it cut off.
+        if (ctx.signal.aborted) throw ctx.signal.reason;
         // A wait for the API queue or a retry ends with the deadline's own reason.
-        throw deadline && err === deadline.signal.reason
-          ? deadline.exceeded('its arXiv API lookup had not finished')
-          : err;
+        const err =
+          cause === deadline.signal.reason
+            ? deadline.exceeded('its arXiv API lookup had not finished')
+            : cause;
+        // An outage leaves the mirror's answers standing and names the IDs it
+        // left unanswered. A lookup arXiv rejected fails, and so does one nothing
+        // was found for, unless the caller has the papers from elsewhere: then
+        // which papers they are is already an answer. See #67, #163.
+        if (!(err instanceof McpError)) throw err;
+        if (!keepsEveryId && (!isLiveOutage(err) || wanted.length === ids.length)) throw err;
+        ctx.log.warning('Live lookup failed; returning the papers found without it', {
+          missing: wanted,
+          error: err.message,
+        });
+        return {
+          liveFailure: err,
+          result: {
+            papers: [],
+            not_found: wanted.map((id) => describeLiveLookupFailure(id, rows, err)),
+          },
+        };
       }
     };
     const ready = await tryReadyMirror(ctx, this.options.onMirrorSchemaOutdated);
-    if (!ready) return { result: await lookUpLive(ids) };
+    if (!ready) return lookUpLive(ids);
 
     const config = getServerConfig();
     // The mirror is keyed by base ID and stores the latest version only, so the
@@ -1370,7 +1461,7 @@ export class ArxivService {
       // mirror that cannot answer.
       if (!isDriverError(err)) throw err;
       ctx.log.warning('Mirror lookup failed; using live API', { error: err.message });
-      return { result: await lookUpLive(ids) };
+      return lookUpLive(ids);
     }
     const slots = resolveRequestedIds(ids, rows.map(rowToMetadata), (p) => p.id);
     // Taken before the live lookup below fills the empty slots.
@@ -1384,30 +1475,13 @@ export class ArxivService {
     if (missingIndices.length > 0 && config.mirrorFallbackLive) {
       const missing = missingIndices.map((i) => ids[i] ?? '');
       ctx.log.info('Mirror miss; falling back to live', { missing });
-      let live: PaperLookupResult;
-      try {
-        live = await lookUpLive(missing);
-      } catch (err) {
-        // An outage on the live patch-up leaves the mirror's answers standing
-        // and names the IDs it left unanswered. A cancelled call, a lookup arXiv
-        // rejected, and a call the mirror answered none of still fail. See #67.
-        if (ctx.signal.aborted) throw ctx.signal.reason;
-        if (!isLiveOutage(err) || missing.length === ids.length) throw err;
-        liveFailure = err;
-        ctx.log.warning('Live fallback failed; returning the papers the mirror served', {
-          missing,
-          error: err.message,
-        });
-        live = {
-          papers: [],
-          not_found: missing.map((id) => describeLiveLookupFailure(id, rows, err)),
-        };
-      }
-      const resolved = resolveRequestedIds(missing, live.papers, (p) => p.id);
+      const live = await lookUpLive(missing, rows);
+      liveFailure = live.liveFailure;
+      const resolved = resolveRequestedIds(missing, live.result.papers, (p) => p.id);
       for (const [k, slotIndex] of missingIndices.entries()) {
         slots[slotIndex] = resolved[k];
       }
-      liveMisses = new Map(live.not_found?.map((miss) => [miss.id, miss] as const));
+      liveMisses = new Map(live.result.not_found?.map((miss) => [miss.id, miss] as const));
     }
 
     const papers = slots.filter((p): p is PaperMetadata => p !== undefined);
@@ -1440,13 +1514,12 @@ export class ArxivService {
    * returns. Every other failure keeps the one identical retry, so a lookup
    * sends at most two requests. See issue #53.
    *
-   * A read, and a lookup that reads version histories after it, passes its
-   * `deadline`, which the requests and the wait between them draw on.
+   * The requests and the wait between them draw on the call's `deadline`.
    */
   private async fetchLivePapers(
     ids: string[],
     ctx: Context,
-    deadline?: ReadDeadline,
+    deadline: CallDeadline,
   ): Promise<PaperLookupResult> {
     const holdsOldStylePin = ids.some(isPinnedOldStyleId);
     let attempts = 0;
@@ -1528,7 +1601,7 @@ export class ArxivService {
   private async requestIdList(
     ids: readonly string[],
     ctx: Context,
-    deadline?: ReadDeadline,
+    deadline: CallDeadline,
   ): Promise<PaperMetadata[]> {
     const url = buildApiUrl(getServerConfig().apiBaseUrl, {
       id_list: ids.join(','),
@@ -1540,7 +1613,7 @@ export class ArxivService {
   /**
    * Fetch paper metadata plus the full paper body. Tries native arXiv HTML,
    * then ar5iv, then text extracted from the PDF. The whole read runs on one
-   * deadline (`ReadDeadline`).
+   * {@link CallDeadline}.
    */
   async readContent(
     paperId: string,
@@ -1561,25 +1634,12 @@ export class ArxivService {
       parseVersion(paper.id) === 1;
     const skipAr5iv = options.confirmedVersion === true && !ar5ivConfirmsRevision;
 
-    // Body fetch with its own retry (2s base delay for heavier pages).
-    // Same fail-fast-on-rate-limit policy as API calls — see isArxivTransient.
-    // The replay and the backoff before it draw on the deadline's time left; a
-    // backoff the deadline cuts short ends with the deadline's own reason.
-    const { content, source, url } = await withRetry(
+    const { content, source, url } = await withContentRetry(
       () => this.fetchBody(paper, ctx, deadline, skipAr5iv),
-      {
-        operation: 'arxivFetchBody',
-        context: ctx as unknown as RequestContext,
-        signal: callSignal(ctx, deadline),
-        isTransient: isArxivTransient,
-        maxRetries: 1,
-        baseDelayMs: 2000,
-      },
-    ).catch((err: unknown) => {
-      throw err === deadline.signal.reason
-        ? deadline.exceeded('it was waiting to retry its content requests')
-        : err;
-    });
+      'arxivFetchBody',
+      ctx,
+      deadline,
+    );
 
     // HTML sources: cut to the article (dropping <head>, site chrome, and the
     // site footer), strip LaTeXML class/id noise so max_characters buys real
@@ -1646,9 +1706,103 @@ export class ArxivService {
   }
 
   /**
-   * The metadata a read fetches its body for, and where it came from: a mirror
-   * row that answers in place of a live lookup, at the cap or on its failure, is
-   * marked `mirror_fallback`, and one that answers with no lookup sent is not.
+   * Download a paper's PDF into `folder`, as `filename` or, without one, as its
+   * versioned ID. The name and the folder are checked before any request, and a
+   * default name, which waits on the version the lookup finds, before the
+   * download. The PDF is held in memory until it has arrived whole, so a failed
+   * or cancelled download never reaches the disk ({@link writeNewFile} covers the
+   * rest). The whole save runs on one {@link CallDeadline}, and the download may
+   * use all of it: unlike a read's, it has no later request to leave time for.
+   * See issue #162.
+   */
+  async savePaper(
+    paperId: string,
+    target: { filename?: string | undefined; folder: string },
+    ctx: Context,
+  ): Promise<SavedPaper> {
+    const { readTimeoutMs } = getServerConfig();
+    const deadline = startDeadline(`Saving arXiv paper '${paperId}'`, { paperId }, readTimeoutMs);
+    // Resolved once, so the folder checked is the one written to: join() drops a
+    // `..` by its spelling, and the system by where the path before it leads.
+    const folder = resolve(target.folder);
+    const chosen = target.filename === undefined ? undefined : pdfFileName(target.filename);
+    await prepareFolder(folder);
+    if (chosen !== undefined) await assertNameFree(join(folder, chosen));
+
+    const { paper, provenance } = await this.readSaveMetadata(paperId, ctx, deadline);
+    const filename = chosen ?? pdfFileName(paper.id.replaceAll('/', '_'));
+    const path = join(folder, filename);
+    if (chosen === undefined) await assertNameFree(path);
+
+    const bytes = await withContentRetry(
+      () => this.fetchPdf(paper, readTimeoutMs, ctx, deadline),
+      'arxivFetchPdf',
+      ctx,
+      deadline,
+    );
+    const data = { paperId: paper.id, pdfUrl: paper.pdf_url };
+    if (!bytes) {
+      throw notFound(
+        `arXiv serves no PDF for version '${paper.id}' at ${paper.pdf_url}; nothing was saved.`,
+        { ...data, reason: 'content_unavailable' },
+      );
+    }
+    if (!isPdf(bytes)) {
+      throw serviceUnavailable(
+        `arXiv answered the PDF request for '${paper.id}' with something other than a PDF; nothing was saved.`,
+        { ...data, reason: 'not_a_pdf', retryable: true },
+      );
+    }
+
+    await writeNewFile(path, bytes, callSignal(ctx, deadline), ctx.log).catch((err: unknown) => {
+      throw err === deadline.signal.reason
+        ? deadline.exceeded('its PDF had arrived but was not saved')
+        : err;
+    });
+    return {
+      paper_id: paper.id,
+      ...(paper.title !== undefined && { title: paper.title }),
+      path,
+      filename,
+      size_bytes: bytes.length,
+      abstract_url: paper.abstract_url,
+      ...provenance,
+    };
+  }
+
+  /**
+   * What a save needs of the paper, looked up as a read looks it up
+   * ({@link readMetadata}). A superseded pre-2007 version whose metadata arXiv's
+   * API will not return (#53) still has a PDF, so it is saved without its title.
+   */
+  private async readSaveMetadata(
+    paperId: string,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<{
+    paper: Pick<PaperMetadata, 'abstract_url' | 'id' | 'pdf_url'> & { title?: string };
+    provenance: MetadataProvenance;
+  }> {
+    try {
+      return await this.readMetadata(paperId, ctx, deadline);
+    } catch (err) {
+      if (!(err instanceof McpError) || err.data?.reason !== 'version_not_served') throw err;
+      return {
+        paper: {
+          id: paperId,
+          abstract_url: `https://arxiv.org/abs/${paperId}`,
+          pdf_url: `https://arxiv.org/pdf/${paperId}`,
+        },
+        provenance: { metadata_source: 'arxiv_api' },
+      };
+    }
+  }
+
+  /**
+   * The metadata a read fetches its body for (a save reads its own the same way),
+   * and where it came from: a mirror row that answers in place of a live lookup,
+   * at the cap or on its failure, is marked `mirror_fallback`, and one that
+   * answers with no lookup sent is not.
    * The mirror stores one version per paper, the latest as of its last
    * refresh, so the live lookup goes first for every read but a pin of that
    * version.
@@ -1678,7 +1832,7 @@ export class ArxivService {
   private async readMetadata(
     paperId: string,
     ctx: Context,
-    deadline: ReadDeadline,
+    deadline: CallDeadline,
   ): Promise<{ paper: PaperMetadata; provenance: MetadataProvenance }> {
     const config = getServerConfig();
     const pinned = parseVersion(paperId) !== undefined;
@@ -1700,7 +1854,7 @@ export class ArxivService {
 
     const withdraw = new AbortController();
     const lookup = this.fetchLivePapers([paperId], ctx, {
-      exceeded: deadline.exceeded,
+      ...deadline,
       signal: AbortSignal.any([deadline.signal, withdraw.signal]),
     });
 
@@ -1818,7 +1972,7 @@ export class ArxivService {
   private fetchApi(
     url: string,
     ctx: Context,
-    deadline?: ReadDeadline,
+    deadline?: CallDeadline,
     service: QueuedService = ARXIV_API,
   ): Promise<string> {
     const { accept, label } = service;
@@ -1853,29 +2007,16 @@ export class ArxivService {
         // 403: arXiv refusing this server, whatever the input — ServiceUnavailable
         // `access_denied`, never replayed within the call (#124).
         // Other 4xx: InvalidRequest — permanent client error, no retry.
-        const retryAfter = response.headers.get('retry-after');
         // OAI-PMH's own flow control is a 503 naming its Retry-After.
         const isOaiThrottle =
-          service === ARXIV_OAI && response.status === 503 && retryAfter !== null;
+          service === ARXIV_OAI && response.status === 503 && response.headers.has('retry-after');
         if (response.status >= 500 && response.status < 600 && !isOaiThrottle) {
           throw serviceUnavailable(`${label} returned HTTP ${response.status}`, {
             url,
             status: response.status,
           });
         }
-        if (response.status === 429 || isOaiThrottle) {
-          const parsedMs = retryAfter !== null ? parseRetryAfter(retryAfter) : null;
-          const cooldownAppliedMs = this.recordRateLimit(parsedMs ?? undefined);
-          throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
-            url,
-            status: response.status,
-            ...(retryAfter !== null && { retryAfter }),
-            cooldownAppliedMs,
-            consecutiveRateLimits: this.consecutiveRateLimits,
-            reason: 'rate_limited',
-            retryable: true,
-          });
-        }
+        if (response.status === 429 || isOaiThrottle) throw await this.throttled(response, { url });
         if (response.status === 403) {
           throw serviceUnavailable(
             "arXiv refused this server's request (HTTP 403 Forbidden); the input was not the cause",
@@ -1909,17 +2050,7 @@ export class ArxivService {
         !contentType.includes('text/xml') &&
         !contentType.includes('application/atom+xml')
       ) {
-        if (text.includes('Rate exceeded')) {
-          const cooldownAppliedMs = this.recordRateLimit();
-          throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
-            url,
-            status: response.status,
-            cooldownAppliedMs,
-            consecutiveRateLimits: this.consecutiveRateLimits,
-            reason: 'rate_limited',
-            retryable: true,
-          });
-        }
+        if (text.includes('Rate exceeded')) throw await this.throttled(response, { url });
         // A non-empty body under an unexpected content-type indicates an
         // upstream behavior change or proxy interference — non-transient, so
         // withRetry doesn't waste cycles on a body that won't change.
@@ -1938,25 +2069,45 @@ export class ArxivService {
   }
 
   /**
+   * The `rate_limited` error for a response in which arXiv throttles this
+   * server, once its cooldown is recorded for every queued call. The framework
+   * reads `Retry-After`, delta-seconds or an HTTP-date, into whole seconds;
+   * `retryAfter` is left off when arXiv sent none, or a value that is neither.
+   */
+  private async throttled(response: Response, data: Record<string, unknown>): Promise<McpError> {
+    const { data: read } = await httpErrorFromResponse(response, { captureBody: false });
+    const retryAfter = typeof read?.retryAfter === 'number' ? read.retryAfter : undefined;
+    const cooldownAppliedMs = this.recordRateLimit((retryAfter ?? 0) * 1000);
+    return rateLimited(
+      `arXiv rate limit exceeded — server applied ${cooldownAppliedMs}ms cooldown; consider reducing concurrency before next call`,
+      {
+        ...data,
+        status: response.status,
+        ...(retryAfter !== undefined && { retryAfter }),
+        cooldownAppliedMs,
+        consecutiveRateLimits: this.consecutiveRateLimits,
+        reason: 'rate_limited',
+        retryable: true,
+      },
+    );
+  }
+
+  /**
    * Record a rate-limit event and compute the cooldown to apply. Grows the
    * cooldown geometrically with `consecutiveRateLimits` (5s, 10s, 20s, 30s
    * capped) so a persistently-throttled session backs off increasingly. When
    * arXiv sent a `Retry-After` header, the larger of (adaptive, header) wins
-   * so we never wait less than upstream asked for.
+   * so we never wait less than upstream asked for, up to the cap.
    */
-  private recordRateLimit(retryAfterMs?: number): number {
+  private recordRateLimit(retryAfterMs: number): number {
     this.consecutiveRateLimits += 1;
     const adaptive = Math.min(
       DEFAULT_RATE_LIMIT_COOLDOWN_MS * 2 ** (this.consecutiveRateLimits - 1),
       MAX_COOLDOWN_MS,
     );
-    const cooldownMs = Math.min(Math.max(adaptive, retryAfterMs ?? 0), MAX_COOLDOWN_MS);
+    const cooldownMs = Math.min(Math.max(adaptive, retryAfterMs), MAX_COOLDOWN_MS);
     this.applyCooldown(cooldownMs);
     return cooldownMs;
-  }
-
-  private rateLimitMessage(cooldownAppliedMs: number): string {
-    return `arXiv rate limit exceeded — server applied ${cooldownAppliedMs}ms cooldown; consider reducing concurrency before next call`;
   }
 
   /**
@@ -2031,7 +2182,7 @@ export class ArxivService {
   private async fetchBody(
     paper: PaperMetadata,
     ctx: Context,
-    deadline: ReadDeadline,
+    deadline: CallDeadline,
     skipAr5iv = false,
   ): Promise<{ content: string; source: PaperContentSource; url: string }> {
     const config = getServerConfig();
@@ -2051,19 +2202,10 @@ export class ArxivService {
      */
     {
       const site = { label: 'arxiv.org HTML', timeoutMs, data: { paperId } };
-      const signal = requestSignal(ctx, timeoutMs, deadline);
       const url = `https://arxiv.org/html/${paperId}`;
-      let response: Response;
-      let content: string | undefined;
-      try {
-        response = await fetch(url, {
-          signal,
-          headers: { 'user-agent': USER_AGENT, accept: 'text/html' },
-        });
-        if (response.ok) content = await response.text();
-      } catch (err) {
-        throw requestFailure(err, ctx, site, deadline);
-      }
+      const page = await fetchHtmlPage(url, 'follow', ctx, site, deadline);
+      if ('failure' in page) throw page.failure;
+      const { content, response, signal } = page;
       if (content !== undefined) {
         if (!isPlaceholderRender(content)) {
           return { content, source: 'arxiv_html', url: response.url || url };
@@ -2095,33 +2237,32 @@ export class ArxivService {
      * is held and re-raised only when the PDF rung also comes up empty — so a
      * caller the PDF can serve is served, and one it can't still gets ar5iv's
      * retryable error and the whole-chain replay `withRetry` gives it. See #38.
-     * A body that stalls or drops is a failure of this rung like any other, and
-     * is held the same way; a cancellation or the read's deadline still ends it.
+     * A body that stalls, drops, or keeps arriving cut short is a failure of this
+     * rung like any other, and is held the same way; a cancellation or the read's
+     * deadline still ends it.
      */
     let ar5ivFailure: McpError | undefined;
     if (!skipAr5iv) {
       const site = { label: 'ar5iv', timeoutMs, data: { paperId } };
-      const signal = requestSignal(ctx, timeoutMs, deadline);
       const url = `https://ar5iv.labs.arxiv.org/html/${paperId}`;
-      let response: Response | undefined;
-      let content: string | undefined;
-      try {
-        response = await fetch(url, {
-          signal,
-          redirect: 'manual',
-          headers: { 'user-agent': USER_AGENT, accept: 'text/html' },
-        });
-        if (response.ok) content = await response.text();
-      } catch (err) {
-        ar5ivFailure = requestFailure(err, ctx, site, deadline);
-      }
-      if (content !== undefined) {
+      const page = await fetchHtmlPage(url, 'manual', ctx, site, deadline);
+      if ('failure' in page) {
+        ar5ivFailure = page.failure;
+      } else if (page.content !== undefined) {
+        const { content, response } = page;
         if (!isConversionFailurePage(content) && !isPlaceholderRender(content)) {
-          return { content, source: 'ar5iv', url: response?.url || url };
+          return { content, source: 'ar5iv', url: response.url || url };
         }
         ctx.log.debug('ar5iv served a page with none of the paper; trying the PDF', { paperId });
-      } else if (response !== undefined && response.status >= 500) {
-        ar5ivFailure = await serverErrorFailure(response, 'ar5iv', signal, ctx, site, deadline);
+      } else if (page.response.status >= 500) {
+        ar5ivFailure = await serverErrorFailure(
+          page.response,
+          'ar5iv',
+          page.signal,
+          ctx,
+          site,
+          deadline,
+        );
       }
       // 3xx, 4xx, or a 200 holding none of the paper → no render. On to the PDF.
     }
@@ -2167,10 +2308,9 @@ export class ArxivService {
    * the caller can tell "no artifact at all" (`absent`: arXiv answered a 4xx
    * other than 403 and 429) from "a PDF with no text this tool can read" and
    * report the one that happened. A 429 is not an absent artifact — it is the
-   * same throttle `fetchApi` classifies, so it is raised as `rate_limited` rather
-   * than collapsing into a `content_unavailable` that would tell the caller this
-   * version has no full text. A 403 is arXiv refusing this server, so it is
-   * raised as `access_denied`, as `fetchApi` raises it (#124).
+   * same throttle `fetchApi` classifies, so {@link fetchPdf} raises it as
+   * `rate_limited` rather than letting it collapse into a `content_unavailable`
+   * that would tell the caller this version has no full text.
    *
    * A PDF the parser rejects (`data.reason` `pdf_text_extract_failed`: a damaged
    * or truncated file, an empty body, an HTML page in its place) is `unparseable`
@@ -2191,60 +2331,10 @@ export class ArxivService {
   private async fetchPdfText(
     paper: PaperMetadata,
     ctx: Context,
-    deadline: ReadDeadline,
+    deadline: CallDeadline,
   ): Promise<PdfRungOutcome> {
-    const config = getServerConfig();
-    const site = {
-      label: 'arXiv PDF',
-      timeoutMs: config.contentTimeoutMs,
-      data: { paperId: paper.id },
-    };
-    const signal = requestSignal(ctx, config.contentTimeoutMs, deadline);
-
-    let response: Response;
-    let bytes: Uint8Array<ArrayBuffer> | undefined;
-    try {
-      response = await fetch(paper.pdf_url, {
-        signal,
-        headers: { 'user-agent': USER_AGENT, accept: 'application/pdf' },
-      });
-      if (response.ok) bytes = new Uint8Array(await response.arrayBuffer());
-    } catch (err) {
-      throw requestFailure(err, ctx, site, deadline);
-    }
-
-    if (bytes === undefined) {
-      if (response.status >= 500) {
-        throw await serverErrorFailure(response, 'arxiv.org/pdf', signal, ctx, site, deadline);
-      }
-      if (response.status === 429) {
-        const retryAfter = response.headers.get('retry-after');
-        const parsedMs = retryAfter !== null ? parseRetryAfter(retryAfter) : null;
-        const cooldownAppliedMs = this.recordRateLimit(parsedMs ?? undefined);
-        throw rateLimited(this.rateLimitMessage(cooldownAppliedMs), {
-          paperId: paper.id,
-          url: paper.pdf_url,
-          status: response.status,
-          ...(retryAfter !== null && { retryAfter }),
-          cooldownAppliedMs,
-          consecutiveRateLimits: this.consecutiveRateLimits,
-          reason: 'rate_limited',
-          retryable: true,
-        });
-      }
-      if (response.status === 403) {
-        throw serviceUnavailable(
-          `arXiv refused this server's PDF download for '${paper.id}' (HTTP 403 Forbidden); the paper ID was not the cause`,
-          {
-            paperId: paper.id,
-            url: paper.pdf_url,
-            status: response.status,
-            reason: 'access_denied',
-          },
-        );
-      }
-      return { kind: 'absent' };
-    }
+    const bytes = await this.fetchPdf(paper, getServerConfig().contentTimeoutMs, ctx, deadline);
+    if (!bytes) return { kind: 'absent' };
 
     try {
       return { kind: 'text', text: await this.pdfTextExtractor(bytes, callSignal(ctx, deadline)) };
@@ -2260,15 +2350,74 @@ export class ArxivService {
     }
   }
 
+  /**
+   * The body arXiv serves at the paper's PDF URL, whole, or `undefined` when it
+   * serves none (a 4xx other than 403 and 429). `timeoutMs` covers the body as
+   * well as the headers. The request does not wait in the API queue, nor for a
+   * cooldown, but a 429 on it is `rate_limited` and starts the shared cooldown. A
+   * 403 is arXiv refusing this server, so it is `access_denied`, as `fetchApi`
+   * raises it (#124).
+   */
+  private async fetchPdf(
+    paper: Pick<PaperMetadata, 'id' | 'pdf_url'>,
+    timeoutMs: number,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<Uint8Array<ArrayBuffer> | undefined> {
+    const site = { label: 'arXiv PDF', timeoutMs, data: { paperId: paper.id } };
+    const signal = requestSignal(ctx, timeoutMs, deadline);
+
+    let response: Response;
+    try {
+      response = await fetch(paper.pdf_url, {
+        signal,
+        headers: { 'user-agent': USER_AGENT, accept: 'application/pdf' },
+      });
+      if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    } catch (err) {
+      throw requestFailure(err, ctx, site, deadline);
+    }
+
+    if (response.status >= 500) {
+      throw await serverErrorFailure(response, 'arxiv.org/pdf', signal, ctx, site, deadline);
+    }
+    if (response.status === 429) {
+      throw await this.throttled(response, { paperId: paper.id, url: paper.pdf_url });
+    }
+    if (response.status === 403) {
+      throw serviceUnavailable(
+        `arXiv refused this server's PDF download for '${paper.id}' (HTTP 403 Forbidden); the paper ID was not the cause`,
+        {
+          paperId: paper.id,
+          url: paper.pdf_url,
+          status: response.status,
+          reason: 'access_denied',
+        },
+      );
+    }
+    return;
+  }
+
   // -------------------------------------------------------------------------
   // Private — Atom XML parsing
   // -------------------------------------------------------------------------
 
+  /**
+   * The papers and totals of an Atom response.
+   *
+   * @throws `ServiceUnavailable`, which `withRetry` replays, for a response cut
+   *   short: the parser closes what is left open, so a page would read as holding
+   *   fewer papers and an ID lookup as missing some. `parseOaiRoot` checks the
+   *   OAI-PMH responses the same way.
+   */
   private parseAtomFeed(xml: string): {
     totalResults: number;
     startIndex: number;
     entries: PaperMetadata[];
   } {
+    if (xml.includes('<feed') && !xml.trimEnd().endsWith('</feed>')) {
+      throw serviceUnavailable('arXiv API response was cut short');
+    }
     const parsed = this.parser.parse(xml);
     const feed = parsed.feed;
     if (!feed) throw serializationError('Invalid arXiv API response: missing feed element');

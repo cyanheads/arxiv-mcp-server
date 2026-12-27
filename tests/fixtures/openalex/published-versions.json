@@ -1,0 +1,882 @@
+{
+  "meta": {
+    "count": 12,
+    "page": 1,
+    "per_page": 100,
+    "notice": "No API key, so this request shares one free daily budget ($0.10) with everyone on your network's IP address. Get a free key with its own $1/day at https://openalex.org/settings/api and add api_key=YOUR_KEY to your requests. An AI agent can get one for its user in one call: POST https://api.openalex.org/api-keys with {\"email\": \"<your user's email>\"}; we email them a link, and the key works once they click it. Docs for agents: https://help.openalex.org/llms.txt"
+  },
+  "results": [
+    {
+      "title": "Attention Is All You Need",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1706.03762"
+      },
+      "publication_year": 2017,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": null,
+        "is_published": true,
+        "landing_page_url": "https://proceedings.neurips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+        "pdf_url": null,
+        "raw_source_name": "Advances in Neural Information Processing Systems 30",
+        "source": {
+          "display_name": "neural information processing systems",
+          "id": "https://openalex.org/S4363606243",
+          "type": "conference"
+        }
+      },
+      "locations": [
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://proceedings.neurips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+          "pdf_url": null,
+          "raw_source_name": "Advances in Neural Information Processing Systems 30",
+          "source": {
+            "display_name": "neural information processing systems",
+            "id": "https://openalex.org/S4363606243",
+            "type": "conference"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1706.03762",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/1706.03762",
+          "pdf_url": "https://arxiv.org/pdf/1706.03762",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.65215/r5bs2d54",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/r5bs2d54",
+          "pdf_url": "https://langtaosha.org.cn/index.php/lts/preprint/download/10/108",
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/2q58a426",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/2q58a426",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/ctdc8e75",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/ctdc8e75",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/mdcm8z23",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/mdcm8z23",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/nxvz2v36",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/nxvz2v36",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/pc26a033",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/pc26a033",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        },
+        {
+          "doi": "https://doi.org/10.65215/ysbyhc05",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.65215/ysbyhc05",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": null
+        }
+      ]
+    },
+    {
+      "title": "RETRACTED ARTICLE: Quantized Majorana conductance",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1710.10701"
+      },
+      "publication_year": 2018,
+      "is_retracted": true,
+      "primary_location": {
+        "doi": "https://doi.org/10.1038/nature26142",
+        "is_published": true,
+        "landing_page_url": "https://doi.org/10.1038/nature26142",
+        "pdf_url": null,
+        "raw_source_name": "Nature",
+        "source": {
+          "display_name": "Nature",
+          "id": "https://openalex.org/S137773608",
+          "type": "journal"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1038/nature26142",
+          "is_published": true,
+          "landing_page_url": "https://doi.org/10.1038/nature26142",
+          "pdf_url": null,
+          "raw_source_name": "Nature",
+          "source": {
+            "display_name": "Nature",
+            "id": "https://openalex.org/S137773608",
+            "type": "journal"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/29590094",
+          "pdf_url": null,
+          "raw_source_name": "Nature",
+          "source": {
+            "display_name": "PubMed",
+            "id": "https://openalex.org/S4306525036",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://research.tue.nl/en/publications/941ae83c-ec12-4eac-b417-99e2c008eb84",
+          "pdf_url": null,
+          "raw_source_name": "Zhang, H, Liu, C X, Gazibegovic, S, Xu, D, Logan, J A, Wang, G, Van Loo, N, Bommer, J D S, de Moor, M W A, Car, D, Op het Veld, R L M, van Veldhoven, P J, Koelling, S, Verheijen, M A, Pendharkar, M, Pennachio, D J, Shojaei, B, Lee, J S, Palmstrøm, C J, Bakkers, E P A M, Sarma, S D & Kouwenhoven, L P 2018, 'Quantized Majorana conductance', Nature, vol. 556, no. 7699, pp. 74-79. https://doi.org/10.1038/nature26142",
+          "source": {
+            "display_name": "TU/e Research Portal",
+            "id": "https://openalex.org/S4406922641",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1710.10701",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/1710.10701",
+          "pdf_url": "https://arxiv.org/pdf/1710.10701",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://resolver.tudelft.nl/f4e3eb5b-6c8b-43a8-8b9d-80d213984aa8",
+          "pdf_url": "https://repository.tudelft.nl/file/File_9b605b38-caa1-48f3-9a1d-cbc20ef31706",
+          "raw_source_name": "Nature (ISSN 0028-0836)",
+          "source": {
+            "display_name": "Research Repository (Delft University of Technology)",
+            "id": "https://openalex.org/S4306400906",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "http://library.tue.nl/csp/dare/LinkToRepository.csp?recordnumber=899096",
+          "pdf_url": null,
+          "raw_source_name": "ISSN:0028-0836",
+          "source": {
+            "display_name": "TU/e Research Portal",
+            "id": "https://openalex.org/S4406922641",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://www.nature.com/articles/nature26142",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "RePEc: Research Papers in Economics",
+            "id": "https://openalex.org/S4306401271",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "http://repository.tue.nl/899096",
+          "pdf_url": null,
+          "raw_source_name": "ISSN:0028-0836",
+          "source": {
+            "display_name": "TU/e Research Portal",
+            "id": "https://openalex.org/S4406922641",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Magnon spectroscopy in the electron microscope",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2410.02908"
+      },
+      "publication_year": 2025,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.1038/s41586-025-09318-y",
+        "is_published": true,
+        "landing_page_url": "https://doi.org/10.1038/s41586-025-09318-y",
+        "pdf_url": "https://www.nature.com/articles/s41586-025-09318-y.pdf",
+        "raw_source_name": "Nature",
+        "source": {
+          "display_name": "Nature",
+          "id": "https://openalex.org/S137773608",
+          "type": "journal"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1038/s41586-025-09318-y",
+          "is_published": true,
+          "landing_page_url": "https://doi.org/10.1038/s41586-025-09318-y",
+          "pdf_url": "https://www.nature.com/articles/s41586-025-09318-y.pdf",
+          "raw_source_name": "Nature",
+          "source": {
+            "display_name": "Nature",
+            "id": "https://openalex.org/S137773608",
+            "type": "journal"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://www.ncbi.nlm.nih.gov/pmc/articles/12328233",
+          "pdf_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12328233/pdf/41586_2025_Article_9318.pdf",
+          "raw_source_name": "Nature",
+          "source": {
+            "display_name": "PubMed Central",
+            "id": "https://openalex.org/S2764455111",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://durham-repository.worktribe.com/4276932/1/Published%20Journal%20Article%20%28Advance%20Online%20Version%29",
+          "pdf_url": "https://durham-repository.worktribe.com/preview/5188104/4276932VoR.pdf",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "Durham Research Online (Durham University)",
+            "id": "https://openalex.org/S4306400188",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/40702193",
+          "pdf_url": null,
+          "raw_source_name": "Nature",
+          "source": {
+            "display_name": "PubMed",
+            "id": "https://openalex.org/S4306525036",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://durham-repository.worktribe.com/output/4276932",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "Durham Research Online (Durham University)",
+            "id": "https://openalex.org/S4306400188",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://eprints.whiterose.ac.uk/id/eprint/229595/",
+          "pdf_url": "https://eprints.whiterose.ac.uk/id/eprint/229595/1/s41586-025-09318-y.pdf",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "White Rose Research Online (University of Leeds, The University of Sheffield, University of York)",
+            "id": "https://openalex.org/S4306400854",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://eprints.whiterose.ac.uk/id/eprint/230057/1/s41586-025-09318-y.pdf",
+          "pdf_url": "https://eprints.whiterose.ac.uk/id/eprint/230057/1/s41586-025-09318-y.pdf",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "White Rose Research Online (University of Leeds, The University of Sheffield, University of York)",
+            "id": "https://openalex.org/S4306400854",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2410.02908",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2410.02908",
+          "pdf_url": "https://arxiv.org/pdf/2410.02908",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "http://urn.kb.se/resolve?urn=urn:nbn:se:uu:diva-577834",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "Uppsala University Publications (Uppsala University)",
+            "id": "https://openalex.org/S4306402042",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Asymmetric accidental composite dark matter",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2104.14244"
+      },
+      "publication_year": 2021,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.1007/jhep11(2021)055",
+        "is_published": true,
+        "landing_page_url": "https://doi.org/10.1007/jhep11(2021)055",
+        "pdf_url": "https://link.springer.com/content/pdf/10.1007/JHEP11(2021)055.pdf",
+        "raw_source_name": "Journal of High Energy Physics",
+        "source": {
+          "display_name": "Journal of High Energy Physics",
+          "id": "https://openalex.org/S187585107",
+          "type": "journal"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1007/jhep11(2021)055",
+          "is_published": true,
+          "landing_page_url": "https://doi.org/10.1007/jhep11(2021)055",
+          "pdf_url": "https://link.springer.com/content/pdf/10.1007/JHEP11(2021)055.pdf",
+          "raw_source_name": "Journal of High Energy Physics",
+          "source": {
+            "display_name": "Journal of High Energy Physics",
+            "id": "https://openalex.org/S187585107",
+            "type": "journal"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2104.14244",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2104.14244",
+          "pdf_url": "https://arxiv.org/pdf/2104.14244",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2205.08597",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2205.08597",
+          "pdf_url": "https://arxiv.org/pdf/2205.08597",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://doaj.org/article/cf1fe02bcdfa463fb4158be4a562114b",
+          "pdf_url": null,
+          "raw_source_name": "Journal of High Energy Physics, Vol 2021, Iss 11, Pp 1-50 (2021)",
+          "source": {
+            "display_name": "DOAJ (DOAJ: Directory of Open Access Journals)",
+            "id": "https://openalex.org/S4306401280",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://hdl.handle.net/11384/132142",
+          "pdf_url": null,
+          "raw_source_name": "JOURNAL OF HIGH ENERGY PHYSICS",
+          "source": {
+            "display_name": "Scuola Normale Superiore di Pisa",
+            "id": "https://openalex.org/S7407050981",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Resonant spaces for volume-preserving Anosov flows",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1911.03881"
+      },
+      "publication_year": 2020,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.2140/paa.2020.2.795",
+        "is_published": true,
+        "landing_page_url": "https://doi.org/10.2140/paa.2020.2.795",
+        "pdf_url": null,
+        "raw_source_name": "Pure and Applied Analysis",
+        "source": {
+          "display_name": "Pure and Applied Analysis",
+          "id": "https://openalex.org/S4210231028",
+          "type": "journal"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.2140/paa.2020.2.795",
+          "is_published": true,
+          "landing_page_url": "https://doi.org/10.2140/paa.2020.2.795",
+          "pdf_url": null,
+          "raw_source_name": "Pure and Applied Analysis",
+          "source": {
+            "display_name": "Pure and Applied Analysis",
+            "id": "https://openalex.org/S4210231028",
+            "type": "journal"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1911.03881",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/1911.03881",
+          "pdf_url": "https://arxiv.org/pdf/1911.03881",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Primordial lithium abundance problem of BBN and baryonic density in the universe",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1708.05567"
+      },
+      "publication_year": 2017,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.48550/arxiv.1708.05567",
+        "is_published": false,
+        "landing_page_url": "https://doi.org/10.48550/arxiv.1708.05567",
+        "pdf_url": null,
+        "raw_source_name": null,
+        "source": {
+          "display_name": "arXiv",
+          "id": "https://openalex.org/S4306400194",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1708.05567",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.48550/arxiv.1708.05567",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Fuzziness versus probability again",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/cs/0312013"
+      },
+      "publication_year": 2003,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": null,
+        "is_published": true,
+        "landing_page_url": "https://dk.um.si/IzpisGradiva.php?id=27023",
+        "pdf_url": null,
+        "raw_source_name": "ArXiv.org, 2005.",
+        "source": {
+          "display_name": "University of Maribor digital library (University of Maribor)",
+          "id": "https://openalex.org/S4377196302",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://dk.um.si/IzpisGradiva.php?id=27023",
+          "pdf_url": null,
+          "raw_source_name": "ArXiv.org, 2005.",
+          "source": {
+            "display_name": "University of Maribor digital library (University of Maribor)",
+            "id": "https://openalex.org/S4377196302",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.cs/0312013",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/cs/0312013",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Electromagnetic probes of the QGP",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1409.4190"
+      },
+      "publication_year": 2014,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.48550/arxiv.1409.4190",
+        "is_published": false,
+        "landing_page_url": "http://arxiv.org/abs/1409.4190",
+        "pdf_url": "https://arxiv.org/pdf/1409.4190",
+        "raw_source_name": null,
+        "source": {
+          "display_name": "arXiv",
+          "id": "https://openalex.org/S4306400194",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1409.4190",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/1409.4190",
+          "pdf_url": "https://arxiv.org/pdf/1409.4190",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Inherent Trade-Offs in the Fair Determination of Risk Scores",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1609.05807"
+      },
+      "publication_year": 2016,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": null,
+        "is_published": true,
+        "landing_page_url": "https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ITCS.2017.43",
+        "pdf_url": null,
+        "raw_source_name": null,
+        "source": {
+          "display_name": "DROPS (Schloss Dagstuhl – Leibniz Center for Informatics)",
+          "id": "https://openalex.org/S4377196569",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ITCS.2017.43",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "DROPS (Schloss Dagstuhl – Leibniz Center for Informatics)",
+            "id": "https://openalex.org/S4377196569",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1609.05807",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/1609.05807",
+          "pdf_url": "https://arxiv.org/pdf/1609.05807",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.4230/lipics.itcs.2017.43",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.4230/lipics.itcs.2017.43",
+          "pdf_url": "https://drops.dagstuhl.de/opus/volltexte/2017/8156/pdf/LIPIcs-ITCS-2017-43.pdf",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "Leibniz international proceedings in informatics",
+            "id": "https://openalex.org/S4393917817",
+            "type": "journal"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Soliton Motion Induced Along Ferromagnetic Skyrmion Chains in Chiral Thin Nanotracks",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2308.02721"
+      },
+      "publication_year": 2023,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": "https://doi.org/10.1016/j.jmmm.2023.171280",
+        "is_published": false,
+        "landing_page_url": "https://doi.org/10.1016/j.jmmm.2023.171280",
+        "pdf_url": "https://www.sciencedirect.com/science/article/am/pii/S0304885323009307",
+        "raw_source_name": "Journal of Magnetism and Magnetic Materials",
+        "source": {
+          "display_name": "Journal of Magnetism and Magnetic Materials",
+          "id": "https://openalex.org/S3649266",
+          "type": "journal"
+        }
+      },
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1016/j.jmmm.2023.171280",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.1016/j.jmmm.2023.171280",
+          "pdf_url": "https://www.sciencedirect.com/science/article/am/pii/S0304885323009307",
+          "raw_source_name": "Journal of Magnetism and Magnetic Materials",
+          "source": {
+            "display_name": "Journal of Magnetism and Magnetic Materials",
+            "id": "https://openalex.org/S3649266",
+            "type": "journal"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.2139/ssrn.4541649",
+          "is_published": false,
+          "landing_page_url": "https://doi.org/10.2139/ssrn.4541649",
+          "pdf_url": null,
+          "raw_source_name": null,
+          "source": {
+            "display_name": "SSRN Electronic Journal",
+            "id": "https://openalex.org/S4210172589",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2308.02721",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2308.02721",
+          "pdf_url": "https://arxiv.org/pdf/2308.02721",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://www.osti.gov/biblio/2006701",
+          "pdf_url": "https://www.osti.gov/servlets/purl/2570765",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "OSTI OAI (U.S. Department of Energy Office of Scientific and Technical Information)",
+            "id": "https://openalex.org/S4306402487",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://hdl.handle.net/10067/2011390151162165141",
+          "pdf_url": null,
+          "raw_source_name": "Journal of magnetism and magnetic materials",
+          "source": {
+            "display_name": "Institutional Repository University of Antwerp (University of Antwerp)",
+            "id": "https://openalex.org/S4306401849",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Learning Multimodal VAEs through Mutual Supervision",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2106.12570"
+      },
+      "publication_year": 2022,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": null,
+        "is_published": true,
+        "landing_page_url": "https://ora.ox.ac.uk/objects/uuid:a96008a5-7f0e-4b7a-ae75-032c1f0fc72e/files/rcj82k789t",
+        "pdf_url": "https://ora.ox.ac.uk/objects/uuid:a96008a5-7f0e-4b7a-ae75-032c1f0fc72e/files/rcj82k789t",
+        "raw_source_name": "Symplectic Elements",
+        "source": {
+          "display_name": "Oxford University Research Archive (ORA) (University of Oxford)",
+          "id": "https://openalex.org/S4306402636",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://ora.ox.ac.uk/objects/uuid:a96008a5-7f0e-4b7a-ae75-032c1f0fc72e/files/rcj82k789t",
+          "pdf_url": "https://ora.ox.ac.uk/objects/uuid:a96008a5-7f0e-4b7a-ae75-032c1f0fc72e/files/rcj82k789t",
+          "raw_source_name": "Symplectic Elements",
+          "source": {
+            "display_name": "Oxford University Research Archive (ORA) (University of Oxford)",
+            "id": "https://openalex.org/S4306402636",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://openreview.net/forum?id=1xXvPrAshao",
+          "pdf_url": null,
+          "raw_source_name": "International Conference on Learning Representations 2022",
+          "source": {
+            "display_name": "International Conference on Learning Representations",
+            "id": "https://openalex.org/S4306419637",
+            "type": "conference"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://durham-repository.worktribe.com/output/1136777",
+          "pdf_url": "https://durham-repository.worktribe.com/file/1136777/1/Accepted%20Conference%20Proceeding",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "Durham Research Online (Durham University)",
+            "id": "https://openalex.org/S4306400188",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "http://dro.dur.ac.uk/36245/",
+          "pdf_url": null,
+          "raw_source_name": "ICLR 2022: The Tenth International Conference on Learning Representations, Virtual, 25-29 April 2022 [Conference proceedings]",
+          "source": {
+            "display_name": "Durham Research Online (Durham University)",
+            "id": "https://openalex.org/S4306400188",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2106.12570",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2106.12570",
+          "pdf_url": "https://arxiv.org/pdf/2106.12570",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        }
+      ]
+    },
+    {
+      "title": "Massively Parallel Imitation Learning of Mouse Forelimb Musculoskeletal Reaching Dynamics",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2511.21848"
+      },
+      "publication_year": 2025,
+      "is_retracted": false,
+      "primary_location": {
+        "doi": null,
+        "is_published": true,
+        "landing_page_url": "https://www.ncbi.nlm.nih.gov/pmc/articles/12676374",
+        "pdf_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12676374/pdf/nihpp-2511.21848v1.pdf",
+        "raw_source_name": "ArXiv",
+        "source": {
+          "display_name": "PubMed Central",
+          "id": "https://openalex.org/S2764455111",
+          "type": "repository"
+        }
+      },
+      "locations": [
+        {
+          "doi": null,
+          "is_published": true,
+          "landing_page_url": "https://www.ncbi.nlm.nih.gov/pmc/articles/12676374",
+          "pdf_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC12676374/pdf/nihpp-2511.21848v1.pdf",
+          "raw_source_name": "ArXiv",
+          "source": {
+            "display_name": "PubMed Central",
+            "id": "https://openalex.org/S2764455111",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2511.21848",
+          "is_published": false,
+          "landing_page_url": "http://arxiv.org/abs/2511.21848",
+          "pdf_url": "https://arxiv.org/pdf/2511.21848",
+          "raw_source_name": null,
+          "source": {
+            "display_name": "arXiv",
+            "id": "https://openalex.org/S4306400194",
+            "type": "repository"
+          }
+        },
+        {
+          "doi": null,
+          "is_published": false,
+          "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/41356073",
+          "pdf_url": null,
+          "raw_source_name": "ArXiv",
+          "source": {
+            "display_name": "PubMed",
+            "id": "https://openalex.org/S4306525036",
+            "type": "repository"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 /**
  * @fileoverview arXiv paper ID normalization — the one parser every ID input
- * (`arxiv_get_metadata`, `arxiv_read_paper`, `arxiv://paper/{paperId}`) runs
- * before any upstream request, and the switch-aware entry point the three
- * handlers call.
+ * (`arxiv_get_metadata`, `arxiv_read_paper`, `arxiv_save_paper`,
+ * `arxiv_get_citations`, `arxiv://paper/{paperId}`) runs before any upstream
+ * request, and the switch-aware entry point their handlers call.
  * @module services/arxiv/paper-id
  */
 

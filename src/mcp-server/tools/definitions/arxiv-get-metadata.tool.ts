@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createCounter,
   escapeMarkdownInline,
+  markdown,
   markdownLink,
   partialResult,
   partialResultSchema,
@@ -23,12 +24,16 @@ import {
 import {
   formatPaper,
   MIRROR_HARVEST_TIME,
+  OpenAlexFailureReasonSchema,
   type PaperLookupMiss,
   PaperMetadataSchema,
   PaperNotFoundReasonSchema,
+  type PublishedVersion,
+  PublishedVersionSchema,
   VersionHistorySchema,
 } from '@/services/arxiv/types.js';
 import { stripVersion } from '@/services/arxiv/version-history.js';
+import { withPublishedVersions } from '@/services/openalex/published-versions.js';
 
 /**
  * Distinct well-formed IDs looked up per call, all in one `id_list` request (a
@@ -133,6 +138,25 @@ const OutputSchema = partialResultSchema({
     .describe(
       'Dated versions of each distinct paper looked up, in request order, with withdrawn marked on versions arXiv has withdrawn or removed, plus license and report_no when arXiv lists them. Set only with include_versions. A paper whose requested version is in not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets no entry.',
     ),
+  published_versions: z
+    .array(PublishedVersionSchema)
+    .optional()
+    .describe(
+      "Journal or conference version of each distinct paper looked up, from OpenAlex (openalex.org), in request order. Set only with include_published_version. no_published_version means OpenAlex knows of none, not that the paper is unpublished. arXiv's own doi and journal_ref stay in papers, and can name a different version. A paper arXiv does not have gets no entry, nor does one in not_found that OpenAlex has no record of. Absent when OpenAlex could not answer (see published_versions_failed) or no paper has an entry.",
+    ),
+  published_versions_failed: z
+    .object({
+      reason: OpenAlexFailureReasonSchema,
+      detail: z
+        .string()
+        .describe(
+          'What went wrong, and when OpenAlex can answer again if it said so. The same call made then may return published_versions.',
+        ),
+    })
+    .optional()
+    .describe(
+      'Why published_versions is absent: OpenAlex could not answer. It says nothing about whether the papers were published, and papers, not_found, and version_history are as complete as without it. Set only with include_published_version.',
+    ),
   mirror_ids: z
     .array(z.string())
     .optional()
@@ -145,9 +169,28 @@ const OutputSchema = partialResultSchema({
     .describe(`${MIRROR_HARVEST_TIME} Applies to the papers in mirror_ids; absent without them.`),
 });
 
+/** One `published_versions` entry as list lines. Titles and venues are upstream text, in code spans as paper titles are. */
+function formatPublishedVersion(entry: PublishedVersion): string[] {
+  const id = `- ${escapeMarkdownInline(entry.id)}`;
+  if ('reason' in entry) return [`${id} (${entry.reason})`];
+  const { doi, retracted, shared_with, title, url, venue, year } = entry;
+  return [
+    id,
+    ...(title ? [`  - Title: ${markdown().inlineCode(title).build()}`] : []),
+    ...(venue ? [`  - Venue: ${markdown().inlineCode(venue).build()}`] : []),
+    ...(year === undefined ? [] : [`  - Year: ${year}`]),
+    ...(doi ? [`  - DOI: ${escapeMarkdownInline(doi)}`] : []),
+    ...(url ? [`  - Link: ${markdownLink(url, url)}`] : []),
+    ...(retracted ? ['  - Retracted, according to OpenAlex'] : []),
+    ...(shared_with
+      ? [`  - Same OpenAlex record as: ${escapeMarkdownInline(shared_with.join(', '))}`]
+      : []),
+  ];
+}
+
 export const arxivGetMetadata = tool('arxiv_get_metadata', {
   description:
-    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Set include_versions to date every version of a paper and read its license and report number.',
+    'Get full metadata for one or more arXiv papers by ID. Use when you have known IDs from citations, prior search results, or memory. Set include_versions to date every version of a paper and read its license and report number, and include_published_version to find the journal or conference version of a preprint.',
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -255,6 +298,12 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       .describe(
         `Also return version_history: every version arXiv lists for each paper (with the date and time submitted and whether it was withdrawn), plus the paper's license URI and institutional report number (report_no) when arXiv lists them. Use it to find the latest version submitted by a date, check whether a version was withdrawn, read a paper's license or report number, or date a version whose metadata arXiv will not serve. Each paper costs one more arXiv request, and arXiv allows one every 3 seconds, so a call covers at most ${HISTORY_PAPER_CAP} distinct papers, can take most of a minute when other calls are waiting, and returns the remaining IDs in remaining_ids. A history it could not read is marked history_unavailable.`,
       ),
+    include_published_version: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Also return published_versions: the journal, conference, or book version of each paper that OpenAlex (openalex.org) links to it, with its title, venue, year, DOI, link, and whether it was retracted. arXiv lists a DOI or journal reference only when an author adds one, so use this to cite a preprint or to check whether it was published. OpenAlex misses some links: no_published_version means it knows of no published version, not that the paper is unpublished. It costs one OpenAlex request for the whole call. When OpenAlex cannot answer, the papers come back without it and published_versions_failed says why.',
+      ),
   }),
 
   // Each key can only name the IDs; paper_id is arxiv_read_paper's spelling.
@@ -276,7 +325,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       );
     }
 
-    const { include_versions } = input;
+    const { include_published_version, include_versions } = input;
     const lookup = (include_versions ? ofFirstPapers(wellFormed) : wellFormed).slice(0, LOOKUP_CAP);
     const lookedUp = new Set(lookup);
     const remaining = wellFormed.filter((id) => !lookedUp.has(id));
@@ -288,9 +337,13 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       });
       idsLeft.add(1, { include_versions });
     }
-    const result = include_versions
-      ? await service.getPapersWithVersions(lookup, ctx)
-      : await service.getPapers(lookup, ctx);
+    const lookUp = () =>
+      include_versions
+        ? service.getPapersWithVersions(lookup, ctx)
+        : service.getPapers(lookup, ctx);
+    const { result, published } = include_published_version
+      ? await withPublishedVersions(lookup, include_versions, lookUp, ctx)
+      : { result: await lookUp(), published: undefined };
     const lookupMisses = result.not_found ?? [];
     const histories = result.version_history ?? [];
 
@@ -316,9 +369,11 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
 
     // With IDs still to look up, an all-miss page is a result that names them,
     // not a failure that would drop them. So is one whose papers' versions were
-    // dated: for a version arXiv will not serve, those dates are the answer.
+    // dated: for a version arXiv will not serve, those dates are the answer. A
+    // published version found for such a paper is one too.
     const dated = histories.some((history) => 'versions' in history);
-    if (result.papers.length === 0 && remaining.length === 0 && !dated) {
+    const foundPublished = published?.published_versions?.some((entry) => !('reason' in entry));
+    if (result.papers.length === 0 && remaining.length === 0 && !dated && !foundPublished) {
       // A version the mirror lacks (#35) or one arXiv will not serve (#53) is a
       // real version, and a paper the mirror lacks may be a real paper (#143), so
       // `no_match` would tell the caller to doubt an ID that can be valid. Fail
@@ -375,6 +430,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       }),
       ...(remaining.length > 0 ? { remaining_ids: remaining } : {}),
       ...(histories.length > 0 ? { version_history: histories } : {}),
+      ...published,
       ...(result.from_mirror && {
         mirror_ids: result.from_mirror.ids,
         mirror_harvested_at: result.from_mirror.harvested_at,
@@ -435,6 +491,15 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
           : [`- ${escapeMarkdownInline(history.id)} (${history.reason})`],
       );
       parts.push(`Version history (when each version was submitted):\n${lines.join('\n')}`);
+    }
+    if (result.published_versions) {
+      parts.push(
+        `Published versions (from OpenAlex):\n${result.published_versions.flatMap(formatPublishedVersion).join('\n')}`,
+      );
+    }
+    if (result.published_versions_failed) {
+      const { reason, detail } = result.published_versions_failed;
+      parts.push(`Published versions not available (${reason}): ${escapeMarkdownInline(detail)}`);
     }
     if (result.remaining_ids && result.remaining_ids.length > 0) {
       parts.push(

@@ -264,6 +264,51 @@ describe('ArxivService.search — error paths', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   }, 30_000);
 
+  // A compressed body cut off under a complete HTTP message reads as a short one
+  // on Node and on Bun 1.5, and the parser closes whatever is left open.
+  describe('a feed cut short', () => {
+    // Three copies of a captured entry with several authors, categories, and links.
+    const captured = readFileSync(
+      new URL('../../fixtures/arxiv-api/1706.03762v1.xml', import.meta.url),
+      'utf8',
+    );
+    const entry = captured.slice(captured.indexOf('<entry>'), captured.indexOf('</feed>'));
+    const ids = ['1706.03762v1', '1706.03763v1', '1706.03764v1'];
+    const whole = captured
+      .replace('totalResults>1<', 'totalResults>3<')
+      .replace(entry, ids.map((id) => entry.replaceAll('1706.03762v1', id)).join(''));
+
+    it.each([
+      ['between two papers', whole.lastIndexOf('<entry>')],
+      ['inside the last paper', whole.lastIndexOf('<published>')],
+      ['inside its closing tag', whole.lastIndexOf('</feed>') + '</fee'.length],
+    ])(
+      'is retried when it ends %s, never read as fewer papers',
+      async (_where, cut) => {
+        mockFetch
+          .mockResolvedValueOnce(atomResponse(whole.slice(0, cut)))
+          .mockResolvedValueOnce(atomResponse(whole));
+
+        const { papers } = await getArxivService().search('all:test', {}, createMockContext());
+        expect(papers.map((paper) => paper.id)).toEqual(ids);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      },
+      30_000,
+    );
+
+    it('fails an ID lookup when every attempt is, never reporting the lost paper as one arXiv lacks', async () => {
+      const cut = whole.slice(0, whole.lastIndexOf('<entry>'));
+      mockFetch.mockImplementation(async () => atomResponse(cut));
+
+      const failure = await failureOf(getArxivService().getPapers(ids, createMockContext()));
+      expect(failure).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: expect.stringContaining('arXiv API response was cut short'),
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    }, 30_000);
+  });
+
   it('classifies a non-XML 5xx error page by its status, not its content-type (#30)', async () => {
     // A proxy's HTML 502 used to land in the content-type branch and surface as
     // a non-retryable serialization error. Status classification runs first now.
@@ -966,6 +1011,98 @@ async function untilRequested(count: number): Promise<void> {
 }
 
 const readPaper = () => getArxivService().readContent('2401.12345', {}, createMockContext());
+
+describe('ArxivService.readContent — an HTML page that ends before </html>', () => {
+  /** What a connection dropped mid-body leaves: a 200 whose text stops inside the article. */
+  const cut = (length: number) => () => htmlResponse(SECTIONED_PAGE.slice(0, length));
+  const whole = () => htmlResponse(SECTIONED_PAGE);
+  /** Answers in turn, the last one for every request after it. */
+  const inTurn = (...answers: (() => Response | Promise<Response>)[]): Answer => {
+    let turn = 0;
+    return () => (answers[Math.min(turn++, answers.length - 1)] as () => Response)();
+  };
+  const CUT = SECTIONED_PAGE.indexOf('Paper text.') + 3;
+
+  it('serves the whole page when the second request brings it', async () => {
+    stubHosts({ html: inTurn(cut(CUT), whole) });
+    const result = await readPaper();
+    expect(result.source).toBe('arxiv_html');
+    expect(result.content).toContain('Paper text.');
+    expect(requestedHosts()).toEqual(['api', 'html', 'html']);
+  });
+
+  it('does the same for ar5iv, still without following its redirects', async () => {
+    stubHosts({ html: 'miss', ar5iv: inTurn(cut(CUT), whole) });
+    const result = await readPaper();
+    expect(result.source).toBe('ar5iv');
+    expect(result.content).toContain('Paper text.');
+    expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'ar5iv']);
+    for (const [, init] of mockFetch.mock.calls.slice(2)) expect(init?.redirect).toBe('manual');
+  });
+
+  it('serves a page that comes back the same as the site has it', async () => {
+    const page = SECTIONED_PAGE.replace('</body></html>', '');
+    stubHosts({ html: () => htmlResponse(page) });
+    const result = await readPaper();
+    expect(result.content).toContain('Paper text.');
+    expect(requestedHosts()).toEqual(['api', 'html', 'html']);
+  });
+
+  it('asks once for a page that ends in </html>, whatever its case or trailing space', async () => {
+    stubHosts({ html: () => htmlResponse(SECTIONED_PAGE.replace('</html>', '</HTML >\n\n')) });
+    await readPaper();
+    expect(requestedHosts()).toEqual(['api', 'html']);
+  });
+
+  it('fails as retryable when arxiv.org/html cuts the page at two different places', async () => {
+    // The whole read is replayed once on a transient failure, as for a dropped connection.
+    stubHosts({ html: inTurn(cut(CUT), cut(CUT + 20), cut(CUT + 5), cut(CUT + 12)) });
+    const failure = await failureOf(readPaper());
+    expect(failure).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: expect.stringContaining('arxiv.org HTML cut the page short twice'),
+      data: { paperId: '2401.12345v1' },
+    });
+    expect(requestedHosts().filter((host) => host === 'html')).toHaveLength(4);
+  });
+
+  it('serves the PDF when ar5iv cuts the page at two different places', async () => {
+    stubHosts({ html: 'miss', ar5iv: inTurn(cut(CUT), cut(CUT + 20)), pdf: 'ok' });
+    const result = await readPaper();
+    expect(result.source).toBe('pdf_text');
+    expect(result.content).toContain('served from the PDF');
+    expect(requestedHosts()).toEqual(['api', 'html', 'ar5iv', 'ar5iv', 'pdf']);
+  });
+
+  it('reads the status of the second answer: a 404 moves on, a 503 fails', async () => {
+    stubHosts({
+      html: inTurn(cut(CUT), () => new Response('Not Found', { status: 404 })),
+      ar5iv: 'ok',
+    });
+    expect((await readPaper()).source).toBe('ar5iv');
+
+    stubHosts({ html: inTurn(cut(CUT), () => new Response('down', { status: 503 })) });
+    expect(await failureOf(readPaper())).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+    });
+  });
+
+  it('stops at the caller cancelling between the two requests', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller left');
+    stubHosts({
+      html: inTurn(
+        () => {
+          controller.abort(reason);
+          return cut(CUT)();
+        },
+        () => Promise.reject(reason),
+      ),
+    });
+    const ctx = createMockContext({ signal: controller.signal });
+    expect(await failureOf(getArxivService().readContent('2401.12345', {}, ctx))).toBe(reason);
+  });
+});
 
 describe('fake clock suites', () => {
   let saved: typeof testConfig;

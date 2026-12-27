@@ -1,0 +1,824 @@
+{
+  "2002.11895": [
+    {
+      "id": "https://openalex.org/W3007612005",
+      "title": "Proceedings 8th International Workshop on Theorem Proving Components for Educational Software",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2002.11895"
+      },
+      "cited_by_count": 9,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.4204/eptcs.313.0",
+          "landing_page_url": "https://doi.org/10.4204/eptcs.313.0",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4210216316"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/2002.11895",
+          "pdf_url": "https://arxiv.org/pdf/2002.11895",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W6910477994",
+      "title": "Proceedings 8th International Workshop on Theorem Proving Components for Educational Software",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2002.11895"
+      },
+      "cited_by_count": 0,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2002.11895",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.2002.11895",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "1509.09058": [
+    {
+      "id": "https://openalex.org/W2907846966",
+      "title": "Multilevel Quadrature for Elliptic Parametric Partial Differential Equations in Case of Polygonal Approximations of Curved Domains",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1509.09058"
+      },
+      "cited_by_count": 15,
+      "referenced_works_count": 42,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1137/18m1236265",
+          "landing_page_url": "https://doi.org/10.1137/18m1236265",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S203348814"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://edoc.unibas.ch/75708/1/18m1236265.pdf",
+          "pdf_url": "https://edoc.unibas.ch/75708/1/18m1236265.pdf",
+          "source": {
+            "id": "https://openalex.org/S4306401836"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1509.09058",
+          "landing_page_url": "https://arxiv.org/abs/1509.09058",
+          "pdf_url": "https://arxiv.org/pdf/1509.09058",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://publica.fraunhofer.de/handle/publica/501337",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400318"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://publica.fraunhofer.de/handle/publica/502455",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400318"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.5451/unibas-ep75708",
+          "landing_page_url": "https://doi.org/10.5451/unibas-ep75708",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306401836"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2225701477",
+      "title": "Multilevel quadrature for elliptic parametric partial differential equations on non-nested meshes",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1509.09058"
+      },
+      "cited_by_count": 0,
+      "referenced_works_count": 38,
+      "locations": [
+        {
+          "doi": null,
+          "landing_page_url": "https://edoc.unibas.ch/69997/1/GHP.pdf",
+          "pdf_url": "https://edoc.unibas.ch/69997/1/GHP.pdf",
+          "source": {
+            "id": "https://openalex.org/S4306401836"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/pdf/1509.09058",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.5451/unibas-ep69997",
+          "landing_page_url": "https://doi.org/10.5451/unibas-ep69997",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306401836"
+          }
+        }
+      ]
+    }
+  ],
+  "2001.04511": [
+    {
+      "id": "https://openalex.org/W4368366336",
+      "title": "Stable homotopy groups of spheres: from dimension 0 to 90",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2001.04511"
+      },
+      "cited_by_count": 96,
+      "referenced_works_count": 52,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1007/s10240-023-00139-1",
+          "landing_page_url": "https://doi.org/10.1007/s10240-023-00139-1",
+          "pdf_url": "https://link.springer.com/content/pdf/10.1007/s10240-023-00139-1.pdf",
+          "source": {
+            "id": "https://openalex.org/S25010850"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2001.04511",
+          "landing_page_url": "http://arxiv.org/abs/2001.04511",
+          "pdf_url": "https://arxiv.org/pdf/2001.04511",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://www.numdam.org/articles/10.1007/s10240-023-00139-1/",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402264"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W3000542912",
+      "title": "More stable stems",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2001.04511"
+      },
+      "cited_by_count": 4,
+      "referenced_works_count": 49,
+      "locations": [
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/pdf/2001.04511.pdf",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "0806.1920": [
+    {
+      "id": "https://openalex.org/W4394640148",
+      "title": "Analogue of Sylvester-Cayley formula for invariants of ternary form",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/0806.1920"
+      },
+      "cited_by_count": 4,
+      "referenced_works_count": 2,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.0806.1920",
+          "landing_page_url": "http://arxiv.org/abs/0806.1920",
+          "pdf_url": "https://arxiv.org/pdf/0806.1920",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://zbmath.org/5697658",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S7407155679"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2139198486",
+      "title": "Analogue of Sylvester-Cayley formula for invariants of $n$-ary form",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/0807.0430"
+      },
+      "cited_by_count": 1,
+      "referenced_works_count": 2,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.0807.0430",
+          "landing_page_url": "http://arxiv.org/abs/0807.0430",
+          "pdf_url": "https://arxiv.org/pdf/0807.0430",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/pdf/0806.1920",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "0901.2813": [
+    {
+      "id": "https://openalex.org/W2094459813",
+      "title": "A non-conserving coagulation model with extremal dynamics",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/0901.2813"
+      },
+      "cited_by_count": 2,
+      "referenced_works_count": 17,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1088/1742-5468/2009/03/p03033",
+          "landing_page_url": "https://doi.org/10.1088/1742-5468/2009/03/p03033",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S167943036"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.0901.2813",
+          "landing_page_url": "http://arxiv.org/abs/0901.2813",
+          "pdf_url": "https://arxiv.org/pdf/0901.2813",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2527170847",
+      "title": "A non-conserving coagulation model with enhanced activity of small masses",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/0901.2813"
+      },
+      "cited_by_count": 0,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/pdf/0901.2813",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "1608.06299": [
+    {
+      "id": "https://openalex.org/W2604250284",
+      "title": "Search strategy using LHC pileup interactions as a zero bias sample",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1608.06299"
+      },
+      "cited_by_count": 5,
+      "referenced_works_count": 30,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1103/physrevd.97.092002",
+          "landing_page_url": "https://doi.org/10.1103/physrevd.97.092002",
+          "pdf_url": "https://link.aps.org/pdf/10.1103/PhysRevD.97.092002",
+          "source": {
+            "id": "https://openalex.org/S4210238307"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1608.06299",
+          "landing_page_url": "http://arxiv.org/abs/1608.06299",
+          "pdf_url": "https://arxiv.org/pdf/1608.06299",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://escholarship.org/uc/item/81h29768",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400115"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://www.osti.gov/biblio/1437505",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402487"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://www.osti.gov/biblio/1458467",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402487"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://www.osti.gov/biblio/1485095",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402487"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://www.escholarship.org/uc/item/81h29768",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400115"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2507427139",
+      "title": "Leveraging Pileup as a Zero Bias Trigger",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1608.06299"
+      },
+      "cited_by_count": 0,
+      "referenced_works_count": 6,
+      "locations": [
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/pdf/1608.06299",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "2304.03064": [
+    {
+      "id": "https://openalex.org/W4367056016",
+      "title": "An experimental study in Real-time Facial Emotion Recognition on new 3RL dataset",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2304.03064"
+      },
+      "cited_by_count": 8,
+      "referenced_works_count": 17,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.33140/jctcsr.02.02.03",
+          "landing_page_url": "https://doi.org/10.33140/jctcsr.02.02.03",
+          "pdf_url": "https://doi.org/10.33140/jctcsr.02.02.03",
+          "source": {
+            "id": "https://openalex.org/S5407036320"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.21203/rs.3.rs-1439248/v2",
+          "landing_page_url": "https://doi.org/10.21203/rs.3.rs-1439248/v2",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306525896"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.21203/rs.3.rs-1439248/v1",
+          "landing_page_url": "https://doi.org/10.21203/rs.3.rs-1439248/v1",
+          "pdf_url": "https://www.researchsquare.com/article/rs-1439248/latest.pdf",
+          "source": {
+            "id": "https://openalex.org/S4306525896"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2304.03064",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.2304.03064",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W4361271532",
+      "title": "Journal of Current Trends in Computer Science Research",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2304.03064"
+      },
+      "cited_by_count": 4,
+      "referenced_works_count": 27,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.33140/jctcsr",
+          "landing_page_url": "https://doi.org/10.33140/jctcsr",
+          "pdf_url": "https://www.opastpublishers.com/open-access-articles/application-of-neuroarchitecture-in-educational-spaces.pdf",
+          "source": {
+            "id": "https://openalex.org/S5407036320"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/2304.03064",
+          "pdf_url": "https://arxiv.org/pdf/2304.03064",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/2305.09673",
+          "pdf_url": "https://arxiv.org/pdf/2305.09673",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "1708.05567": [
+    {
+      "id": "https://openalex.org/W6966643659",
+      "title": "Primordial lithium abundance problem of BBN and baryonic density in the universe",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1708.05567"
+      },
+      "cited_by_count": 7,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1708.05567",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.1708.05567",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2746075697",
+      "title": "НУКЛЕОСИНТЕЗ БОЛЬШОГО ВЗРЫВА И ПРОБЛЕМА РАСПРОСТРАНЕННОСТИ ЛИТИЯ В РАННЕЙ ВСЕЛЕННОЙ",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1708.05567"
+      },
+      "cited_by_count": 1,
+      "referenced_works_count": 29,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1134/s0044451019050067",
+          "landing_page_url": "https://doi.org/10.1134/s0044451019050067",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4210171811"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/1708.05567",
+          "pdf_url": "https://arxiv.org/pdf/1708.05567",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "1805.06188": [
+    {
+      "id": "https://openalex.org/W2900092951",
+      "title": "Non-altering time scales for aggregation of dynamic networks into series of graphs",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1805.06188"
+      },
+      "cited_by_count": 18,
+      "referenced_works_count": 47,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1016/j.comnet.2018.11.006",
+          "landing_page_url": "https://doi.org/10.1016/j.comnet.2018.11.006",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S63392143"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/1805.06188",
+          "pdf_url": "https://arxiv.org/pdf/1805.06188",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://inria.hal.science/hal-01969504",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402512"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W2953037471",
+      "title": "Non-Altering Time Scales for Aggregation of Dynamic Networks into Series of Graphs",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/1805.06188"
+      },
+      "cited_by_count": 1,
+      "referenced_works_count": 43,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.1805.06188",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.1805.06188",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://inria.hal.science/hal-01242035",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402512"
+          }
+        }
+      ]
+    }
+  ],
+  "2604.05936": [
+    {
+      "id": "https://openalex.org/W3139399838",
+      "title": "The impact of population-wide rapid antigen testing on SARS-CoV-2 prevalence in Slovakia",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2604.05936"
+      },
+      "cited_by_count": 204,
+      "referenced_works_count": 38,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1126/science.abf9648",
+          "landing_page_url": "https://doi.org/10.1126/science.abf9648",
+          "pdf_url": "https://www.science.org/cms/asset/e974db95-138d-4a9f-aa91-2f8f6c705f36/pap.pdf",
+          "source": {
+            "id": "https://openalex.org/S3880285"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.1101/2020.12.02.20240648",
+          "landing_page_url": "https://doi.org/10.1101/2020.12.02.20240648",
+          "pdf_url": "https://www.medrxiv.org/content/medrxiv/early/2021/03/02/2020.12.02.20240648.full.pdf",
+          "source": {
+            "id": "https://openalex.org/S3005729997"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC8139426/",
+          "pdf_url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC8139426/pdf/",
+          "source": {
+            "id": "https://openalex.org/S2764455111"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://pubmed.ncbi.nlm.nih.gov/33758017",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306525036"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://researchonline.lshtm.ac.uk/id/eprint/4662182/",
+          "pdf_url": "https://researchonline.lshtm.ac.uk/id/eprint/4662182/1/The%20impact%20of%20population-wide%20rapid%20antigen%20testing%20on%20SARS-CoV-2%20prevalence%20in%20Slovakia.pdf",
+          "source": {
+            "id": "https://openalex.org/S4306402527"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://researchonline.lshtm.ac.uk/id/eprint/4659199/",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402527"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/abs/2604.05936",
+          "pdf_url": "https://arxiv.org/pdf/2604.05936",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W7152036194",
+      "title": "Slovakia's Mass Testing: A Critical Look at the Negative Effects",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/2604.05936"
+      },
+      "cited_by_count": 1,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.2604.05936",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.2604.05936",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "astro-ph/0011020": [
+    {
+      "id": "https://openalex.org/W4394661775",
+      "title": "Doppler Tomography",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/astro-ph/0011020"
+      },
+      "cited_by_count": 15,
+      "referenced_works_count": 72,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.48550/arxiv.astro-ph/0011020",
+          "landing_page_url": "http://arxiv.org/abs/astro-ph/0011020",
+          "pdf_url": "https://arxiv.org/pdf/astro-ph/0011020",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W3037621911",
+      "title": "Doppler Tomography",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/astro-ph/0011020"
+      },
+      "cited_by_count": 5,
+      "referenced_works_count": 0,
+      "locations": [
+        {
+          "doi": null,
+          "landing_page_url": "https://arxiv.org/pdf/astro-ph/0011020",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        }
+      ]
+    }
+  ],
+  "quant-ph/0609049": [
+    {
+      "id": "https://openalex.org/W2044738342",
+      "title": "NUMERICAL CHARACTERIZATION OF ATMOSPHERIC EFFECTS ON AN EARTH–SPACE QUANTUM COMMUNICATION CHANNEL",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/quant-ph/0609049"
+      },
+      "cited_by_count": 5,
+      "referenced_works_count": 7,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1142/s0219749907002694",
+          "landing_page_url": "https://doi.org/10.1142/s0219749907002694",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S9756463"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://cds.cern.ch/record/982453",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402195"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://hdl.handle.net/11696/31604",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306400708"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://hdl.handle.net/11583/1667318",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S7407055329"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://porto.polito.it/1667318/",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402038"
+          }
+        },
+        {
+          "doi": "https://doi.org/10.48550/arxiv.quant-ph/0609049",
+          "landing_page_url": "https://doi.org/10.48550/arxiv.quant-ph/0609049",
+          "pdf_url": "https://arxiv.org/pdf/quant-ph/0609049",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.252.1016",
+          "pdf_url": null,
+          "source": null
+        }
+      ]
+    },
+    {
+      "id": "https://openalex.org/W1603275485",
+      "title": "Preliminary results on numerical characterization of atmospheric effects on an Earth-Space quantum communication channel",
+      "ids": {
+        "arxiv": "https://arxiv.org/abs/quant-ph/0609049"
+      },
+      "cited_by_count": 1,
+      "referenced_works_count": 3,
+      "locations": [
+        {
+          "doi": "https://doi.org/10.1117/12.696397",
+          "landing_page_url": "https://doi.org/10.1117/12.696397",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S183492911"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://arxiv.org/abs/quant-ph/0609049",
+          "pdf_url": "https://arxiv.org/pdf/quant-ph/0609049",
+          "source": {
+            "id": "https://openalex.org/S4306400194"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://hdl.handle.net/11583/1648838",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S7407055329"
+          }
+        },
+        {
+          "doi": null,
+          "landing_page_url": "http://porto.polito.it/1648838/",
+          "pdf_url": null,
+          "source": {
+            "id": "https://openalex.org/S4306402038"
+          }
+        }
+      ]
+    }
+  ]
+}

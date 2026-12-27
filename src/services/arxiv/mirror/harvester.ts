@@ -433,7 +433,7 @@ export function parseRecordHistory(xml: string, paperId: string): ParsedRecordHi
   const versions = listed.map((entry) => {
     const version = entry['@_version'];
     // arXivRaw writes each date as an IMF-fixdate: Thu, 27 Nov 1997 23:53:13 GMT
-    const submittedAt = parseHttpDate(entry.date ?? '');
+    const submittedAt = parseImfFixdate(entry.date ?? '');
     if (version === undefined || !/^v\d+$/.test(version) || submittedAt === undefined) {
       throw serializationError('OAI-PMH record lists a version with no readable label or date', {
         version,
@@ -616,57 +616,38 @@ function isOutage(err: unknown): err is McpError {
 }
 
 /**
- * The wait (ms) a `Retry-After` on the failed response asks for, in either
- * RFC 9110 form: delta-seconds (digits only) or an HTTP-date. Any other value
- * asks for nothing.
+ * The wait (ms) a `Retry-After` on the failed response asks for. The framework
+ * reads the header, delta-seconds or an HTTP-date, into whole seconds on
+ * `data.retryAfter`, and leaves the field off for any other value.
  */
 function retryAfterMs(err: McpError): number | undefined {
-  const raw = err.data?.retryAfter;
-  if (typeof raw !== 'string') return;
-  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
-  const at = parseHttpDate(raw);
-  return at === undefined ? undefined : Math.max(0, at - Date.now());
+  const seconds = err.data?.retryAfter;
+  return typeof seconds === 'number' ? seconds * 1000 : undefined;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** The three HTTP-date forms a recipient must accept (RFC 9110 §5.6.7), all in GMT. */
-const HTTP_DATE_FORMS = [
-  // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/,
-  // rfc850-date: Sunday, 06-Nov-94 08:49:37 GMT
-  /^(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/,
-  // asctime-date: Sun Nov  6 08:49:37 1994
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?<month>[A-Z][a-z]{2}) (?<day>[ \d]\d) (?<time>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/,
-];
+/** An IMF-fixdate (RFC 9110 §5.6.7), always in GMT: `Sun, 06 Nov 1994 08:49:37 GMT`. */
+const IMF_FIXDATE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/;
 
-/** Epoch ms of an HTTP-date, or `undefined` for a value that isn't one. */
-function parseHttpDate(value: string): number | undefined {
-  for (const form of HTTP_DATE_FORMS) {
-    const parts = form.exec(value)?.groups;
-    if (!parts) continue;
-    const month = MONTHS.indexOf(parts.month ?? '');
-    const day = Number(parts.day);
-    const [hours, minutes, seconds] = (parts.time ?? '').split(':').map(Number);
-    let year = Number(parts.year);
-    if (parts.year?.length === 2) {
-      // rfc850-date: a two-digit year more than 50 years ahead is the last century's.
-      const thisYear = new Date().getUTCFullYear();
-      year += thisYear - (thisYear % 100);
-      if (year > thisYear + 50) year -= 100;
-    }
-    const at = Date.UTC(year, month, day, hours, minutes, seconds);
-    // Date.UTC rolls an out-of-range field over (a 24th hour, a 30 Feb); reject those.
-    const back = new Date(at);
-    const exact =
-      month >= 0 &&
-      back.getUTCDate() === day &&
-      back.getUTCHours() === hours &&
-      back.getUTCMinutes() === minutes &&
-      back.getUTCSeconds() === seconds;
-    return exact ? at : undefined;
-  }
-  return;
+/** Epoch ms of an {@link IMF_FIXDATE}, or `undefined` for a value that isn't one. */
+function parseImfFixdate(value: string): number | undefined {
+  const parts = IMF_FIXDATE.exec(value)?.groups;
+  if (!parts) return;
+  const month = MONTHS.indexOf(parts.month ?? '');
+  const day = Number(parts.day);
+  const [hours, minutes, seconds] = (parts.time ?? '').split(':').map(Number);
+  const at = Date.UTC(Number(parts.year), month, day, hours, minutes, seconds);
+  // Date.UTC rolls an out-of-range field over (a 24th hour, a 30 Feb); reject those.
+  const back = new Date(at);
+  const exact =
+    month >= 0 &&
+    back.getUTCDate() === day &&
+    back.getUTCHours() === hours &&
+    back.getUTCMinutes() === minutes &&
+    back.getUTCSeconds() === seconds;
+  return exact ? at : undefined;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
