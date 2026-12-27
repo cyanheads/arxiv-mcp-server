@@ -1,9 +1,9 @@
 /**
  * @fileoverview Tests for the save-file seam: the names accepted and refused,
  * the folder check, and the write that never replaces a file, run against real
- * temporary folders. `node:fs/promises` is the real one, with two hooks: a test
- * can make hard links fail, as a volume without them does, and act between the
- * temporary write and the link.
+ * temporary folders. `node:fs/promises` is the real one, with hooks: a test can
+ * make hard links fail, as a volume without them does, make removals fail, and
+ * act right after the temporary write or right after the file has its name.
  * @module services/arxiv/save-file.test
  */
 
@@ -31,6 +31,8 @@ import {
 } from '@/services/arxiv/save-file.js';
 
 const hooks = vi.hoisted(() => ({
+  /** Runs once a link or a copy gives the file its name, before the save returns. */
+  afterName: undefined as (() => void) | undefined,
   /** Runs once a temporary file is written, before the link. */
   afterWrite: undefined as (() => void) | undefined,
   /** The code every hard link fails with, as on a volume that has none. */
@@ -44,9 +46,14 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const failing = (code: string) => Object.assign(new Error(`${code}: refused`), { code });
   return {
     ...fs,
+    copyFile: async (...args: Parameters<typeof fs.copyFile>) => {
+      await fs.copyFile(...args);
+      hooks.afterName?.();
+    },
     link: async (...args: Parameters<typeof fs.link>) => {
       if (hooks.linkCode) throw failing(hooks.linkCode);
       await fs.link(...args);
+      hooks.afterName?.();
     },
     rm: async (...args: Parameters<typeof fs.rm>) => {
       if (hooks.rmCode) throw failing(hooks.rmCode);
@@ -66,6 +73,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  hooks.afterName = undefined;
   hooks.afterWrite = undefined;
   hooks.linkCode = undefined;
   hooks.rmCode = undefined;
@@ -318,6 +326,15 @@ describe.each([
     expect(failure).toBe(reason);
     expect(await readdir(folder)).toEqual([]);
   });
+
+  it('succeeds, and keeps the file, when the call is cancelled once the file has its name', async () => {
+    const caller = new AbortController();
+    hooks.afterName = () => caller.abort(new Error('the caller left'));
+    await save('one.pdf', '%PDF-one', caller.signal);
+
+    expect(caller.signal.aborted).toBe(true);
+    expect(await readdir(folder)).toEqual(['one.pdf']);
+  });
 });
 
 describe('writeNewFile', () => {
@@ -339,13 +356,6 @@ describe('writeNewFile', () => {
     const failure = await failureOf(() => save('one.pdf', '%PDF-one', AbortSignal.abort(reason)));
     expect(failure).toBe(reason);
     expect(await readdir(folder)).toEqual([]);
-  });
-
-  it('keeps a finished save whose cancellation comes after its name', async () => {
-    const caller = new AbortController();
-    await save('one.pdf', '%PDF-one', caller.signal);
-    caller.abort();
-    expect(await readdir(folder)).toEqual(['one.pdf']);
   });
 
   it('reports a folder that stopped taking files, and leaves none', async () => {
