@@ -1055,8 +1055,8 @@ describe('arxivReadPaper — find (#128, #156)', () => {
     },
   );
 
-  it.each(['e\u0301a', 'a\u00A0b', '\u0301 ab \u0302'])(
-    'accepts valid 2-folded-char find %j (#156)',
+  it.each(['e\u0301a', 'a\u00A0b', '\u0301 ab \u0302', '/\u2208'])(
+    'accepts find %j, two searchable characters (#156, #160)',
     async (find) => {
       mockReadContent.mockResolvedValue({
         ...MOCK_CONTENT,

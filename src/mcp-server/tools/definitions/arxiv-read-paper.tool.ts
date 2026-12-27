@@ -329,7 +329,8 @@ export const arxivReadPaper = tool('arxiv_read_paper', {
           'find contains no searchable characters after folding accents and whitespace; send at least 2 searchable characters.',
         );
       }
-      if (folded.length < 2) {
+      // PDF text spells `∉` as `/∈`: one relation, but two characters to search for.
+      if (folded.length < 2 && !input.find.includes('/\u2208')) {
         throw ctx.fail(
           'invalid_find',
           'Use at least 2 searchable characters after folding accents and whitespace.',

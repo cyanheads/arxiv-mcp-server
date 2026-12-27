@@ -327,6 +327,7 @@ describe('findPassages', () => {
     it.each<[body: string, term: string, count: number]>([
       ['mplies that p /\u2208 s1', 'p \u2209 s1', 1],
       ['mplies that p /\u2208 s1', 'p /\u2208 s1', 1],
+      ['mplies that p /\u2208 s1', '/\u2208', 1],
       ['mplies that p /\u2208 s1', '\u2208 s1', 0],
       ['mplies that p \u2209 s1', 'p /\u2208 s1', 1],
       ['L/ \u2208 K', 'L \u2209 K', 0],
