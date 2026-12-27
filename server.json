@@ -37,7 +37,7 @@
         },
         {
           "name": "ARXIV_CONTENT_TIMEOUT_MS",
-          "description": "Timeout for paper body fetches — HTML renders and PDF downloads (ms).",
+          "description": "Timeout for paper body fetches — HTML renders and PDF downloads (ms). An arxiv_save_paper download runs on ARXIV_READ_TIMEOUT_MS instead.",
           "format": "string",
           "isRequired": false,
           "default": "30000"
