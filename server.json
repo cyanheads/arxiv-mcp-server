@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/arxiv-mcp-server",
-  "description": "Search arXiv, fetch paper metadata, and read full-text content.",
+  "description": "Search arXiv and its full text, fetch paper metadata, trace citations, and read or save papers.",
   "repository": {
     "url": "https://github.com/cyanheads/arxiv-mcp-server",
     "source": "github"
@@ -51,10 +51,23 @@
         },
         {
           "name": "ARXIV_READ_TIMEOUT_MS",
-          "description": "Time budget for one arxiv_read_paper call or one arxiv_get_metadata call with include_versions — the metadata lookup, every request and retry after it, and PDF text extraction (ms).",
+          "description": "Time budget for one call that looks papers up by ID or asks OpenAlex: the lookup, every request and retry after it, and PDF text extraction (ms).",
           "format": "string",
           "isRequired": false,
           "default": "50000"
+        },
+        {
+          "name": "ARXIV_SAVE_DIR",
+          "description": "Folder arxiv_save_paper saves PDFs to: an absolute path, or one starting with ~/. The tool is off until this is set.",
+          "format": "filepath",
+          "isRequired": false
+        },
+        {
+          "name": "OPENALEX_API_KEY",
+          "description": "OpenAlex API key for arxiv_search_full_text, arxiv_get_citations, and include_published_version. Optional: without one, OpenAlex gives each IP address a small daily budget; a free key from https://openalex.org/settings/api-key raises it.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
         },
         {
           "name": "ARXIV_NORMALIZE_CATEGORY_CASE",
@@ -72,7 +85,7 @@
         },
         {
           "name": "ARXIV_CLAMP_LIMITS",
-          "description": "Serve a max_results above the page cap (500) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above 500 and a paper_ids list over 100.",
+          "description": "Serve a max_results above the page cap (500, or 100 for full-text search and citation lists) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above the cap and a paper_ids list over 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -86,7 +99,7 @@
         },
         {
           "name": "ARXIV_ACCEPT_BLANK_SORT",
-          "description": "Use the default for an empty sort_by or sort_order. Set false to reject empty strings.",
+          "description": "Read an empty string in an optional tool input as omitted. Set false to reject it in every optional input except query, category, submitted_from, submitted_to, and filename.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -146,10 +159,17 @@
         },
         {
           "name": "ARXIV_READ_TIMEOUT_MS",
-          "description": "Time budget for one arxiv_read_paper call or one arxiv_get_metadata call with include_versions — the metadata lookup, every request and retry after it, and PDF text extraction (ms).",
+          "description": "Time budget for one call that looks papers up by ID or asks OpenAlex: the lookup, every request and retry after it, and PDF text extraction (ms).",
           "format": "string",
           "isRequired": false,
           "default": "50000"
+        },
+        {
+          "name": "OPENALEX_API_KEY",
+          "description": "OpenAlex API key for arxiv_search_full_text, arxiv_get_citations, and include_published_version. Optional: without one, OpenAlex gives each IP address a small daily budget; a free key from https://openalex.org/settings/api-key raises it.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
         },
         {
           "name": "ARXIV_NORMALIZE_CATEGORY_CASE",
@@ -167,7 +187,7 @@
         },
         {
           "name": "ARXIV_CLAMP_LIMITS",
-          "description": "Serve a max_results above the page cap (500) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above 500 and a paper_ids list over 100.",
+          "description": "Serve a max_results above the page cap (500, or 100 for full-text search and citation lists) at the cap and take up to 1000 paper_ids, looking up the first 100. Set false to reject a max_results above the cap and a paper_ids list over 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -181,7 +201,7 @@
         },
         {
           "name": "ARXIV_ACCEPT_BLANK_SORT",
-          "description": "Use the default for an empty sort_by or sort_order. Set false to reject empty strings.",
+          "description": "Read an empty string in an optional tool input as omitted. Set false to reject it in every optional input except query, category, submitted_from, submitted_to, and filename.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

@@ -4,6 +4,7 @@
     "args": ["-y", "@cyanheads/arxiv-mcp-server"],
     "env": {
       "MCP_TRANSPORT_TYPE": "stdio"
-    }
+    },
+    "env_vars": ["ARXIV_SAVE_DIR", "OPENALEX_API_KEY"]
   }
 }

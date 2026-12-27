@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/arxiv-mcp-server</h1>
-  <p><b>Search arXiv, fetch paper metadata, and read full-text content via MCP. STDIO or Streamable HTTP.</b>
-  <div>4 Tools • 2 Resources</div>
+  <p><b>Search arXiv and its full text, fetch paper metadata, trace citations, and read or save papers via MCP. STDIO or Streamable HTTP.</b>
+  <div>7 Tools • 2 Resources</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-1.9.4-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/arxiv-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/arxiv-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/arxiv-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-1.9.4-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/arxiv-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/arxiv-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/arxiv-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,16 +29,21 @@
 
 ## Overview
 
-arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadata feed. Search papers by query, category, and submission date; fetch structured metadata by ID; and read full paper text with automatic fallback across HTML and PDF renders. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above.
+arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadata feed, with full-text search, citation lists, and published versions from [OpenAlex](https://openalex.org). Search papers by query, category, and submission date, or by the words in their text; fetch structured metadata by ID; follow citations; and read full paper text with automatic fallback across HTML and PDF renders. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
 | `arxiv_search_papers` | Search arXiv papers by query with field prefixes, category, and date filters |
+| `arxiv_search_full_text` | Search the body text of arXiv papers through OpenAlex |
 | `arxiv_get_metadata` | Fetch metadata for one or more papers by arXiv ID |
+| `arxiv_get_citations` | List the arXiv papers that cite a paper, or that it cites |
 | `arxiv_read_paper` | Read full paper text or find passages via HTML, ar5iv, or PDF-extracted fallback |
+| `arxiv_save_paper` | Save a paper's PDF to a folder you set (stdio only) |
 | `arxiv_list_categories` | List the arXiv category taxonomy, optionally filtered by group |
+
+Six tools are listed by default. `arxiv_save_paper` makes seven once the server runs over stdio with `ARXIV_SAVE_DIR` set.
 
 ### Resources
 
@@ -63,14 +68,35 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 
 ---
 
+### `arxiv_search_full_text` <sub>tool</sub>
+
+- Searches titles, abstracts, and body text through OpenAlex, best match first; each paper's metadata then comes from arXiv, in the same shape as `arxiv_search_papers`
+- Side-by-side words must all appear and match as spelled, not by stem (`healp*` finds every ending). Quoted phrases, `AND` / `OR` / `NOT` (uppercase), and parentheses work; arXiv field prefixes don't. A name joined by punctuation (`ModelNet40-C`) is searched as a phrase, and a `notice` says when OpenAlex dropped symbols (`C++` is searched as `C`), searched `-word`, `!word`, `or`, or `not` as a plain word, or read the `?` after a one-word query as a wildcard. A topic phrase can also match papers OpenAlex tagged with that topic
+- Up to 100 papers per call (`max_results`, default 10), paged with `start` through the first 10,000. OpenAlex's index leaves out withdrawn and retracted papers and can lack the newest ones
+- A paper arXiv could not supply stays in `not_found` with its title and the reason; an arXiv failure never fails the search
+- Fails `invalid_query` or one of the four [OpenAlex errors](#openalex)
+
+---
+
 ### `arxiv_get_metadata` <sub>tool</sub>
 
 - Takes up to 1,000 IDs, looks up the first 100 distinct well-formed ones in one request, and returns the rest in `remaining_ids` for the next call (with `ARXIV_CLAMP_LIMITS=false`, up to 100 and all looked up). An ID repeated in any accepted spelling is looked up once, while different versions of one paper stay separate
 - `include_versions: true` adds `version_history`: the submission date and withdrawal status (`withdrawn: true` when arXiv marks a version withdrawn or administrator-removed, omitted for active versions, rendered as ` (withdrawn)` in text) of every version, plus `license` (license URI) and `report_no` (institutional report number) when arXiv lists them, for the first 5 distinct papers of the call. Each paper costs one OAI-PMH request in arXiv's 3-second queue, so a call can take most of a minute when other calls are waiting, and the rest come back in `remaining_ids`. Version histories (dates, withdrawal status, license, and report numbers) always come from arXiv, with the local mirror on or off, and arXiv can serve them from a cache hours old, so a brand-new version can be missing; a history that cannot be read is marked `history_unavailable` beside the papers
+- `include_published_version: true` adds `published_versions`: the journal, conference, or book version OpenAlex links to each paper, with its title, venue, year, DOI, link, and whether it was retracted, at one OpenAlex request per call. `no_published_version` means OpenAlex knows of none, not that the paper is unpublished. When OpenAlex cannot answer, the papers still come back and `published_versions_failed` says why
 - Accepts versioned (`2401.12345v2`; versions count from v1), unversioned, and pre-2007 (`hep-th/9901001`) IDs, bare or as arXiv cites them (`arXiv:2401.12345v2 [cs.CL] 1 Jan 2024`, class and date optional), an arxiv.org `abs` / `pdf` / `html` URL, an ar5iv `html` / `abs` URL, or an unversioned arXiv DOI (`10.48550/arXiv.2401.12345`, bare, `doi:`-prefixed, or a doi.org link)
 - Returns found papers plus a typed `not_found[]` (`not_in_arxiv` / `not_in_mirror` / `version_not_in_mirror` / `version_not_served` / `live_lookup_failed` / `invalid_id`) for the rest; `version_not_served` is a superseded pre-2007 version arXiv's API answers HTTP 500 for, and its `detail` names the latest version. With the local mirror, `live_lookup_failed` marks an ID the mirror lacked whose live lookup failed, and, with `ARXIV_MIRROR_FALLBACK_LIVE=false`, `not_in_mirror` marks a paper the mirror lacks that arXiv may still have; the papers the mirror served still come back
 - With the local mirror, `mirror_ids` lists the papers it served beside one `mirror_harvested_at`, the end of its last completed harvest; a paper changed on arXiv since then may be missing or older there. Both are absent when arXiv supplied every paper
-- Fails `invalid_id` when no ID is well-formed, `no_match` when every ID misses, `not_in_mirror` or `version_unavailable` when only the live API, which this server does not ask, could have the paper or the version, and `version_not_served` when every ID is a version arXiv will not serve; the last four give way to a result when dated versions came back, or IDs are left in `remaining_ids`
+- Fails `invalid_id` when no ID is well-formed, `no_match` when every ID misses, `not_in_mirror` or `version_unavailable` when only the live API, which this server does not ask, could have the paper or the version, and `version_not_served` when every ID is a version arXiv will not serve; the last four give way to a result when dated versions came back, a published version was found, or IDs are left in `remaining_ids`
+
+---
+
+### `arxiv_get_citations` <sub>tool</sub>
+
+- `direction: cited_by` (default) lists the papers that cite `paper_id`; `references` lists the papers it cites. Most cited first, up to 100 per call, paged with `start`
+- Only arXiv papers are listed, each with arXiv's metadata and OpenAlex's `cited_by_count`: `totalFound` counts them, and `totalWorks` counts every work OpenAlex records, on arXiv or not. Withdrawn and retracted papers are counted there but not listed
+- Takes the same ID spellings as `arxiv_get_metadata`, under `paper_id` (`arxiv_id` and `id` work too); the version makes no difference. A paper OpenAlex keeps as two records under one title uses both; a second record under another title is left out and named in `notice`
+- OpenAlex misses some citations and references, so an empty list or a missing paper proves nothing
+- Fails `invalid_id`, `not_in_openalex`, or one of the four [OpenAlex errors](#openalex)
 
 ---
 
@@ -81,9 +107,18 @@ arXiv papers, metadata, and full text from the arXiv API and its OAI-PMH metadat
 - An HTML body keeps the `id` of every element an in-page `#fragment` link points to, so `find` with `id="S1.E3"` locates what `href="#S1.E3"` names
 - Returns the paper's `comment` from metadata when present (both normal reads and `find` mode, at no extra request); `metadata_source` (`arxiv_api` or `mirror`), with `mirror_harvested_at` and `mirror_fallback` for the mirror, says where the paper's metadata (`paper_id`, `title`, `comment`, `pdf_url`, `abstract_url`) came from; the body's origin stays in `source`
 - `max_characters` defaults to 100,000 (pass `null` for the whole paper); page with `start`. The first page carries an `outline` of section headings with offsets
-- To locate a passage, set `find` to at least two searchable characters after folding. It searches the full cleaned HTML or PDF text from `start`, ignoring case, whitespace runs, curly/typographic single and double quotes (leaving math primes `′`/`″` literal), Unicode dashes, combining accents, and `max_characters`. Each of the first 20 `matches` gives a UTF-16 offset and verbatim context (up to 100 UTF-16 units on each side). `total_matches` counts all hits from `start`, including overlaps; when `total_matches` is 0, a `notice` enrichment notes that HTML markup or a line-end hyphen can still split a phrase across tags or lines. When `matches_truncated` is true, repeat with `start` one past the last match’s offset. Omit `find` to read from that offset
+- To locate a passage, set `find` to at least two searchable characters after folding. It searches the full cleaned HTML or PDF text from `start`, ignoring case, whitespace runs, curly/typographic single and double quotes (leaving math primes `′`/`″` literal), Unicode dashes, combining accents, and `max_characters`. A negated relation is kept, so `=` does not find `≠`; PDF text that puts the slash before the relation (`NP̸ = coNP`, `/∈`) matches the negated form. An HTML body writes formulas as TeX, where `≠` is `\neq` or `\ne`. Each of the first 20 `matches` gives a UTF-16 offset and verbatim context (up to 100 UTF-16 units on each side). `total_matches` counts all hits from `start`, including overlaps; when `total_matches` is 0, a `notice` enrichment says what can still hide a phrase in that source (HTML markup, TeX formulas, a line-end hyphen). When `matches_truncated` is true, repeat with `start` one past the last match’s offset. Omit `find` to read from that offset
 - `paper_id` accepts the same ID spellings as `arxiv_get_metadata`; `arxiv_id` and `id` are read as `paper_id`
 - Fails `invalid_id`, `invalid_find` (`find` has fewer than two searchable characters after folding), `no_match` (arXiv has no such paper, or no such version of it), `content_unavailable` (no render and no PDF for this version — another version may have readable full text; call `arxiv_get_metadata` with `include_versions`), `pdf_extraction_failed` (the PDF has no text layer or does not parse), `version_unavailable` (arXiv is unreachable and the local mirror holds another version of the pinned ID), or `version_not_served` (a superseded pre-2007 version arXiv will not serve; names the latest version and this version's PDF)
+
+---
+
+### `arxiv_save_paper` <sub>tool</sub>
+
+- Listed only over stdio with `ARXIV_SAVE_DIR` set. Downloads one paper's PDF into that folder and returns the absolute `path`, `filename`, and `size_bytes`
+- The file is named by its versioned ID (`2401.12345v2.pdf`, `hep-th_9901001v3.pdf`) unless `filename` is given. A name that cannot be stored on every system is refused with the fix, never rewritten
+- An existing file is never replaced (`file_exists`). The folder is created if missing; its parent is not
+- Fails `invalid_id`, `invalid_filename`, `file_exists`, `folder_unusable`, `no_match`, `content_unavailable` (no PDF for this version), `not_a_pdf`, `version_unavailable`, `rate_limited`, `invalid_request`, or `access_denied`
 
 ---
 
@@ -114,15 +149,16 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 arXiv-specific:
 
-- Read-only, no authentication required
-- Request queue enforcing arXiv's 3-second crawl delay; rate-limit responses fail fast with a cooldown
+- No authentication or API key required. Every tool is read-only except `arxiv_save_paper`, which adds a file to your folder
+- Request queue enforcing arXiv's 3-second crawl delay; arXiv rate-limit responses fail fast with a cooldown
+- Full-text search, citation lists, and published versions from [OpenAlex](#openalex), with arXiv's own metadata for every paper listed
 - Paper text falls back from arXiv HTML to ar5iv to PDF extraction
 - Full arXiv category taxonomy embedded as static data
 - Optional local OAI-PMH metadata mirror (SQLite + FTS5) that reduces live API calls for search and metadata. See [Optional: local mirror](#optional-local-mirror)
 
 Agent-friendly output:
 
-- `arxiv_read_paper` names its `source`; `arxiv_search_papers` echoes the effective query; search, reads, metadata lookups, and the paper resource each name the backend that supplied the paper metadata
+- `arxiv_read_paper` names its `source`; `arxiv_search_papers` echoes the effective query; searches, citation lists, reads, saves, metadata lookups, and the paper resource each name the backend that supplied the paper metadata
 - `arxiv_get_metadata` returns found papers with a typed `not_found[]` reason per miss
 - Typed `source` and `not_found[].reason` enums let callers branch on data
 
@@ -187,6 +223,8 @@ Or with Docker:
 }
 ```
 
+To use `arxiv_save_paper` from Docker, mount the save folder at the same path inside the container, or the `path` it returns means nothing on the host. Add these to `args`, before the image name: `"-v", "/Users/you/papers:/Users/you/papers", "-e", "ARXIV_SAVE_DIR=/Users/you/papers"`.
+
 For Streamable HTTP, set the transport and start the server:
 
 ```sh
@@ -196,7 +234,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 ### Installation
 
@@ -226,14 +264,17 @@ All configuration is optional — the server works out of the box with sensible 
 |:---------|:------------|:--------|
 | `ARXIV_API_BASE_URL` | arXiv API base URL. | `https://export.arxiv.org/api` |
 | `ARXIV_REQUEST_DELAY_MS` | Minimum delay between arXiv API requests (ms). | `3000` |
-| `ARXIV_CONTENT_TIMEOUT_MS` | Timeout for paper body fetches — HTML renders and PDF downloads (ms). | `30000` |
+| `ARXIV_CONTENT_TIMEOUT_MS` | Timeout for paper body fetches — HTML renders and PDF downloads (ms). An `arxiv_save_paper` download runs on `ARXIV_READ_TIMEOUT_MS` instead. | `30000` |
 | `ARXIV_API_TIMEOUT_MS` | Timeout for API search/metadata requests (ms). With the mirror enabled, also the longest a newest-first search, or the metadata lookup of an unversioned `arxiv_read_paper`, waits on arXiv, queue included, before a mirror that can answer does. | `15000` |
-| `ARXIV_READ_TIMEOUT_MS` | Time budget for one `arxiv_read_paper` call — its metadata lookup, every content request and retry, and PDF text extraction (ms) — and for one `arxiv_get_metadata` call with `include_versions`, its lookup and every history request. Keep it under your MCP client's request timeout (60 s by default). | `50000` |
+| `ARXIV_READ_TIMEOUT_MS` | Time budget for one call that looks papers up by ID or asks OpenAlex: the lookup, every request and retry after it, and PDF text extraction (ms). Keep it under your MCP client's request timeout (60 s by default). | `50000` |
+| `ARXIV_SAVE_DIR` | Folder `arxiv_save_paper` saves PDFs to: an absolute path, or one starting with `~/` (any other value stops startup). Used over stdio only; unset keeps the tool off. | unset |
+| `OPENALEX_API_KEY` | OpenAlex API key. Optional: without one, OpenAlex gives each IP address a small daily budget; a [free key](https://openalex.org/settings/api-key) raises it. | unset |
+| `OPENALEX_API_BASE_URL` | OpenAlex API base URL. | `https://api.openalex.org` |
 | `ARXIV_NORMALIZE_CATEGORY_CASE` | Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written. | `true` |
 | `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS` | Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs. | `true` |
-| `ARXIV_CLAMP_LIMITS` | Serve a max_results above the page cap (500) at the cap, and take up to 1,000 `paper_ids` entries, looking up the first 100 distinct well-formed IDs and returning the rest in `remaining_ids`. Set false to reject a max_results above 500 and a `paper_ids` list over 100. | `true` |
+| `ARXIV_CLAMP_LIMITS` | Serve a max_results above the page cap (500 for `arxiv_search_papers`, 100 for `arxiv_search_full_text` and `arxiv_get_citations`) at the cap, and take up to 1,000 `paper_ids` entries, looking up the first 100 distinct well-formed IDs and returning the rest in `remaining_ids`. Set false to reject a max_results above the cap and a `paper_ids` list over 100. | `true` |
 | `ARXIV_OPTIONAL_QUERY` | Let arxiv_search_papers run on its filters alone, with an omitted or blank query. Set false to require a nonblank query. | `true` |
-| `ARXIV_ACCEPT_BLANK_SORT` | Use the default for `sort_by` or `sort_order` when its value is `""`. Set false to reject empty strings. | `true` |
+| `ARXIV_ACCEPT_BLANK_SORT` | Read `""` in an optional tool input as if the input were omitted, so `sort_by` and `sort_order` use their defaults. Set false to reject `""` in every optional input except `query`, `category`, `submitted_from`, `submitted_to`, and `filename`, which still read it as omitted. | `true` |
 | `ARXIV_MIRROR_ENABLED` | Enable the local OAI-PMH metadata mirror. | `false` |
 | `ARXIV_MIRROR_PATH` | SQLite path for the mirror. | `./data/arxiv-mirror.db` |
 | `ARXIV_MIRROR_REFRESH_CRON` | UTC cron expression for in-process daily refresh (HTTP mode only). | unset |
@@ -251,6 +292,10 @@ All configuration is optional — the server works out of the box with sensible 
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### OpenAlex
+
+`arxiv_search_full_text`, `arxiv_get_citations`, and `include_published_version` ask [OpenAlex](https://openalex.org). No key is needed, but the keyless daily budget is shared by everyone on the server's IP address. A rate limit or an outage is retried at most once, and a wait longer than the call has left fails at once. The four errors are `openalex_budget_spent`, `openalex_rate_limited`, `openalex_key_rejected`, and `openalex_unavailable`; `include_published_version` reports them in `published_versions_failed` instead of failing. The other arXiv tools work without OpenAlex.
 
 ### Usage reports
 
@@ -302,7 +347,8 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools/definitions` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/resources/definitions` | Resource definitions (`*.resource.ts`). |
-| `src/services/arxiv` | `ArxivService` — live arXiv API client (search, metadata, HTML), and PDF text extraction in a worker thread (`pdf-text.ts`). |
+| `src/services/arxiv` | `ArxivService` — live arXiv API client (search, metadata, HTML), PDF text extraction in a worker thread (`pdf-text.ts`), and PDF saving (`save-file.ts`). |
+| `src/services/openalex` | OpenAlex client — full-text search, citation lists, and published versions. |
 | `src/services/arxiv/mirror` | Optional OAI-PMH mirror — harvester, SQLite + FTS5 store, query translator, runner. |
 | `skills/arxiv-guide` | Agent skill published to agents that install the server, and served over MCP: citation-to-ID resolution, search gates, version history, passage lookup and section-by-section reading. |
 | `scripts/arxiv-mirror-*.ts` | Mirror lifecycle scripts (`init`, `refresh`, `verify`); `scripts/tsconfig.json` resolves their `@/` imports to `src/`, or to `dist/` in an install. |

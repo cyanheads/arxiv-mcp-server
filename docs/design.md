@@ -7,9 +7,14 @@
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
 | `arxiv_search_papers` | Search arXiv papers by query with category and sort filters. | `query?`, `category?`, `submitted_from?`, `submitted_to?`, `max_results?`, `sort_by?`, `sort_order?`, `start?` | `readOnlyHint: true` |
-| `arxiv_get_metadata` | Get full metadata for one or more arXiv papers by ID. | `paper_ids` (string[], up to 1,000), `include_versions?` | `readOnlyHint: true` |
+| `arxiv_search_full_text` | Search the body text of arXiv papers through OpenAlex. | `query`, `max_results?`, `start?` | `readOnlyHint: true` |
+| `arxiv_get_metadata` | Get full metadata for one or more arXiv papers by ID. | `paper_ids` (string[], up to 1,000), `include_versions?`, `include_published_version?` | `readOnlyHint: true` |
+| `arxiv_get_citations` | List the arXiv papers that cite a paper, or that it cites, through OpenAlex. | `paper_id`, `direction?`, `max_results?`, `start?` | `readOnlyHint: true` |
 | `arxiv_read_paper` | Read an arXiv paper or find passages in it. Falls back from native HTML to ar5iv to PDF text extraction. | `paper_id`, `find?`, `max_characters?`, `start?`, `confirmed_version?` | `readOnlyHint: true` |
+| `arxiv_save_paper` | Save a paper's PDF to the operator's folder. Listed only over stdio with `ARXIV_SAVE_DIR` set. | `paper_id`, `filename?` | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` |
 | `arxiv_list_categories` | List arXiv category taxonomy, optionally filtered by group. | `group?` | `readOnlyHint: true` |
+
+Seven tools are defined and six are listed by default: `arxiv_save_paper` is a `disabledTool` until a save folder is set.
 
 ### Resources
 
@@ -26,7 +31,7 @@ None for v1. This is a data-access server — the agent structures its own analy
 
 ## Overview
 
-An MCP server that wraps the arXiv academic paper repository, giving LLM agents the ability to search for papers, retrieve metadata, and read full paper content. Read-only, no authentication required.
+An MCP server that wraps the arXiv academic paper repository, giving LLM agents the ability to search for papers, retrieve metadata, follow citations, and read full paper content. No authentication required, and every tool is read-only except `arxiv_save_paper`, which adds a PDF to a folder the operator chose.
 
 **Data sources:**
 - **arXiv API** (`export.arxiv.org/api/query`) — Atom XML feed returning paper metadata. Supports boolean search across fields (title, author, abstract, category), pagination, and sorting.
@@ -34,6 +39,7 @@ An MCP server that wraps the arXiv academic paper repository, giving LLM agents 
 - **ar5iv HTML** (`ar5iv.labs.arxiv.org/html/{id}`) — Community-maintained HTML5 conversion covering the full corpus. ~97% at least partial conversion. It keeps one render per paper and serves it for any version suffix; the page names no revision.
 - **arXiv OAI-PMH** (`oaipmh.arxiv.org/oai`) — The `arXivRaw` record of a paper lists every version with the instant it was submitted and its `<source_type>` flags (including uppercase `I` for withdrawn or administrator-removed versions), plus record-level `<license>` URI and `<report-no>`, which `arxiv_get_metadata` reads for `include_versions`; the same feed is harvested into the optional local mirror.
 - **arXiv PDF** (`arxiv.org/pdf/{id}`) — The one artifact published for every paper. Text is extracted with the framework's `pdfParser` (lazy-loaded `unpdf`), in a worker thread of its own, and used when neither HTML render exists or when `confirmed_version` skips an unconfirmed ar5iv render.
+- **OpenAlex** (`api.openalex.org/works`) — Full-text search over its index of arXiv, citation and reference links, and published versions. For search and citation lists it says which papers and in what order; their metadata still comes from arXiv.
 
 **Target users:** LLM agents doing academic research — literature discovery, paper reading, citation following, topic exploration.
 
@@ -44,6 +50,8 @@ An MCP server that wraps the arXiv academic paper repository, giving LLM agents 
 - Search papers by query, author, category, and date range
 - Fetch full metadata for papers by known arXiv ID(s)
 - Read full paper text content via HTML extraction
+- Search the body text of papers, list citing and cited papers, and name a paper's published version
+- Save a paper's PDF to a local folder, over stdio
 - List the arXiv category taxonomy for discovery
 - Respect arXiv rate limits (3-second crawl delay between API requests)
 - Retry transient failures with exponential backoff
@@ -95,7 +103,7 @@ z.object({
 
 `canonicalSortBy` reads a `sort_by` value without regard to case or surrounding whitespace, and takes arXiv's own `sortBy` names, `submittedDate` and `lastUpdatedDate`, as `submitted` and `updated` — the reverse of `SORT_BY_MAP`, which turns the criterion back into arXiv's name for the live request. Both search paths and the recency bypass see only a canonical value. See [#105](https://github.com/cyanheads/arxiv-mcp-server/issues/105).
 
-**Empty sort fields.** The default `tools/list` schema includes `""` in both enums so clients can validate forms with untouched sort fields. The handler replaces each empty string with that field’s default, logs the field and increments `arxiv.search.blank_sort_defaulted` once for it. Missing and null values keep their defaults without recording a blank. Whitespace alone fails validation. `ARXIV_ACCEPT_BLANK_SORT=false` selects the original enums at module load, independently of `ARXIV_OPTIONAL_QUERY` ([#126](https://github.com/cyanheads/arxiv-mcp-server/issues/126)).
+**Empty sort fields.** The default `tools/list` schema includes `""` in both enums so clients can validate forms with untouched sort fields. The handler replaces each empty string with that field’s default, logs the field and increments `arxiv.search.blank_sort_defaulted` once for it. Missing and null values keep their defaults without recording a blank. Whitespace alone fails validation. `ARXIV_ACCEPT_BLANK_SORT=false` selects the original enums at module load, independently of `ARXIV_OPTIONAL_QUERY` ([#126](https://github.com/cyanheads/arxiv-mcp-server/issues/126)). The same switch sets `createApp()`'s `input: { blankAsUnset }`, so `""` in any other optional input of a read-only tool reads as omitted; off, such an input refuses it wherever its own schema does ([#134](https://github.com/cyanheads/arxiv-mcp-server/issues/134)).
 
 **Output:**
 
@@ -235,9 +243,46 @@ arXiv's API serves only the first 10,000 results of a query: a request whose `st
 
 **Decision — a window's upper bound is midnight of the following day.** arXiv's `submittedDate:[A TO B]` takes `YYYYMMDDHHMM` stamps, includes both endpoints, and compares each against the paper's full-precision submission timestamp rather than a minute bucket (probed live: an upper bound of `…0339` includes a paper submitted at exactly `03:39:00Z`, while `…0149` excludes one at `01:49:16Z`). A same-day `…2359` bound would therefore drop every submission in that day's last 59 seconds into no window at all. Closing at the next midnight instead leaves adjacent windows sharing a single instant — a paper submitted at exactly `00:00:00Z` appears in both — which is the unavoidable residue of a doubly-inclusive operator and strictly preferable to a recurring hole. A `submitted_to` of 3000-01-01 or later stops at `300001010000`, the bound an omitted one gets, since the day after `9999-12-31` has no four-digit year. The mirror applies the identical instants as `published >= ? AND published <= ?`.
 
+### `arxiv_search_full_text`
+
+Search the body text of arXiv papers through OpenAlex, best match first, for what a title or abstract leaves out. One `/works` list filtered to OpenAlex's arXiv source supplies the papers and their order (`search.exact`); one arXiv `id_list` lookup supplies their metadata. See [#163](https://github.com/cyanheads/arxiv-mcp-server/issues/163).
+
+**Input:**
+
+```ts
+z.object({
+  query: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0B\x0C\x0E-\x1F]*$/)
+    .describe('Words and "quoted phrases" to find in the title, abstract, or body. Side-by-side words must all appear, anywhere in the paper (arxiv_search_papers matches any of them), so quote words that belong together. Operators, uppercase only: AND, OR, NOT, with parentheses to group. Words match as spelled, not by stem: healp* finds every ending, and OR joins spellings. A name joined by punctuation, such as ModelNet40-C, is searched as a phrase. No field prefixes (ti:, au:, cat:). A topic phrase such as "transformer models" also matches papers OpenAlex tagged with that topic, whether or not they use the words. Examples: healpy, "ModelNet40-C", ("neural radiance" OR NeRF) AND SLAM.'),
+  // max_results and start are shared with arxiv_get_citations. maximum: 100 is
+  // advertised and enforced only with ARXIV_CLAMP_LIMITS=false.
+  max_results: z.number().min(1).default(10)
+    .describe('Papers to read. Default 10. At most 100 per call: a larger value reads 100, and notice gives the start of the next page. Each comes with its abstract, so keep it low to limit response size.'),
+  start: z.number().int().min(0).max(9999).default(0)
+    .describe('Offset of the first paper to read (0-9999). To page on, pass the start that notice gives, and drop repeats by id: papers that rank nearly alike can trade places between calls. OpenAlex serves only the first 10000 papers of a list.'),
+})
+```
+
+**Output:** `papers` (`FoundPaperSchema`: `PaperMetadataSchema` plus `shared_with`, the other arXiv papers OpenAlex keeps in the same record), `not_found` (matching papers whose arXiv metadata could not be returned: `id`, `reason`, `detail`, with OpenAlex's `title` and `shared_with`), and `mirror_ids` / `mirror_harvested_at` as `arxiv_get_metadata` reports them.
+
+**Enrichment:** `effectiveQuery` (the query as OpenAlex got it), `totalFound`, `totalFoundIsLowerBound` (OpenAlex ran into its own time limit), `pageStart`, `truncated`, `shown`, `cap`, and `notice`.
+
+**Decision — what OpenAlex would misread is rewritten or refused before the request.** OpenAlex answers input it misreads with plausible counts and no error, so `readFullTextQuery` reads the query first: URL-encoding, typographic quotes, and apostrophes as `arxiv_search_papers` reads them; `|` as a space and a leading `!` dropped, since OpenAlex would take them as OR and NOT; `ANDNOT` as `NOT`; a bare name joined by punctuation quoted, since its parts would be looked for anywhere in the paper. An unclosed quote, a query with nothing to search for, and an arXiv field prefix outside quotes are `invalid_query`. Three forms are sent as written and named in `notice`: symbols OpenAlex drops (`C++` searched as `C`); words that look like operators and are searched as plain words (`-astropy`, `!astropy`, lower-case `or` and `not`), so `healpy -astropy` matches only papers holding both; and a one-word query ending in `?`, a one-character wildcard there and dropped after any longer query.
+
+**Decision — paging counts the works OpenAlex found.** `start`, `shown`, and the next `start` in `notice` count OpenAlex's works, so a page arXiv answered only in part, or one with a repeat or a work with no readable arXiv ID left out, still says where the next one starts. OpenAlex serves whole pages only, so `fetchWorksWindow` picks the one or two pages that cover `start` … `start + max_results - 1`. At most 100 papers per call, the largest page OpenAlex says to build on.
+
+**Decision — an arXiv failure costs no hit.** `getFoundPapers` puts every ID arXiv left unanswered, all of them included, in `not_found` as `live_lookup_failed`, with the title OpenAlex has: which papers match is already an answer, and one the daily OpenAlex budget paid for. That holds for an outage and for a lookup arXiv rejects; only a cancelled call fails. The `notice` sends those IDs to `arxiv_get_metadata`, since the same call again would spend the budget twice. OpenAlex may take the whole call deadline, leaving arXiv none, with the same result.
+
+**Error modes:**
+
+| Failure | Code | Recovery guidance |
+|:--------|:-----|:-----------------|
+| Unclosed quote, nothing to search for, an arXiv field prefix, a request URL past 8,190 bytes, or a search OpenAlex refused (`invalid_query`) | `ValidationError` | Correct what the message names; a search by field, category, or date is `arxiv_search_papers`'. |
+| OpenAlex could not answer (`openalex_budget_spent`, `openalex_rate_limited`, `openalex_key_rejected`, `openalex_unavailable`) | `RateLimited` or `ServiceUnavailable` | See [OpenAlex](#openalex). |
+| The call ran past `ARXIV_READ_TIMEOUT_MS` on an OpenAlex request | `Timeout` | Retryable. |
+
 ### `arxiv_get_metadata`
 
-Get full metadata for one or more papers by arXiv ID. Use when you have known IDs (from citations, prior search results, or memory). Takes up to 1,000 entries per call and looks up the first 100 distinct well-formed IDs in one `id_list` request, returning the rest in `remaining_ids`. With `include_versions` it also dates every version and reads `license` and `report_no` for the first 5 distinct papers.
+Get full metadata for one or more papers by arXiv ID. Use when you have known IDs (from citations, prior search results, or memory). Takes up to 1,000 entries per call and looks up the first 100 distinct well-formed IDs in one `id_list` request, returning the rest in `remaining_ids`. With `include_versions` it also dates every version and reads `license` and `report_no` for the first 5 distinct papers. With `include_published_version` it also names each paper's journal, conference, or book version, from OpenAlex.
 
 **Input:**
 
@@ -269,6 +314,14 @@ z.object({
       + 'at most 5 distinct papers, can take most of a minute when other calls are waiting, and '
       + 'returns the remaining IDs in remaining_ids. A history it could not read is marked '
       + 'history_unavailable.'),
+  include_published_version: z.boolean().default(false)
+    .describe('Also return published_versions: the journal, conference, or book version of each '
+      + 'paper that OpenAlex (openalex.org) links to it, with its title, venue, year, DOI, link, '
+      + 'and whether it was retracted. arXiv lists a DOI or journal reference only when an author '
+      + 'adds one, so use this to cite a preprint or to check whether it was published. OpenAlex '
+      + 'misses some links: no_published_version means it knows of no published version, not that '
+      + 'the paper is unpublished. It costs one OpenAlex request for the whole call. When OpenAlex '
+      + 'cannot answer, the papers come back without it and published_versions_failed says why.'),
 })
 ```
 
@@ -303,6 +356,19 @@ z.object({
       + 'lists them. Set only with include_versions. A paper whose requested version is in '
       + 'not_found is listed too when arXiv has a record of it; a paper arXiv does not have gets '
       + 'no entry.'),
+  published_versions: z.array(PublishedVersionSchema).optional()
+    .describe('Journal or conference version of each distinct paper looked up, from OpenAlex '
+      + '(openalex.org), in request order. Set only with include_published_version. '
+      + 'no_published_version means OpenAlex knows of none, not that the paper is unpublished. '
+      + 'arXiv\'s own doi and journal_ref stay in papers, and can name a different version. A paper '
+      + 'arXiv does not have gets no entry, nor does one in not_found that OpenAlex has no record '
+      + 'of. Absent when OpenAlex could not answer (see published_versions_failed) or no paper has '
+      + 'an entry.'),
+  published_versions_failed: z.object({ reason: OpenAlexFailureReasonSchema, detail: z.string() })
+    .optional()
+    .describe('Why published_versions is absent: OpenAlex could not answer. It says nothing about '
+      + 'whether the papers were published, and papers, not_found, and version_history are as '
+      + 'complete as without it. Set only with include_published_version.'),
   mirror_ids: z.array(z.string()).optional()
     .describe('The id of each entry in papers that came from this server\'s local copy of '
       + 'arXiv\'s metadata (the mirror), listed once. Every other paper came from arXiv, and '
@@ -315,6 +381,18 @@ z.object({
 ```
 
 `VersionHistorySchema` is one entry per paper, either `{ id, license?, report_no?, versions: [{ id, submitted, withdrawn? }] }` — `id` the paper's ID without a version, optional trimmed `license` URI (`<license>`) and whitespace-collapsed `report_no` (`<report-no>`, no `tex2utf`, omitted when absent or blank, 0 extra requests), each version's `id` pinning it, `submitted` the instant that version was submitted (ISO 8601 UTC, whole seconds), oldest first, and `withdrawn: true` when arXiv's OAI-PMH `arXivRaw` `<source_type>` contains uppercase `I` (withdrawn or administrator-removed, alone or in composite flags `AI`/`SI`/`ASI`; omitted for active versions and never inferred from `<size>0kb</size>`, at 0 extra requests) — or `{ id, reason: 'history_unavailable' }`, which omits `license` and `report_no` and says only that this call could not read the record and a later one may.
+
+`PublishedVersionSchema` is one entry per paper: `{ id, reason }`, the reason `no_published_version`, `not_in_openalex`, or `record_unreadable`, or `{ id, title?, venue?, year?, doi?, url?, retracted?, shared_with? }`.
+
+**Decision — published means a journal, conference, or book series, never a repository copy.** A location counts when OpenAlex marks it published, or when it has a DOI at a source of type `journal`, `conference`, or `book series`; a `repository` location never counts, marked or not. The second half is needed because the mark describes the copy OpenAlex knows, not the work: it is off for a journal article known by its accepted manuscript and for nearly every LIPIcs paper. The location reported is OpenAlex's primary one when that is marked published, else the first other publication, one with a DOI ahead of one without. See [#165](https://github.com/cyanheads/arxiv-mcp-server/issues/165).
+
+**Decision — `year` is omitted when the location is not marked published.** OpenAlex's `publication_year` belongs to the work, and without the mark it is often the preprint's year: 41 of 88 LIPIcs papers.
+
+**Decision — `no_published_version` does not mean unpublished.** OpenAlex misses links, and the field descriptions say so. A record whose locations cannot be read is `record_unreadable` instead, and a paper with no record under its arXiv DOI is `not_in_openalex`.
+
+**Decision — OpenAlex can neither fail the lookup nor hold it back for long.** One request for all the papers, by arXiv DOI, runs beside the arXiv lookup. When the arXiv lookup fails, the call fails with its error and the OpenAlex request is cancelled. A finished arXiv answer waits at most 5 s more for OpenAlex, never past `ARXIV_READ_TIMEOUT_MS`, and an OpenAlex failure is `published_versions_failed` beside the papers.
+
+**Decision — a call whose lookups all missed succeeds when a published version was found.** As with a version history, the published version is then the answer, so `no_match` and the other all-miss failures apply only when no entry names one.
 
 `version_not_in_mirror` distinguishes "unreachable from this deployment" from "absent from arXiv": the mirror stores the latest version only, so a version-pinned ID it lacks is a real paper the caller can still fetch with live fallback enabled or without the pin. `detail` names the version the mirror holds. `not_in_mirror` is the same distinction for a paper the mirror holds at no version while live fallback is off: arXiv was not asked, and a paper submitted since the last harvest is exactly the one a caller is likely to look up, so `not_in_arxiv` would deny a paper that exists. `detail` gives the harvest time and names `arxiv_read_paper`, which looks papers up live whatever `ARXIV_MIRROR_FALLBACK_LIVE` says. `not_in_arxiv` therefore always means arXiv was asked, and with `include_versions` the version-history request is that question: a paper arXiv has no record of is `not_in_arxiv` with live fallback off too ([#143](https://github.com/cyanheads/arxiv-mcp-server/issues/143)). `version_not_served` marks a superseded version of an old-style paper that arXiv's API answers HTTP 500 for: the version exists, but its metadata cannot be returned. `detail` names the latest version and the pinned version's PDF URL, and, when another such version shared the failed request, says to request this one alone. `include_versions` returns the date that version was submitted in `version_history`, and a call that returned a history is a result rather than the all-miss failure. `live_lookup_failed` marks an ID a ready mirror could not serve whose live lookup failed (arXiv unavailable after its retry, timed out, or throttled): `detail` names the failure, says the same call made again may serve it, and names the version the mirror holds when it holds the paper at another one. `invalid_id` marks an input that is not an arXiv ID; its `id` is the input as sent. The `detail` of the first such entry lists the accepted forms and sends a title, author, or topic to `arxiv_search_papers`, and each later one points to it, since a list of 1,000 malformed IDs would otherwise repeat the same 500 characters on every entry. Every looked-up ID is reported in canonical form. `not_found` keeps request order.
 
@@ -330,14 +408,16 @@ z.object({
 
 **Decision — version dates, withdrawal status, license, and report numbers come live from arXiv's OAI-PMH record, for at most five papers a call.** The search API dates a paper's first version (`published`) and the one asked for (`updated`), omits license and report numbers, and answers HTTP 500 for some superseded old-style ones, and the mirror stores the latest version only. The `arXivRaw` record of a paper lists every version with its submission instant and `<source_type>` flags, plus record-level `<license>` and `<report-no>`, so `include_versions` reads one OAI-PMH `GetRecord` (`oai:arXiv.org:<id>`) per distinct paper through the queue every API request waits in, 3 s apart (`parseRecordHistory`). A version whose `<source_type>` contains uppercase `I` (withdrawn or administrator-removed, alone or beside `A`/`S` flags such as `AI`, `SI`, `ASI`) carries `withdrawn: true` at 0 extra requests; active versions omit the field, and withdrawal is never inferred from `<size>0kb</size>` because sub-1 KB active papers also serialize as `0kb` while retroactively removed versions can keep a non-zero size. From the same already-fetched record (0 extra requests), `<license>` is exposed trimmed as `license` and `<report-no>` with internal whitespace runs collapsed to single spaces as `report_no` (neither runs through `tex2utf`, and absent/blank tags or `history_unavailable` entries omit both). A call covers the first 5 distinct papers whatever `ARXIV_CLAMP_LIMITS` says, since five requests already add 15 s to a call; every requested version of one paper goes with it (up to 100 IDs), and the rest come back in `remaining_ids`. The request goes to arXiv with `ARXIV_MIRROR_ENABLED=false` and with `ARXIV_MIRROR_FALLBACK_LIVE=false`, which govern the mirror's paper lookups, and `ARXIV_MIRROR_OAI_BASE_URL` sets the endpoint either way. The lookup and every history run on one `ARXIV_READ_TIMEOUT_MS` deadline, so a call behind a long queue fails `Timeout` instead of outrunning a client's request timeout. A history that cannot be read is `history_unavailable` beside the papers found, never a failure of the call, and none is retried, since a later call can read it: a throttle, a timeout, an HTTP 403, or an OAI-PMH 503 with `Retry-After` (its own flow control) stops the histories still to be read, each marked unavailable, and any other failure marks one paper and the rest go on. A record with a version whose label or date cannot be read makes that paper's whole history unavailable, and so does a response cut short or one holding another paper's record, so no partial or wrong list is returned. A paper the lookup found whose record OAI-PMH answers `idDoesNotExist` for is `history_unavailable`; one the lookup did not establish gets no entry. arXiv serves these records through a cache that can be hours old, so a version submitted very recently can be missing. A call whose papers all missed but whose histories came back is a result, since for a version arXiv will not serve the dates are the answer. See [#139](https://github.com/cyanheads/arxiv-mcp-server/issues/139), [#148](https://github.com/cyanheads/arxiv-mcp-server/issues/148), [#158](https://github.com/cyanheads/arxiv-mcp-server/issues/158).
 
-**Decision — every answer names the backend that supplied its paper metadata, by the path that produced it.** With the mirror on, a search, an ID lookup, or a read could come from either backend with nothing in the response saying which, so a caller could not tell a paper missing from arXiv from one not yet harvested. Each return path states its own source instead of reading the configuration, since one call can draw on both (a lookup patched live behind the mirror). The three tools and the resource carry `arxiv_api` or `mirror`, with the harvest time beside `mirror`, and `mirror_fallback: true` marks a mirror answer given because a live request failed or was too slow. The harvest time is when the last completed harvest ended, in UTC: papers changed on arXiv since then, or while that harvest ran, may be missing or older in the mirror, so it is never worded as the time the mirror is current as of. `MetadataProvenance` in `types.ts` is a discriminated union, so a harvest time or a fallback mark beside `arxiv_api` does not compile. See [#138](https://github.com/cyanheads/arxiv-mcp-server/issues/138).
+**Decision — every answer names the backend that supplied its paper metadata, by the path that produced it.** With the mirror on, a search, an ID lookup, or a read could come from either backend with nothing in the response saying which, so a caller could not tell a paper missing from arXiv from one not yet harvested. Each return path states its own source instead of reading the configuration, since one call can draw on both (a lookup patched live behind the mirror). Every tool that returns paper metadata and the resource say which it was, `arxiv_api` or `mirror` (the two OpenAlex lists by naming the mirror's papers in `mirror_ids`), with the harvest time for the mirror, and `mirror_fallback: true` marks a mirror answer given because a live request failed or was too slow. The harvest time is when the last completed harvest ended, in UTC: papers changed on arXiv since then, or while that harvest ran, may be missing or older in the mirror, so it is never worded as the time the mirror is current as of. `MetadataProvenance` in `types.ts` is a discriminated union, so a harvest time or a fallback mark beside `arxiv_api` does not compile. See [#138](https://github.com/cyanheads/arxiv-mcp-server/issues/138).
 
 - **Search.** `metadataSource` is always present, on an empty page too. `mirrorHarvestedAt` comes with `mirror`. `mirrorFallback: true` appears only when a newest-first search's live request failed, or was still pending at `ARXIV_API_TIMEOUT_MS`, and the mirror answered instead.
 - **`arxiv_read_paper`.** `metadata_source`, `mirror_harvested_at`, and `mirror_fallback` describe the metadata (`paper_id`, `title`, `comment`, the two URLs) alone; the body's origin stays in `source`. A lookup still pending at `ARXIV_API_TIMEOUT_MS` carries the fallback mark too, since the mirror answered in its place. A pin of exactly the stored version sends no lookup, so it carries no fallback mark.
 - **`arxiv_get_metadata`.** `mirror_ids` lists the `id` of each paper the mirror served, with one `mirror_harvested_at`. Both are absent when arXiv supplied every paper, so with the mirror off the tool says nothing about a source. `version_history` always comes from arXiv.
+- **`arxiv_search_full_text` and `arxiv_get_citations`.** `mirror_ids` and `mirror_harvested_at`, as `arxiv_get_metadata` reports them.
+- **`arxiv_save_paper`.** `metadata_source`, `mirror_harvested_at`, and `mirror_fallback`, as a read reports them; the PDF always comes from arXiv.
 - **`arxiv://paper/{paperId}`.** The paper's fields plus `metadata_source`, and `mirror_harvested_at` when the mirror supplied it.
 
-**Format:** A summary line (`Found N of M papers.`, counting each distinct ID once and each malformed input, and, when IDs are left, `Looked up N distinct well-formed IDs; R more IDs are listed under Remaining IDs below.`), a line naming the papers the mirror served and when its last harvest completed when it served any (`From the local mirror, whose last harvest completed <time>: <ids>. Any other paper came from arXiv.`), then the same structured block per paper as `arxiv_search_papers`. Lists not-found IDs separately, one `- id (reason): detail` item each, with the ID (for `invalid_id`, the caller's string as sent) and the detail escaped to read back as written. With `include_versions`, a `Version history (when each version was submitted):` section follows, one item per paper with optional nested `License:` (via `markdownLink`) and `Report number:` (via `escapeMarkdownInline`) items when present and one nested `version: instant` item per version (appending ` (withdrawn)` when `withdrawn` is true), or `(history_unavailable)` in their place. A `Remaining IDs` line closes the text, the IDs as a JSON array.
+**Format:** A summary line (`Found N of M papers.`, counting each distinct ID once and each malformed input, and, when IDs are left, `Looked up N distinct well-formed IDs; R more IDs are listed under Remaining IDs below.`), a line naming the papers the mirror served and when its last harvest completed when it served any (`From the local mirror, whose last harvest completed <time>: <ids>. Any other paper came from arXiv.`), then the same structured block per paper as `arxiv_search_papers`. Lists not-found IDs separately, one `- id (reason): detail` item each, with the ID (for `invalid_id`, the caller's string as sent) and the detail escaped to read back as written. With `include_versions`, a `Version history (when each version was submitted):` section follows, one item per paper with optional nested `License:` (via `markdownLink`) and `Report number:` (via `escapeMarkdownInline`) items when present and one nested `version: instant` item per version (appending ` (withdrawn)` when `withdrawn` is true), or `(history_unavailable)` in their place. With `include_published_version`, a `Published versions (from OpenAlex):` section follows, one item per paper with its title and venue in code spans, or the reason in parentheses; a `Published versions not available (reason): detail` line takes its place when OpenAlex could not answer. A `Remaining IDs` line closes the text, the IDs as a JSON array.
 
 **Error modes:**
 
@@ -352,6 +432,42 @@ z.object({
 | Live patch-up fails behind a ready mirror that served some IDs | Not an error | Return the mirror's papers, each unanswered ID as `live_lookup_failed` naming the failure. |
 | API unavailable (on a ready mirror: the mirror served none of the IDs) | `ServiceUnavailable` | "arXiv API is temporarily unavailable. Try again in a few seconds." |
 | arXiv refusing this server (HTTP 403, `access_denied`; on a ready mirror: the mirror served none of the IDs) | `ServiceUnavailable` | arXiv is refusing this server's requests, so changing the IDs will not help; retry later. Never retried within the call. |
+
+### `arxiv_get_citations`
+
+List the arXiv papers that cite an arXiv paper, or that it cites, most cited first, from OpenAlex. See [#164](https://github.com/cyanheads/arxiv-mcp-server/issues/164).
+
+**Input:**
+
+```ts
+z.object({
+  paper_id: z.string().trim().min(1)
+    .describe('arXiv paper ID: <the accepted forms, as arxiv_read_paper lists them>. The version makes no difference: OpenAlex tracks citations of the paper, not of one version.'),
+  direction: z.enum(['cited_by', 'references']).default('cited_by')
+    .describe('cited_by lists the papers that cite this one; references lists the papers it cites. OpenAlex links most of the references a paper prints, not all, so one missing from the list proves nothing.'),
+  max_results: /* as arxiv_search_full_text */,
+  start: /* as arxiv_search_full_text */,
+})
+```
+
+`inputAliases` maps `arxiv_id` and `id` to `paper_id`.
+
+**Output:** As `arxiv_search_full_text`, with `cited_by_count` (works citing the paper, on arXiv or not) on each row of `papers` and `not_found`.
+
+**Enrichment:** `totalFound` (arXiv papers in the list, what `start` pages through), `totalWorks` (every citing or cited work OpenAlex records, on arXiv or not), and the paging fields of `arxiv_search_full_text`.
+
+**Decision — only arXiv papers are listed, and the rest are counted.** Every row then has an ID the other tools take, and arXiv's metadata. `totalWorks` says how much of the list is missing, and an empty list's `notice` says whether OpenAlex records works it lists no arXiv paper for, or none at all. OpenAlex counts withdrawn and retracted works and leaves them out of its lists, so a counted work can be on arXiv and still be missing (2404.04665's one citing paper is the withdrawn 2602.18047).
+
+**Decision — a second record counts only under the same title.** OpenAlex can keep one paper as two records, and can also put a paper's arXiv ID on somebody else's work (an article that paper criticizes). The record holding the paper's arXiv DOI is its own; another is added only when its title matches with case, accents, markup, and punctuation set aside, and one left out is named in `notice`. When such a work cites the paper, OpenAlex lists it under the paper's own ID (2604.05936 is also on the *Science* article that cites it), so that row is left out and counted in `notice`. Citations are then asked for both work IDs at once, and `totalWorks` takes its own count request, since the two records' counts overlap.
+
+**Error modes:**
+
+| Failure | Code | Recovery guidance |
+|:--------|:-----|:-----------------|
+| Not an arXiv ID (`invalid_id`) | `ValidationError` | The accepted forms; no upstream request. |
+| OpenAlex has no record of the paper (`not_in_openalex`) | `NotFound` | Check the ID with `arxiv_get_metadata`. OpenAlex answers a paper it lacks and an ID nobody was given alike. |
+| OpenAlex could not answer (the four `openalex_*` reasons) | `RateLimited` or `ServiceUnavailable` | See [OpenAlex](#openalex). |
+| The call ran past `ARXIV_READ_TIMEOUT_MS` on an OpenAlex request | `Timeout` | Retryable. |
 
 ### `arxiv_read_paper`
 
@@ -384,7 +500,7 @@ z.object({
       + 'unversioned arXiv DOI such as "10.48550/arXiv.2401.12345", bare, prefixed "doi:", or '
       + 'as a doi.org link.'),
   find: z.string().trim().min(2).optional()
-    .describe('Text to locate, at least 2 searchable characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case, whitespace runs, curly or typographic quotes, Unicode dashes, accents, and max_characters. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.'),
+    .describe('Text to locate, at least 2 searchable characters after trimming. Searches the full cleaned HTML (including markup and URLs) or extracted PDF text from start, ignoring case, whitespace runs, curly or typographic quotes, Unicode dashes, accents, and max_characters. A negated relation is kept: = does not find ≠. HTML writes formulas as TeX, where ≠ is \\neq or \\ne. Returns up to 20 matches including overlaps. To continue, pass the same find with start one more than the last match offset.'),
   max_characters: z.number().int().min(1).nullable().default(100_000)
     .describe('Maximum characters of paper body to return, counted after boilerplate stripping. Ignored with find. Defaults to 100,000. Pass null to return the entire body in one call. Whole-paper reads can exceed a client tool-result size cap — math-heavy bodies run 300KB-1MB+ — so prefer the default plus start-based paging unless the full text is needed. When truncated, a notice and the total character count are included.'),
   start: z.number().int().min(0).default(0)
@@ -394,7 +510,7 @@ z.object({
 })
 ```
 
-**Find passages.** Search the cleaned string before slicing, after resolving relative URLs (`src/services/arxiv/find-passages.ts`). `findPassages` runs one linear folding pass (`scanFolded`) over both `find` and the body from `start`: case (`caseKey`: lower→upper unifying `ß`/`ẞ` and `ς`/`σ`; NFD strips `U+0300–U+036F` so `İ` folds to `I`, while dotless `ı` stays distinct), whitespace runs (`\s+` → `' '`), single quotes (`'` `‘` `’` `ʼ` → `'`, leaving math prime `′` U+2032 literal), double quotes (`"` plus the 10 `TYPOGRAPHIC_QUOTE` delimiters → `"`, leaving double prime `″` U+2033 literal), Unicode dashes (matching the 13 `WORD_SEPARATORS` dashes → `-`), and combining diacritics (`U+0300–U+036F`, extending the preceding non-whitespace token's end offset so matches never start or end between a base character and its marks). Knuth–Morris–Pratt matching keeps overlapping hits linear. An HTML link may match twice, once in the `href` and once in the visible text. Each match keeps its original UTF-16 `start` offset and verbatim `context` slice (up to 100 UTF-16 units on each side, avoiding splitting surrogate pairs) so offsets replay directly on a body read. Before any fetch, the handler runs `foldFindTerm(input.find)` and fails `invalid_find` (`ValidationError`, `severity: 'notice'`) if fewer than 2 folded tokens remain (e.g., combining marks alone or 1 base character plus marks). `max_characters` has no effect on the search. Count the whole suffix and return the first 20 hits, including none when `start` reaches the end; when `total_matches` is 0, `enrichment.notice` emits `"No matches found; HTML markup or a line-end hyphen can still split a phrase across tags or lines. Try a shorter fragment."` (omitted on non-empty `find` and slice reads). To keep overlaps on the next page, advance one unit past the last match’s start ([#128](https://github.com/cyanheads/arxiv-mcp-server/issues/128), [#156](https://github.com/cyanheads/arxiv-mcp-server/issues/156)).
+**Find passages.** Search the cleaned string before slicing, after resolving relative URLs (`src/services/arxiv/find-passages.ts`). `findPassages` runs one linear folding pass (`scanFolded`) over both `find` and the body from `start`: case (`caseKey`: lower→upper unifying `ß`/`ẞ` and `ς`/`σ`; NFD strips `U+0300–U+036F` so `İ` folds to `I`, while dotless `ı` stays distinct), whitespace runs (`\s+` → `' '`), single quotes (`'` `‘` `’` `ʼ` → `'`, leaving math prime `′` U+2032 literal), double quotes (`"` plus the 10 `TYPOGRAPHIC_QUOTE` delimiters → `"`, leaving double prime `″` U+2033 literal), Unicode dashes (matching the 13 `WORD_SEPARATORS` dashes → `-`), and combining diacritics (`U+0300–U+036F`, extending the preceding non-whitespace token's end offset so matches never start or end between a base character and its marks). `U+0338`, the slash that negates a relation, is the exception: it stays on the token it negates, so `=` does not find `≠`. PDF text writes TeX's slash ahead of its relation (`NP̸ = coNP`), so there it negates the next character when that one has a negated form, `/∈` reads as `∉`, and a bar after a relation (`p ∤ ∣G∣`) leaves the slash on the relation ([#160](https://github.com/cyanheads/arxiv-mcp-server/issues/160)). On a letter or sign the slash folds like the other marks: PDF text sets the one of a Feynman-slashed momentum (`\not{k}`) on whatever comes before the letter (`γν −̸ kgμν` in arXiv 2510.23065v2). An HTML body writes formulas as TeX, where `≠` is `\neq` or `\ne`. Knuth–Morris–Pratt matching keeps overlapping hits linear. An HTML link may match twice, once in the `href` and once in the visible text. Each match keeps its original UTF-16 `start` offset and verbatim `context` slice (up to 100 UTF-16 units on each side, avoiding splitting surrogate pairs) so offsets replay directly on a body read. Before any fetch, the handler runs `foldFindTerm(input.find)` and fails `invalid_find` (`ValidationError`, `severity: 'notice'`) if fewer than 2 folded tokens remain (e.g., combining marks alone or 1 base character plus marks). `max_characters` has no effect on the search. Count the whole suffix and return the first 20 hits, including none when `start` reaches the end; when `total_matches` is 0, `enrichment.notice` says what can still hide a phrase in that `source` — a line-end hyphen in `pdf_text`; in HTML also markup and TeX formulas (`\neq` or `\ne`, not `≠`) — and to try a shorter fragment (omitted on non-empty `find` and slice reads). To keep overlaps on the next page, advance one unit past the last match’s start ([#128](https://github.com/cyanheads/arxiv-mcp-server/issues/128), [#156](https://github.com/cyanheads/arxiv-mcp-server/issues/156)).
 
 The bounded default is deliberate: a default-unlimited read would be rejected client-side on a large paper with no content delivered, whereas truncation still returns a usable slice plus a continue hint. Unbounded reads stay available, but only when the caller asks for one.
 
@@ -453,7 +569,7 @@ z.object({
 ```ts
 {
   notice: z.string().optional()
-    .describe('Hint emitted only when find returns 0 matches, noting that markup or a line-end hyphen can still split a phrase and suggesting a shorter fragment.'),
+    .describe('Hint emitted only when find returns 0 matches: what can still hide a phrase in this source (HTML markup, TeX formulas, a line-end hyphen), and to try a shorter fragment.'),
 }
 ```
 
@@ -476,6 +592,49 @@ A header (title, ID, source, raw and cleaned character counts, abstract and PDF 
 | A content host or the API timed out, or the read ran past `ARXIV_READ_TIMEOUT_MS` | `Timeout` | Retryable; the message names the host that timed out or what the read was waiting on. Not retried inside the call. |
 | arXiv unavailable, ar5iv unavailable with no PDF to cover for it, or the PDF's extraction worker stopped before replying | `ServiceUnavailable` | "Content service temporarily unavailable. Try again shortly." |
 | arXiv refusing this server on the metadata lookup or the PDF download (HTTP 403, `access_denied`) | `ServiceUnavailable` | arXiv is refusing this server's requests, so changing the paper ID will not help; retry later. A PDF 403 is `access_denied`, never `content_unavailable`. Not retried within the call. |
+
+### `arxiv_save_paper`
+
+Save one paper's PDF into the operator's folder and return the file's path. See [#162](https://github.com/cyanheads/arxiv-mcp-server/issues/162).
+
+**Input:**
+
+```ts
+z.object({
+  paper_id: z.string().trim().min(1)
+    .describe('arXiv paper ID: <the accepted forms, as arxiv_read_paper lists them>. Without a version, the latest is saved.'),
+  filename: z.string().trim().optional()
+    .describe('Name for the file, e.g. "Attention Is All You Need [1706.03762v7].pdf"; .pdf is added when missing. It cannot hold / \\ : * ? " < > |, which paper titles often do: write " - " for a colon and "-" for a slash, and leave out the others. Also refused: a folder path, a leading dot, control characters, a Windows device name such as CON or COM1, and more than 255 UTF-8 bytes. Omitted or blank, the file is named by its versioned ID: 2401.12345v2.pdf, or hep-th_9901001v3.pdf for a pre-2007 ID.'),
+})
+```
+
+`inputAliases` maps `arxiv_id` and `id` to `paper_id`.
+
+**Output:** `paper_id` (the version saved), `title?` (absent for a superseded pre-2007 version whose metadata arXiv's API will not return), `path` (absolute), `filename`, `size_bytes`, `abstract_url`, `metadata_source`, `mirror_harvested_at?`, `mirror_fallback?`. Metadata is looked up as a read looks it up; the PDF always comes from arXiv.
+
+**Decision — listed only over stdio with a save folder set.** A path on a remote host is no use to the caller, so HTTP never lists the tool, and nothing is written without a folder the operator named (`ARXIV_SAVE_DIR`, absolute or starting with `~/`). In a container, the folder has to be mounted at the same path inside as on the host, or the returned `path` names nothing on the host.
+
+**Decision — a name is refused, not rewritten.** The only change made to `filename` is adding a missing `.pdf`, so the file has the name the caller asked for or the call fails `invalid_filename` naming every problem and its fix. The rules are the same on every OS, so a folder can move between them.
+
+**Decision — hard link, then exclusive copy, never rename.** The bytes go to a hidden file in the folder, which is then linked to its name. A link fails when the name is taken, however the volume compares names, where a rename would replace the file there. A volume without hard links (exFAT, FAT32) gets an exclusive copy instead. The hidden file is removed however the save ends.
+
+**Decision — the parent folder is never created.** The save folder is created when missing, but a missing parent is usually a drive that is not mounted, and creating it would save to the disk under the mount point.
+
+**Decision — the download may use the whole deadline.** The PDF request's timeout is `ARXIV_READ_TIMEOUT_MS`, not `ARXIV_CONTENT_TIMEOUT_MS`: a save has one artifact to fetch and no rung to fall back to. The lookup, the download, one replay, and the write all draw on the same deadline.
+
+**Error modes:**
+
+| Failure | Code | Recovery guidance |
+|:--------|:-----|:-----------------|
+| Not an arXiv ID (`invalid_id`) | `ValidationError` | The accepted forms. |
+| A name a file cannot have (`invalid_filename`) | `ValidationError` | Make the changes the message lists, or omit `filename`. |
+| The name is taken (`file_exists`) | `Conflict` | Use the file at `error.data.path` if it is the paper, else another `filename`. |
+| The folder cannot be created or written to, or is not a folder (`folder_unusable`) | `ConfigurationError` | The user fixes `error.data.path` or sets another `ARXIV_SAVE_DIR`. |
+| No such paper or version (`no_match`) | `NotFound` | Find it with `arxiv_search_papers`, or drop the version. |
+| arXiv serves no PDF for this version (`content_unavailable`) | `NotFound` | Another version may have one: `arxiv_get_metadata` with `include_versions`. |
+| The answer is not a PDF (`not_a_pdf`) | `ServiceUnavailable` | Retry, then give the user `error.data.pdfUrl`. |
+| Pinned version, arXiv unreachable, mirror holds another (`version_unavailable`) | `ServiceUnavailable` | Retry, or request the version in `error.data.mirrorVersion`. |
+| arXiv throttled, rejected, or refused the request (`rate_limited`, `invalid_request`, `access_denied`) | `RateLimited`, `InvalidRequest`, `ServiceUnavailable` | As for `arxiv_read_paper`. |
 
 ### `arxiv_list_categories`
 
@@ -518,6 +677,10 @@ z.object({
 | Paper (metadata) | Search by query | `export.arxiv.org/api/query?search_query=` | `arxiv_search_papers` tool |
 | Paper (metadata) | Get by ID(s) | `export.arxiv.org/api/query?id_list=` | `arxiv_get_metadata` tool + `arxiv://paper/{id}` resource |
 | Paper (content) | Read full text | `arxiv.org/html/{id}` → `ar5iv.labs.arxiv.org/html/{id}` → `arxiv.org/pdf/{id}` | `arxiv_read_paper` tool |
+| Paper (content) | Search body text | `api.openalex.org/works` with `search.exact` | `arxiv_search_full_text` tool |
+| Paper (content) | Save the PDF | `arxiv.org/pdf/{id}` | `arxiv_save_paper` tool |
+| Citation | Citing and cited papers | `api.openalex.org/works` with `cites:` / `cited_by:` filters | `arxiv_get_citations` tool |
+| Published version | Look up by arXiv DOI | `api.openalex.org/works` with a `doi:` filter | `arxiv_get_metadata` with `include_published_version` |
 | Category | List taxonomy | Static data embedded in server | `arxiv_list_categories` tool + `arxiv://categories` resource |
 
 ---
@@ -532,9 +695,9 @@ z.object({
 
 ### Citation following
 
-1. `arxiv_read_paper` on a paper → extract referenced arXiv IDs from text
-2. `arxiv_get_metadata` with extracted IDs → metadata for cited papers
-3. Repeat for deeper citation chains
+1. `arxiv_get_citations` with `direction: references` or `cited_by` → the arXiv papers, with metadata
+2. Repeat on any of them for deeper citation chains
+3. For a reference OpenAlex has not linked, or one off arXiv, `arxiv_read_paper` the bibliography
 
 ### Category exploration
 
@@ -552,7 +715,8 @@ z.object({
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `ArxivService` | arXiv API (search + ID lookup), HTML content fetching | All 3 data tools (`arxiv_search_papers`, `arxiv_get_metadata`, `arxiv_read_paper`) |
+| `ArxivService` | arXiv API (search + ID lookup), HTML and PDF content fetching | Every tool but `arxiv_list_categories` |
+| OpenAlex functions (`src/services/openalex/`) | OpenAlex `/works` | `arxiv_search_full_text`, `arxiv_get_citations`, `arxiv_get_metadata` with `include_published_version` |
 
 ### ArxivService Design
 
@@ -562,13 +726,27 @@ Single service with three method groups:
 class ArxivService {
   // API methods — Atom XML
   search(query: string, options: SearchOptions, ctx: Context): Promise<SearchResult>
-  getPapers(ids: string[], ctx: Context): Promise<PaperLookupResult>
+  getPapers(ids: string[], ctx: Context, deadline?: CallDeadline): Promise<PaperLookupResult>
+  getFoundPapers(ids: string[], ctx: Context, deadline: CallDeadline): Promise<PaperLookupResult>  // any arXiv failure leaves not_found; only a cancelled call fails
   getPapersWithVersions(ids: string[], ctx: Context): Promise<PaperLookupResult>  // + dated versions, via OAI-PMH
 
-  // Content method — full-text fetch, cleaning, passage search and outline
+  // Content methods — full-text fetch, cleaning, passage search and outline; PDF save
   readContent(id: string, options: ReadContentOptions, ctx: Context): Promise<PaperContent>
+  savePaper(paperId: string, target: { folder: string; filename?: string }, ctx: Context): Promise<SavedPaper>
 }
 ```
+
+### OpenAlex
+
+`fetchWorks` (`openalex-client.ts`) sends one `GET /works` and reads its page. See [#163](https://github.com/cyanheads/arxiv-mcp-server/issues/163).
+
+| Concern | Decision |
+|:--------|:---------|
+| Request | `corpus=all` on every request; a search goes in `search.exact`; every value percent-encoded; a URL past 8,190 bytes is refused before it is sent. |
+| Key | `OPENALEX_API_KEY`, when set, travels as a bearer header. Without one, OpenAlex gives each IP address a small daily budget. |
+| Retry | At most one, for an outage (5xx, network error, body cut short) or a rate limit, after the `Retry-After` OpenAlex names. A wait longer than the deadline has left fails at once. A spent budget, a rejected key, a refused request, a query too broad to finish, and a hung request get none. |
+| Failures | `openalex_budget_spent` and `openalex_rate_limited` (`RateLimited`, with `error.data.retryAfter` in seconds when OpenAlex names a wait), `openalex_key_rejected` and `openalex_unavailable` (`ServiceUnavailable`). A search OpenAlex refuses is `invalid_query`. |
+| Reading a work | Each field is read on its own, so one odd value never fails a page. |
 
 **Resilience:**
 
@@ -577,12 +755,13 @@ class ArxivService {
 | Retry boundary | `withRetry` wraps full pipeline: fetch + parse (XML) or fetch (HTML) |
 | Backoff calibration | 1s base for API calls (rate-limited service), 2s for HTML content (heavier pages) |
 | Rate limiting | Internal request queue enforcing 3-second delay between arXiv API calls, shared by the OAI-PMH `GetRecord` request of each `include_versions` history. Content fetches (arxiv.org/html, ar5iv, arxiv.org/pdf) hit other hosts and don't share this queue. A 429 from the PDF fetch is still classified as `rate_limited` and records the shared cooldown rather than being read as a missing PDF. |
-| Response classification | HTTP status first: 5xx → `ServiceUnavailable` (retried), 429 → `RateLimited`, 403 → `ServiceUnavailable` with reason `access_denied` (arXiv refusing this server whatever the input: `isArxivTransient` excludes it, so a replay within the call, which would meet the same refusal, is never sent, and it carries no `retryable: false` since a later call can succeed; a PDF download's 403 is raised the same way, not read as a missing PDF), other 4xx → `InvalidRequest`. No error's `data` carries arXiv's response body, since error data reaches the client. The one 5xx not retried as sent: a first-attempt HTTP 500 for an `id_list` holding an old-style pinned version, where one request with those IDs unversioned replaces the identical retry and each pin resolves against the latest version (`version_not_served` below it). Then, on a 2xx: an empty body → `ServiceUnavailable` (a transport symptom, retried); a non-XML body carrying `Rate exceeded.` → `RateLimited` (never retried, per the fail-fast policy); any other non-XML body → `SerializationError` (never retried); a valid Atom feed with zero `<entry>` elements while `totalResults > startIndex` (`parseAtomFeed`, after unwrapping `#text` on attribute-bearing OpenSearch elements) → retryable `ServiceUnavailable` (`'arXiv API returned an empty page despite matching results.'`, `{ retryable: true, totalResults, startIndex }`), triggering `withRetry` (max 2 requests) and existing mirror fallbacks ([#154](https://github.com/cyanheads/arxiv-mcp-server/issues/154)). |
+| Response classification | HTTP status first: 5xx → `ServiceUnavailable` (retried), 429 → `RateLimited`, 403 → `ServiceUnavailable` with reason `access_denied` (arXiv refusing this server whatever the input: `isArxivTransient` excludes it, so a replay within the call, which would meet the same refusal, is never sent, and it carries no `retryable: false` since a later call can succeed; a PDF download's 403 is raised the same way, not read as a missing PDF), other 4xx → `InvalidRequest`. No error's `data` carries arXiv's response body, since error data reaches the client. The one 5xx not retried as sent: a first-attempt HTTP 500 for an `id_list` holding an old-style pinned version, where one request with those IDs unversioned replaces the identical retry and each pin resolves against the latest version (`version_not_served` below it). Then, on a 2xx: an empty body → `ServiceUnavailable` (a transport symptom, retried); a non-XML body carrying `Rate exceeded.` → `RateLimited` (never retried, per the fail-fast policy); any other non-XML body → `SerializationError` (never retried); a valid Atom feed with zero `<entry>` elements while `totalResults > startIndex` (`parseAtomFeed`, after unwrapping `#text` on attribute-bearing OpenSearch elements) → retryable `ServiceUnavailable` (`'arXiv API returned an empty page despite matching results.'`, `{ retryable: true, totalResults, startIndex }`), triggering `withRetry` (max 2 requests) and existing mirror fallbacks ([#154](https://github.com/cyanheads/arxiv-mcp-server/issues/154)). An Atom feed that does not end in `</feed>` was cut short and is the same retryable `ServiceUnavailable`, since the parser would close it and read fewer papers. A throttle that names a `Retry-After` carries it as `error.data.retryAfter`, a number of seconds ([#161](https://github.com/cyanheads/arxiv-mcp-server/issues/161)). |
+| Cut HTML page | A compressed page cut off upstream can arrive as a shorter 200, so a page that opens `<html>` and never closes it is requested once more. The same page again is served; a different one, cut too, fails as a retryable `ServiceUnavailable`. |
 | Content fallback | `arxiv.org/html/{id}` first → on a 404 or a page holding none of the paper, try `ar5iv.labs.arxiv.org/html/{id}` (skipped completely — 0 ar5iv requests, retries included — when `confirmed_version: true` and ar5iv cannot confirm the requested revision) → on any non-2xx, a conversion-failure page, a page holding none of the paper, or a skipped ar5iv rung, fetch `arxiv.org/pdf/{id}` and extract its text → throw NotFound only when the PDF is absent (`content_unavailable`), or holds no text layer or does not parse (`pdf_extraction_failed`). Both HTML renders run LaTeXML, so they are not independent — a submission that breaks one usually breaks the other, which is why the PDF is the rung that widens coverage. An ar5iv 5xx, network error, or timeout does not end the chain: it is held and re-raised only when the PDF comes up empty too, so an outage on a third-party conversion service narrows coverage rather than failing the call. Under `confirmed_version: true`, PDF failures return the PDF error directly with 0 ar5iv requests. A body ar5iv serves carries `revision_unconfirmed: true` (ar5iv keeps one render per paper), except on an unversioned read whose live lookup found v1 the only version (which still uses ar5iv under `confirmed_version: true`). |
 | HTML 404 detection | arxiv.org returns clean HTTP 404. ar5iv returns 307 redirect to arxiv.org/abs (which then 404s) — don't follow redirects on ar5iv, treat 3xx as not-found. When a conversion aborted, ar5iv answers 200 with a page whose only text is LaTeXML's "Conversion to HTML had a Fatal error" notice; that page is not-found too, while a partial render that keeps the notice beside paper text is served (arxiv.org answers an aborted conversion with its 404). Both rungs answer 200 for a paper whose source wraps PDFs with `pdfpages`' `\includepdf`, which LaTeXML renders as one "See pages … of" sentence and a link per included file, and both can answer 200 with an empty article (ar5iv's "No content available" page is one). A page whose article has no structural heading (none of the part-through-bibliography headings the outline lists) and holds such a placeholder or no text at all is not-found on either rung (`isPlaceholderRender`); a page with a structural heading is served whatever placeholders it holds, like a thesis whose cover is an included page. |
 | HTML page size | Raw HTML is 500KB-3MB+ for math-heavy papers. `max_characters` truncation keeps response size manageable. |
 | Timeout | API calls: 15s, content fetches: 30s, each covering the body as well as the headers, so a host that stalls after its headers fails as one that hangs before them. Surface as `Timeout`, never retried. A network error, before the headers or mid-body, is `ServiceUnavailable` (retried). Pass `ctx.signal` to all `fetch()` calls for cancellation. |
-| Read deadline | One `arxiv_read_paper` call runs on one deadline (`ARXIV_READ_TIMEOUT_MS`, 50 s): the metadata lookup and its wait for the API queue, every content rung, the retries, and the backoffs between them all draw on it, and the call fails with `Timeout` when it passes. With the mirror enabled, an unversioned read waits on its lookup for at most `ARXIV_API_TIMEOUT_MS` before a mirror holding the paper answers, leaving the rest of the deadline for the body ([#79](https://github.com/cyanheads/arxiv-mcp-server/issues/79)), and a pinned read the mirror holds at that version sends no lookup at all ([#103](https://github.com/cyanheads/arxiv-mcp-server/issues/103)). Per-request timeouts alone let a read that waits out a hung ar5iv and then the PDF, or replays the chain, run past the 60 s request timeout of MCP SDK clients. PDF text extraction draws on it too, its wait for a free worker included: its worker is terminated when the deadline passes, and the read fails with `Timeout` naming the extraction, never replayed ([#73](https://github.com/cyanheads/arxiv-mcp-server/issues/73)). The default leaves room under that window for the work no signal stops (HTML cleaning). An `arxiv_get_metadata` call with `include_versions` draws on the same budget for its lookup and every history. A cancelled call stays cancelled. See [#69](https://github.com/cyanheads/arxiv-mcp-server/issues/69), [#70](https://github.com/cyanheads/arxiv-mcp-server/issues/70). |
+| Read deadline | One `arxiv_read_paper` call runs on one deadline (`ARXIV_READ_TIMEOUT_MS`, 50 s): the metadata lookup and its wait for the API queue, every content rung, the retries, and the backoffs between them all draw on it, and the call fails with `Timeout` when it passes. With the mirror enabled, an unversioned read waits on its lookup for at most `ARXIV_API_TIMEOUT_MS` before a mirror holding the paper answers, leaving the rest of the deadline for the body ([#79](https://github.com/cyanheads/arxiv-mcp-server/issues/79)), and a pinned read the mirror holds at that version sends no lookup at all ([#103](https://github.com/cyanheads/arxiv-mcp-server/issues/103)). Per-request timeouts alone let a read that waits out a hung ar5iv and then the PDF, or replays the chain, run past the 60 s request timeout of MCP SDK clients. PDF text extraction draws on it too, its wait for a free worker included: its worker is terminated when the deadline passes, and the read fails with `Timeout` naming the extraction, never replayed ([#73](https://github.com/cyanheads/arxiv-mcp-server/issues/73)). The default leaves room under that window for the work no signal stops (HTML cleaning). The same budget bounds one call of every tool that looks papers up by ID or asks OpenAlex: a metadata lookup (with every history, for `include_versions`), the paper resource, a full-text search, a citation list, and a save (`call-deadline.ts`). A cancelled call stays cancelled. See [#69](https://github.com/cyanheads/arxiv-mcp-server/issues/69), [#70](https://github.com/cyanheads/arxiv-mcp-server/issues/70). |
 
 **API efficiency:**
 
@@ -613,12 +792,15 @@ class ArxivService {
 | `ARXIV_REQUEST_DELAY_MS` | No | `3000` | Minimum delay between arXiv API requests (ms) |
 | `ARXIV_CONTENT_TIMEOUT_MS` | No | `30000` | Timeout for each paper body fetch — HTML renders and PDF downloads (ms) |
 | `ARXIV_API_TIMEOUT_MS` | No | `15000` | Timeout for API search/metadata requests (ms); with the mirror enabled, also the longest a newest-first search, or the metadata lookup of an unversioned `arxiv_read_paper`, waits on arXiv, queue wait included, before a mirror that can answer does |
-| `ARXIV_READ_TIMEOUT_MS` | No | `50000` | Time budget for one `arxiv_read_paper` call — its metadata lookup, every content request, retry, and backoff, and PDF text extraction (ms) — and for one `arxiv_get_metadata` call with `include_versions`, its lookup and every history request; keep it under the client's request timeout |
+| `ARXIV_READ_TIMEOUT_MS` | No | `50000` | Time budget for one call that looks papers up by ID or asks OpenAlex: the lookup, every request, retry, and backoff after it, and PDF text extraction (ms); keep it under the client's request timeout |
+| `ARXIV_SAVE_DIR` | No | unset | Folder `arxiv_save_paper` saves PDFs to, absolute or starting with `~/`; stdio only, and unset keeps the tool off |
+| `OPENALEX_API_KEY` | No | unset | OpenAlex API key; without one, OpenAlex gives each IP address a small daily budget, and a free key from <https://openalex.org/settings/api-key> raises it |
+| `OPENALEX_API_BASE_URL` | No | `https://api.openalex.org` | OpenAlex API base URL |
 | `ARXIV_NORMALIZE_CATEGORY_CASE` | No | `true` | Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written. |
 | `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS` | No | `true` | Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs. |
-| `ARXIV_CLAMP_LIMITS` | No | `true` | Serve a max_results above the page cap (500) at the cap, and take up to 1,000 `paper_ids` entries, looking up the first 100 distinct well-formed IDs and returning the rest in `remaining_ids`. Set false to reject a max_results above 500 and a `paper_ids` list over 100. |
+| `ARXIV_CLAMP_LIMITS` | No | `true` | Serve a max_results above the page cap (500 for `arxiv_search_papers`, 100 for the two OpenAlex lists) at the cap, and take up to 1,000 `paper_ids` entries, looking up the first 100 distinct well-formed IDs and returning the rest in `remaining_ids`. Set false to reject a max_results above the cap and a `paper_ids` list over 100. |
 | `ARXIV_OPTIONAL_QUERY` | No | `true` | Let arxiv_search_papers run on its filters alone, with no query. Set false to require a nonblank query. |
-| `ARXIV_ACCEPT_BLANK_SORT` | No | `true` | Default `sort_by` and `sort_order` independently on `""`. Set false to reject empty strings. |
+| `ARXIV_ACCEPT_BLANK_SORT` | No | `true` | Read `""` in an optional tool input as omitted, `sort_by` and `sort_order` each taking its default. Set false to reject `""` in every optional input except `query`, `category`, `submitted_from`, `submitted_to`, and `filename`. |
 | `ARXIV_MIRROR_ENABLED` | No | `false` | Serve search and metadata from the local OAI-PMH mirror once a full harvest has completed |
 | `ARXIV_MIRROR_PATH` | No | `./data/arxiv-mirror.db` | SQLite path for the mirror |
 | `ARXIV_MIRROR_REFRESH_CRON` | No | unset | UTC cron expression for the in-process refresh; HTTP transport only, and only with the mirror enabled |
@@ -628,7 +810,7 @@ class ArxivService {
 | `ARXIV_MIRROR_OAI_REQUEST_DELAY_MS` | No | `3000` | Minimum delay between OAI-PMH requests (ms) |
 | `ARXIV_MIRROR_REFRESH_TIMEOUT_MS` | No | `7200000` | Wall-clock budget for one scheduled refresh subprocess (ms); the child stops starting pages once a worst-case page cycle no longer fits and the next run resumes |
 
-No API keys. No auth. `MCP_AUTH_MODE: none`.
+No API key is required (`OPENALEX_API_KEY` is optional). No auth. `MCP_AUTH_MODE: none`.
 
 ---
 
@@ -661,7 +843,7 @@ Search and get-by-ID share almost no parameters. An operation enum would require
 
 The arXiv API supports up to 2000 per request, but each result includes a full abstract: a page of 500 is about 1 MB per response surface, and arXiv answers it in one paced request. The agent can paginate with `start` for more results. Default of 10 keeps responses lightweight for the common case.
 
-**Decision — a larger `max_results` serves 500, it is not rejected.** The 500 is this server's response-size cap, not an upstream limit (`PAGE_CAP`), and a request for more has one obvious reading. Rejecting it only cost the caller a round trip to learn the cap. With `ARXIV_CLAMP_LIMITS` on (the default) the schema advertises no `maximum`, the handler serves a larger value at 500, and each such call adds 1 to `arxiv.search.max_results_clamped`; off, the schema advertises and enforces `maximum: 500` and a larger value fails -32602. The integer test is a schema `check` that `.meta()` advertises as `type: "integer"`, since `.int()` would advertise `Number.MAX_SAFE_INTEGER` as the maximum; the maximum and description are getters read when `tools/list` is emitted, after `setup()` has parsed the config. Above 500 the tool returns the first 500 and the existing truncation disclosure reports `cap: 500` and the next `start`. The reachable-by-paging bound is arXiv's 10,000 on the live path and `MAX_START` plus the applied page size (at most 500) on the mirror, so a large `max_results` never produces guidance naming a `start` that fails. `arxiv_get_metadata` follows the same switch for IDs: up to 1,000 entries accepted, the first 100 distinct well-formed IDs looked up in one `id_list` request and the rest returned in `remaining_ids`, or with the switch off up to 100 accepted and a longer list rejected. See [#51](https://github.com/cyanheads/arxiv-mcp-server/issues/51), [#120](https://github.com/cyanheads/arxiv-mcp-server/issues/120).
+**Decision — a larger `max_results` serves 500, it is not rejected.** The 500 is this server's response-size cap, not an upstream limit (`PAGE_CAP`), and a request for more has one obvious reading. Rejecting it only cost the caller a round trip to learn the cap. With `ARXIV_CLAMP_LIMITS` on (the default) the schema advertises no `maximum`, the handler serves a larger value at 500, and each such call adds 1 to `arxiv.search.max_results_clamped`; off, the schema advertises and enforces `maximum: 500` and a larger value fails -32602. The integer test is a schema `check` that `.meta()` advertises as `type: "integer"`, since `.int()` would advertise `Number.MAX_SAFE_INTEGER` as the maximum; the maximum and description are getters read when `tools/list` is emitted, after `setup()` has parsed the config. Above 500 the tool returns the first 500 and the existing truncation disclosure reports `cap: 500` and the next `start`. The reachable-by-paging bound is arXiv's 10,000 on the live path and `MAX_START` plus the applied page size (at most 500) on the mirror, so a large `max_results` never produces guidance naming a `start` that fails. `arxiv_search_full_text` and `arxiv_get_citations` share the schema (`maxResultsSchema`) and the switch at a cap of 100. `arxiv_get_metadata` follows the same switch for IDs: up to 1,000 entries accepted, the first 100 distinct well-formed IDs looked up in one `id_list` request and the rest returned in `remaining_ids`, or with the switch off up to 100 accepted and a longer list rejected. See [#51](https://github.com/cyanheads/arxiv-mcp-server/issues/51), [#120](https://github.com/cyanheads/arxiv-mcp-server/issues/120).
 
 ### Why one service instead of two?
 
@@ -805,8 +987,9 @@ A worker start is small next to the download and extraction it accompanies, and 
 - **PDF extraction is text-only.** Extraction reads the PDF's text layer: prose survives, but math, tables, and heading structure flatten into the reading order the PDF encodes. Scanned or image-only submissions have no text layer at all and fail with `pdf_extraction_failed` — no OCR, no structured section/reference parsing, and an empty `outline`. A PDF the parser cannot read (damaged, truncated, or not a PDF) fails the same way, with no attempt to repair it.
 - **HTML responses are large.** Raw pages run 500KB-3MB+ for math-heavy papers, and the cleaned body is still HTML: 300KB-1MB+ is common. `max_characters` plus `start` are the size controls; `max_characters: null` lifts the bound for callers that can absorb a whole paper. LLMs handle HTML well, but callers should set reasonable limits for their context budget.
 - **Rate limits are server-wide.** The 3-second delay is per arXiv API request across all concurrent tool calls, not per-agent. Under high concurrency, agents queue behind each other. This matches arXiv's policy but limits throughput. Content fetches hit separate hosts (arxiv.org/html, ar5iv, arxiv.org/pdf) and are not queued.
-- **Paper ID normalization.** The arXiv API always returns IDs with a version suffix (e.g., `2401.12345v1`). Every ID input — `arxiv_get_metadata`, `arxiv_read_paper`, and the `arxiv://paper/{paperId}` resource after percent-decoding — runs through one parser (`normalizePaperId`) before any request. It accepts `YYMM.NNNN` (0704–1412) or `YYMM.NNNNN` (1501 on) and `archive/YYMMNNN`, each with an optional `vN`, a version from 1 to 999 with no leading zero (`v0`, `v01`, and `v1000` are `invalid_id`; three digits at most keeps a 100-ID `id_list` URL near 2.4 KB), a month `MM` of `01`–`12` (`2400.00001` and `hep-th/9913001` can only be typos), and a sequence number that is not all zeros (`2401.00000` names nothing: arXiv counts papers and versions from 1 and answers each of these with an empty feed, [#135](https://github.com/cyanheads/arxiv-mcp-server/issues/135)); the archive must be one of the 34 that issued old-style IDs before April 2007 (`hep-th`, `math`, `cond-mat`, …), since arXiv answers HTTP 400 for a whole `id_list` holding any other (`hepth/9901001`). It maps every spelling with one certain reading to the form arXiv answers to: a leading `arXiv` (any case) followed by a colon or whitespace is stripped, and so are the class and date arXiv's own citation writes after an ID (`arXiv:2401.12345v2 [cs.CL] 1 Jan 2024`; each optional, the prefix too, the class a taxonomy category or a retired archive, the day padded or not, so `[12]` and `[pdf]` stay `invalid_id`; a URL or DOI takes neither, [#141](https://github.com/cyanheads/arxiv-mcp-server/issues/141)), an arxiv.org `abs` / `pdf` (with or without `.pdf`) / `html` URL on `arxiv.org`, `www.arxiv.org`, or `export.arxiv.org` yields its ID — scheme optional, and a trailing slash, `?query`, or `#fragment` ignored (`arxiv.org/abs/2401.12345?context=cs.LG`, `https://arxiv.org/html/2401.12345v2#S3`), an `html` or `abs` URL on `ar5iv.labs.arxiv.org` or `ar5iv.org` yields its ID the same way, and an arXiv DOI (`10.48550/arXiv.<id>`, bare, `doi:`-prefixed, or a `doi.org` / `dx.doi.org` link, in any case) yields the ID after it (DataCite registers unversioned IDs only, so a DOI ending in `vN` is no ID) — the archive and `v` are lowercased, and an old-style subject class is dropped (`math.GT/0309136` → `math/0309136`, the only form arXiv resolves). Anything else is `invalid_id` and never reaches arXiv — where a foreign ID such as `biorxiv:…` would fail the whole `id_list` batch with HTTP 400. `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS=false` reads an arXiv DOI and an ar5iv URL as no ID, so both fail `invalid_id`, and the message's list of accepted forms drops them; with it on, each such input logs `Paper ID read from an arXiv DOI or ar5iv URL` once and adds 1 to `arxiv.paper_id.doi_or_ar5iv` with `form` `doi` or `ar5iv`. The canonical ID is what reaches `id_list` and both HTML endpoints. `id_list` and arxiv.org/html honor a version suffix; ar5iv does not — it keeps one render per paper and serves it for any suffix, so an ar5iv body carries `revision_unconfirmed: true` unless the read is unversioned and its live lookup found v1 the paper's only version. An ID that pins a version resolves only to that version: it never falls back to another version, and a mirror row at another version (the mirror stores the latest version only) is a miss for it. An unversioned ID resolves to the latest version. Returned `id` fields always include the version, as do the `pdf_url` and `abstract_url` derived from them on both the mirror and live paths. A superseded old-style version arXiv's API answers HTTP 500 for is `version_not_served`, never `not_in_arxiv`, on every surface.
+- **Paper ID normalization.** The arXiv API always returns IDs with a version suffix (e.g., `2401.12345v1`). Every ID input — `arxiv_get_metadata`, `arxiv_read_paper`, `arxiv_save_paper`, `arxiv_get_citations`, and the `arxiv://paper/{paperId}` resource after percent-decoding — runs through one parser (`normalizePaperId`) before any request. It accepts `YYMM.NNNN` (0704–1412) or `YYMM.NNNNN` (1501 on) and `archive/YYMMNNN`, each with an optional `vN`, a version from 1 to 999 with no leading zero (`v0`, `v01`, and `v1000` are `invalid_id`; three digits at most keeps a 100-ID `id_list` URL near 2.4 KB), a month `MM` of `01`–`12` (`2400.00001` and `hep-th/9913001` can only be typos), and a sequence number that is not all zeros (`2401.00000` names nothing: arXiv counts papers and versions from 1 and answers each of these with an empty feed, [#135](https://github.com/cyanheads/arxiv-mcp-server/issues/135)); the archive must be one of the 34 that issued old-style IDs before April 2007 (`hep-th`, `math`, `cond-mat`, …), since arXiv answers HTTP 400 for a whole `id_list` holding any other (`hepth/9901001`). It maps every spelling with one certain reading to the form arXiv answers to: a leading `arXiv` (any case) followed by a colon or whitespace is stripped, and so are the class and date arXiv's own citation writes after an ID (`arXiv:2401.12345v2 [cs.CL] 1 Jan 2024`; each optional, the prefix too, the class a taxonomy category or a retired archive, the day padded or not, so `[12]` and `[pdf]` stay `invalid_id`; a URL or DOI takes neither, [#141](https://github.com/cyanheads/arxiv-mcp-server/issues/141)), an arxiv.org `abs` / `pdf` (with or without `.pdf`) / `html` URL on `arxiv.org`, `www.arxiv.org`, or `export.arxiv.org` yields its ID — scheme optional, and a trailing slash, `?query`, or `#fragment` ignored (`arxiv.org/abs/2401.12345?context=cs.LG`, `https://arxiv.org/html/2401.12345v2#S3`), an `html` or `abs` URL on `ar5iv.labs.arxiv.org` or `ar5iv.org` yields its ID the same way, and an arXiv DOI (`10.48550/arXiv.<id>`, bare, `doi:`-prefixed, or a `doi.org` / `dx.doi.org` link, in any case) yields the ID after it (DataCite registers unversioned IDs only, so a DOI ending in `vN` is no ID) — the archive and `v` are lowercased, and an old-style subject class is dropped (`math.GT/0309136` → `math/0309136`, the only form arXiv resolves). Anything else is `invalid_id` and never reaches arXiv — where a foreign ID such as `biorxiv:…` would fail the whole `id_list` batch with HTTP 400. `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS=false` reads an arXiv DOI and an ar5iv URL as no ID, so both fail `invalid_id`, and the message's list of accepted forms drops them; with it on, each such input logs `Paper ID read from an arXiv DOI or ar5iv URL` once and adds 1 to `arxiv.paper_id.doi_or_ar5iv` with `form` `doi` or `ar5iv`. The canonical ID is what reaches `id_list` and both HTML endpoints. `id_list` and arxiv.org/html honor a version suffix; ar5iv does not — it keeps one render per paper and serves it for any suffix, so an ar5iv body carries `revision_unconfirmed: true` unless the read is unversioned and its live lookup found v1 the paper's only version. An ID that pins a version resolves only to that version: it never falls back to another version, and a mirror row at another version (the mirror stores the latest version only) is a miss for it. An unversioned ID resolves to the latest version. Returned `id` fields always include the version, as do the `pdf_url` and `abstract_url` derived from them on both the mirror and live paths. A superseded old-style version arXiv's API answers HTTP 500 for is `version_not_served`, never `not_in_arxiv`, on every surface.
 - **Atom XML quirks.** The arXiv API returns HTTP 200 for empty results, not-found IDs, and rate limiting alike, with varying response bodies; it also intermittently returns HTTP 200 with a valid Atom feed holding zero `<entry>` elements while `totalResults > startIndex`, which `parseAtomFeed` (after unwrapping `#text` on attribute-bearing OpenSearch elements) throws as retryable `ServiceUnavailable` so `withRetry` replays once and mirror fallbacks apply ([#154](https://github.com/cyanheads/arxiv-mcp-server/issues/154)). Its HTTP 500s are a query reaching past result 10,000, an `id_list` holding some superseded old-style versions (`version_not_served`), a `submittedDate:` or `lastUpdatedDate:` range with a bound it cannot read, and an unquoted term starting with `*` or `?`, the last two refused before any request. Rate limiting returns plain text "Rate exceeded." (content-type `text/plain`, not XML) — must check content-type before parsing. Additional quirks: `<id>` uses `http://` while `<link>` uses `https://`; `<summary>` has leading/trailing whitespace; version suffix (`v1`, `v7`) is always present in `<id>` and must be stripped for base paper ID; `<arxiv:primary_category>` lacks the `scheme` attribute that `<category>` has. Element text is read as text, never coerced to a number, so a title of `1.10` or a comment of `0` comes back as written; only the two `opensearch:` counters are converted. Both parsers decode the five XML named references and every numeric reference in one pass, so a reference arXiv's own text holds, which the feed sends with its `&` escaped (`&amp;#8722;`), comes back as written (`&#8722;`). The mirror harvester parses the same way, so both paths return identical text. See [#45](https://github.com/cyanheads/arxiv-mcp-server/issues/45), [#88](https://github.com/cyanheads/arxiv-mcp-server/issues/88).
+- **OpenAlex coverage is partial.** Its index of arXiv leaves out withdrawn and retracted papers and can lack the newest ones, and it misses some citations, references, and published versions, so an empty result is not proof of absence.
 - **No real-time results.** arXiv updates daily. Search results reflect yesterday's index, not papers submitted today.
 
 ---

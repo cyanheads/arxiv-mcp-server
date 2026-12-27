@@ -1,7 +1,7 @@
 {
   "name": "arxiv-mcp-server",
   "version": "1.9.4",
-  "description": "Search arXiv, fetch paper metadata, and read full-text content via MCP. STDIO or Streamable HTTP.",
+  "description": "Search arXiv and its full text, fetch paper metadata, trace citations, and read or save papers via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,11 +14,11 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "arxiv-mcp-server",
-    "shortDescription": "Search arXiv, fetch paper metadata, and read full-text content via MCP.",
-    "longDescription": "Search the arXiv academic paper corpus. Supports field-prefixed paper search, paper metadata retrieval by ID, full-text reading (HTML render, or text extracted from the PDF when none exists), and category taxonomy listing. Deployable as stdio or streamable HTTP.",
+    "shortDescription": "Search arXiv and its full text, trace citations, and read or save papers via MCP.",
+    "longDescription": "Search the arXiv academic paper corpus. Supports field-prefixed paper search, full-text search and citation lists through OpenAlex, paper metadata retrieval by ID with published versions, full-text reading (HTML render, or text extracted from the PDF when none exists), saving PDFs to a local folder over stdio, and category taxonomy listing. Deployable as stdio or streamable HTTP.",
     "developerName": "cyanheads",
     "category": "research",
-    "capabilities": ["Read"],
+    "capabilities": ["Read", "Write"],
     "websiteURL": "https://github.com/cyanheads/arxiv-mcp-server",
     "defaultPrompt": []
   }

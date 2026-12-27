@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "arxiv-mcp-server",
   "version": "1.9.4",
-  "description": "Search arXiv, fetch paper metadata, and read full-text content via MCP. STDIO or Streamable HTTP.",
+  "description": "Search arXiv and its full text, fetch paper metadata, trace citations, and read or save papers via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -20,12 +20,29 @@
     "research",
     "typescript"
   ],
+  "userConfig": {
+    "save_dir": {
+      "type": "directory",
+      "title": "Folder for saved papers",
+      "description": "Optional. Folder arxiv_save_paper saves PDFs to. The tool stays off until a folder is set.",
+      "default": ""
+    },
+    "openalex_api_key": {
+      "type": "string",
+      "title": "OpenAlex API key",
+      "description": "Optional. Full-text search, citation lists, and published versions use OpenAlex, which gives each IP address a small daily budget. A free key from https://openalex.org/settings/api-key raises it.",
+      "sensitive": true,
+      "default": ""
+    }
+  },
   "mcpServers": {
     "arxiv-mcp-server": {
       "command": "npx",
       "args": ["-y", "@cyanheads/arxiv-mcp-server"],
       "env": {
-        "MCP_TRANSPORT_TYPE": "stdio"
+        "MCP_TRANSPORT_TYPE": "stdio",
+        "ARXIV_SAVE_DIR": "${user_config.save_dir}",
+        "OPENALEX_API_KEY": "${user_config.openalex_api_key}"
       }
     }
   }
