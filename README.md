@@ -73,6 +73,7 @@ Six tools are listed by default. `arxiv_save_paper` makes seven once the server 
 - Searches titles, abstracts, and body text through OpenAlex, best match first; each paper's metadata then comes from arXiv, in the same shape as `arxiv_search_papers`
 - Side-by-side words must all appear and match as spelled, not by stem (`healp*` finds every ending). Quoted phrases, `AND` / `OR` / `NOT` (uppercase), and parentheses work; arXiv field prefixes don't. A name joined by punctuation (`ModelNet40-C`) is searched as a phrase, and a `notice` says when OpenAlex dropped symbols (`C++` is searched as `C`), searched `-word`, `!word`, `or`, or `not` as a plain word, or read the `?` after a one-word query as a wildcard. A topic phrase can also match papers OpenAlex tagged with that topic
 - Up to 100 papers per call (`max_results`, default 10), paged with `start` through the first 10,000. OpenAlex's index leaves out withdrawn and retracted papers and can lack the newest ones
+- A row whose OpenAlex record carries another title says so in `openalex_title`: a retitled paper, or another work under the same arXiv ID
 - A paper arXiv could not supply stays in `not_found` with its title and the reason, so an arXiv outage or a rejected lookup doesn't fail the search
 - Fails `invalid_query` or one of the four [OpenAlex errors](#openalex)
 
@@ -93,7 +94,9 @@ Six tools are listed by default. `arxiv_save_paper` makes seven once the server 
 ### `arxiv_get_citations` <sub>tool</sub>
 
 - `direction: cited_by` (default) lists the papers that cite `paper_id`; `references` lists the papers it cites. Most cited first, up to 100 per call, paged with `start`
-- Only arXiv papers are listed, each with arXiv's metadata and OpenAlex's `cited_by_count`: `totalFound` counts them, and `totalWorks` counts every work OpenAlex records, on arXiv or not. Withdrawn and retracted papers are counted there but not listed
+- Only arXiv papers are listed, each with arXiv's metadata and OpenAlex's `cited_by_count`: `totalFound` counts them, and `totalWorks` counts every work OpenAlex records, on arXiv or not
+- A paper OpenAlex marks as withdrawn, retracted, or removed is listed with `pulled: true`, and a retracted one with `retracted: true`
+- `openalexTitle` is the title of the record the list is about, and `openalex_title` marks a row whose record carries another title than arXiv's: OpenAlex can put an arXiv ID on another work
 - Takes the same ID spellings as `arxiv_get_metadata`, under `paper_id` (`arxiv_id` and `id` work too); the version makes no difference. A paper OpenAlex keeps as two records under one title uses both; a second record under another title is left out and named in `notice`
 - OpenAlex misses some citations and references, so an empty list or a missing paper proves nothing
 - Fails `invalid_id`, `not_in_openalex`, or one of the four [OpenAlex errors](#openalex)
@@ -107,7 +110,7 @@ Six tools are listed by default. `arxiv_save_paper` makes seven once the server 
 - An HTML body keeps the `id` of every element an in-page `#fragment` link points to, so `find` with `id="S1.E3"` locates what `href="#S1.E3"` names
 - Returns the paper's `comment` from metadata when present (both normal reads and `find` mode, at no extra request); `metadata_source` (`arxiv_api` or `mirror`), with `mirror_harvested_at` and `mirror_fallback` for the mirror, says where the paper's metadata (`paper_id`, `title`, `comment`, `pdf_url`, `abstract_url`) came from; the body's origin stays in `source`
 - `max_characters` defaults to 100,000 (pass `null` for the whole paper); page with `start`. The first page carries an `outline` of section headings with offsets
-- To locate a passage, set `find` to at least two searchable characters after folding. It searches the full cleaned HTML or PDF text from `start`, ignoring case, whitespace runs, curly/typographic single and double quotes (leaving math primes `′`/`″` literal), Unicode dashes, combining accents, and `max_characters`. A negated relation is kept, so `=` does not find `≠`; PDF text that puts the slash before the relation (`NP̸ = coNP`, `/∈`) matches the negated form. An HTML body writes formulas as TeX, where `≠` is `\neq` or `\ne`. Each of the first 20 `matches` gives a UTF-16 offset and verbatim context (up to 100 UTF-16 units on each side). `total_matches` counts all hits from `start`, including overlaps; when `total_matches` is 0, a `notice` enrichment says what can still hide a phrase in that source (HTML markup, TeX formulas, a line-end hyphen). When `matches_truncated` is true, repeat with `start` one past the last match’s offset. Omit `find` to read from that offset
+- To locate a passage, set `find` to at least two searchable characters after folding. It searches the full cleaned HTML or PDF text from `start`, ignoring case, whitespace runs, curly/typographic single and double quotes (leaving math primes `′`/`″` literal), Unicode dashes, combining accents, and `max_characters`. A negated relation is kept, so `=` does not find `≠`; PDF text that puts the slash before the relation (`NP̸ = coNP`, `M̸ |= φ`, `/∈`) matches the negated form. An HTML body writes formulas as TeX, where `≠` is `\neq` or `\ne`. Each of the first 20 `matches` gives a UTF-16 offset and verbatim context (up to 100 UTF-16 units on each side). `total_matches` counts all hits from `start`, including overlaps; when `total_matches` is 0, a `notice` enrichment says what can still hide a phrase in that source (HTML markup, TeX formulas, a line-end hyphen). When `matches_truncated` is true, repeat with `start` one past the last match’s offset. Omit `find` to read from that offset
 - `paper_id` accepts the same ID spellings as `arxiv_get_metadata`; `arxiv_id` and `id` are read as `paper_id`
 - Fails `invalid_id`, `invalid_find` (`find` has fewer than two searchable characters after folding), `no_match` (arXiv has no such paper, or no such version of it), `content_unavailable` (no render and no PDF for this version — another version may have readable full text; call `arxiv_get_metadata` with `include_versions`), `pdf_extraction_failed` (the PDF has no text layer or does not parse), `version_unavailable` (arXiv is unreachable and the local mirror holds another version of the pinned ID), or `version_not_served` (a superseded pre-2007 version arXiv will not serve; names the latest version and this version's PDF)
 
@@ -150,7 +153,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 arXiv-specific:
 
 - No authentication or API key required. Every tool is read-only except `arxiv_save_paper`, which adds a file to your folder
-- Request queue enforcing arXiv's 3-second crawl delay; arXiv rate-limit responses fail fast with a cooldown
+- Request queue enforcing arXiv's 3-second crawl delay; arXiv rate-limit responses fail fast, naming the seconds to wait in `error.data.retryAfter`
 - Full-text search, citation lists, and published versions from [OpenAlex](#openalex), with arXiv's own metadata for every paper listed
 - Paper text falls back from arXiv HTML to ar5iv to PDF extraction
 - Full arXiv category taxonomy embedded as static data
@@ -268,7 +271,7 @@ All configuration is optional — the server works out of the box with sensible 
 | `ARXIV_API_TIMEOUT_MS` | Timeout for API search/metadata requests (ms). With the mirror enabled, also the longest a newest-first search, or the metadata lookup of an unversioned `arxiv_read_paper`, waits on arXiv, queue included, before a mirror that can answer does. | `15000` |
 | `ARXIV_READ_TIMEOUT_MS` | Time budget for one call that looks papers up by ID or asks OpenAlex: the lookup, every request and retry after it, and PDF text extraction (ms). Keep it under your MCP client's request timeout (60 s by default). | `50000` |
 | `ARXIV_SAVE_DIR` | Folder `arxiv_save_paper` saves PDFs to: an absolute path, or one starting with `~/` (any other value stops startup). Used over stdio only; unset keeps the tool off. | unset |
-| `OPENALEX_API_KEY` | OpenAlex API key. Optional: without one, OpenAlex gives each IP address a small daily budget; a [free key](https://openalex.org/settings/api-key) raises it. | unset |
+| `OPENALEX_API_KEY` | OpenAlex API key. Optional: without one, OpenAlex gives each IP address a small daily budget; a [free key](https://openalex.org/settings/api-key) raises it. Surrounding whitespace is dropped; a key an HTTP header cannot carry stops startup. | unset |
 | `OPENALEX_API_BASE_URL` | OpenAlex API base URL. | `https://api.openalex.org` |
 | `ARXIV_NORMALIZE_CATEGORY_CASE` | Fold category codes written in another case to their taxonomy spelling. Set false to treat them as written. | `true` |
 | `ARXIV_ACCEPT_DOI_AND_AR5IV_IDS` | Accept arXiv DOIs and ar5iv URLs as paper IDs. Set false to reject them as invalid IDs. | `true` |
