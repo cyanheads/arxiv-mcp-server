@@ -246,7 +246,7 @@ describe('arxiv_get_citations — a list', () => {
     expect(output.papers).toMatchObject([{ id: '1812.11560v2', cited_by_count: 1 }]);
     expect(output.papers[0]).not.toHaveProperty('openalex_title');
     expect(output.notice).toBe(
-      "Left out 1 record that OpenAlex keeps under the ID of a paper on this page with another title: that paper retitled, or somebody else's work.",
+      "Left out 1 record with another title that OpenAlex keeps under the ID of a paper on this page: that paper retitled, or somebody else's work.",
     );
     expect(text).toContain(output.notice);
   });

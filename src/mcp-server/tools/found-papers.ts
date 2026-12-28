@@ -139,7 +139,7 @@ export function disclosePage(ctx: Context, page: PageDisclosure): void {
   }
   if (found.otherTitled > 0) {
     says.push(
-      `Left out ${count(found.otherTitled, 'record')} that OpenAlex keeps under the ID of a paper on this page with another title: that paper retitled, or somebody else's work.`,
+      `Left out ${count(found.otherTitled, 'record')} with another title that OpenAlex keeps under the ID of a paper on this page: that paper retitled, or somebody else's work.`,
     );
   }
   if (found.self > 0) {
