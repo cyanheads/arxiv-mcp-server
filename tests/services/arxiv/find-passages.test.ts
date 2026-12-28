@@ -357,14 +357,98 @@ describe('findPassages', () => {
       expect(findPassages(body, term, 0).total_matches).toBe(count);
     });
 
-    it.each(['\u226a', '\u226b', '\u221d', '\u22a5'])(
-      'keeps the slash on %s, which has no negated character of its own',
-      (relation) => {
-        const body = `a\u0338 ${relation} b`;
-        expect(findPassages(body, `a ${relation} b`, 0).total_matches).toBe(0);
-        expect(findPassages(body, body, 0).total_matches).toBe(1);
-      },
-    );
+    // Operands of a negated relation: arXiv 2612.38128v1 (PDF text) tests `Ob(q) ≠ ⊥`.
+    it.each<[body: string, term: string, count: number]>([
+      ['Ob(q)\u0338 = \u22a5', '\u2260 \u22a5', 1],
+      ['Ob(q)\u0338 = \u22a5', '= \u22a5', 0],
+      ['x \u2260 \u22a5', 'x =', 0],
+      ['x \u2260 \u22a5', 'x \u2260', 1],
+      ['x \u2260 \u22a5', 'x =\u0338 \u22a5', 1],
+      ['x =\u0338 \u22a5', 'x \u2260 \u22a5', 1],
+      ['T \u22ac \u22a5', 'T \u22ac', 1],
+      ['T \u22ac \u22a5', 'T \u22a2', 0],
+      ['T \u22a2\u0338 \u22a5', 'T \u22ac \u22a5', 1],
+      ['T \u22ac \u22a5', '\u22a5', 1],
+      ['T \u22ac \u2203x \u03c6', 'T \u22a2', 0],
+      ['T \u22ac \u2203x \u03c6', 'T \u22ac \u2203x', 1],
+      ['T\u0338 \u22a2 \u2203x \u03c6', 'T \u22ac \u2203x', 1],
+      ['a \u2260 |b|', 'a \u2260 |b|', 1],
+      ['a =\u0338 |b|', 'a \u2260 |b|', 1],
+      ['a =\u0338 |b|', '|b|', 1],
+      // A bar or ⊥ can end the left operand, and then the slash is the next relation's.
+      ['|x|\u0338 = 0', '|x| \u2260 0', 1],
+      ['|x|\u0338 = 0', '|x| = 0', 0],
+      ['W \u22a5\u0338 = 0', 'W \u22a5 \u2260 0', 1],
+      ['W \u22a5\u0338 = 0', 'W \u22a5 = 0', 0],
+      // Between two that can both be operands it stays on the first.
+      ['p \u2224 |G|', 'p \u2224 |G|', 1],
+      ['p \u2223\u0338 |G|', 'p \u2224 |G|', 1],
+      ['x \u22a5\u0338 |y|', '|y|', 1],
+      ['p |\u0338 |G|', '|G|', 1],
+      // Two in a row: the second slash is the next relation's, however the first is composed.
+      ['P\u0338 \u22e3 \u2291 Q', 'P \u22e3 \u22e2 Q', 1],
+      ['P\u0338 \u22e3 \u2291 Q', '\u22e3 \u2291 Q', 0],
+      ['P\u0338 \u2292\u0338 \u2291 Q', 'P \u22e3 \u22e2 Q', 1],
+      ['P \u22e3 \u22e2 Q', 'P\u0338 \u22e3 \u2291 Q', 1],
+      // A slashed letter is no reason to move the slash of the relation after it.
+      ['q\u0338 \u2260 \u22a5', 'q \u2260 \u22a5', 1],
+      ['q\u0338 \u2260 |k|', '\u2260 |k|', 1],
+    ])('keeps a negated relation whatever follows it in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    // PDF text of arXiv 2612.18887v1 sets ⊭ as a slash, a bar, and `=`.
+    it.each<[body: string, term: string, count: number]>([
+      ['iff [M\u0338 |= \u03c6', 'M |= \u03c6', 0],
+      ['iff [M\u0338 |= \u03c6', 'M\u0338 |= \u03c6', 1],
+      ['iff [M |= \u03c6', 'M |= \u03c6', 1],
+      ['p\u0338 | n', 'p | n', 0],
+      ['p\u0338 | n', 'p\u0338 | n', 1],
+      ['p\u0338 |n', 'p |n', 0],
+      ['iff [M\u0338 |= \u03c6', '\u0338|= \u03c6', 1],
+      ['the energy\u0338 ET | is', 'energy ET | is', 1],
+    ])('keeps the slash TeX sets before a plain bar in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    // A bar beside a slashed letter closes an operand. The spacing is that of PDF text pdfTeX's
+    // `$|\not p|$`, `$\langle k|\not p|q]$`, `$|\not\nabla\phi|^2$`, and `$|\not\!\!E_T|$` give.
+    it.each<[body: string, term: string, count: number]>([
+      ['if |\u0338 p| < m', 'if | p| < m', 1],
+      ['if |\u0338 p| < m', '|\u0338 p|', 1],
+      ['element \u27e8k|\u0338 p|q] vanishes', '\u27e8k|', 1],
+      ['element \u27e8k|\u0338 p|q] vanishes', 'p|q]', 1],
+      ['so |\u0338 \u2207\u03d5|2 decays', '| \u2207\u03d5|2', 1],
+      ['so |\u0338 ET | is large', '| ET |', 1],
+      ['\u27e8k|p\u0338|q]', '\u27e8k|p|q]', 1],
+      ['\u27e8k|p|q]', '\u27e8k|p\u0338|q]', 1],
+      ['\u27e8k|\u0338p|q]', '\u27e8k|p\u0338|q]', 1],
+      ['|p\u0338| < m', '|p| <', 1],
+      ['p |\u0338 n', 'p | n', 1],
+      ['|x|\u0338 = 0', '|x| = 0', 0],
+    ])('folds the slash of a letter between bars in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
+    it.each([
+      '\u226a',
+      '\u226b',
+      '\u221d',
+      '\u22a5',
+      '|',
+      '\u2aaf',
+      '\u2ab0',
+      '\u228f',
+      '\u2290',
+      '\u2a7d',
+      '\u2a7e',
+      '\u27c2',
+      '\u2aeb',
+    ])('keeps the slash on %s, which has no negated character of its own', (relation) => {
+      const body = `a\u0338 ${relation} b`;
+      expect(findPassages(body, `a ${relation} b`, 0).total_matches).toBe(0);
+      expect(findPassages(body, body, 0).total_matches).toBe(1);
+    });
 
     it.each(['\u2260', '=\u0338', '\u0338=', '/\u2208', 'D\u0338'])(
       'folds a lone %j to one character',
@@ -410,6 +494,8 @@ describe('findPassages scan cost', { timeout: 0 }, () => {
     ['a slash before a long gap', (n) => [`a\u0338${' '.repeat(n - 3)}=`, 'ab']],
     ['slashes that each look ahead', (n) => ['a\u0338  '.repeat(n / 4), 'ab']],
     ['negated relations that each look ahead', (n) => ['\u2260 \n\t'.repeat(n / 4), 'ab']],
+    ['slashed bars that each look ahead', (n) => ['|\u0338  '.repeat(n / 4), 'ab']],
+    ['a slashed bar before a long gap', (n) => [`|\u0338${' '.repeat(n - 3)}|`, 'ab']],
     [
       'repeated folded near-matches',
       (n) => ['a\u2013b\u00A0'.repeat(n / 4), `${'a-b '.repeat(Math.max(1, n / 16))}z`],

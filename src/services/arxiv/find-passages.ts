@@ -28,14 +28,16 @@ function isCombiningDiacritic(cp: number): boolean {
 /** U+0338, the combining slash that negates a relation: `≠` is `=` and this mark. */
 const NEGATION = '\u0338';
 
-/** Bars that open or close an operand (`∣G∣`, `∥x∥`) as well as relate two. */
-const BARS: ReadonlySet<string> = new Set('\u2223\u2225');
+/** Relations that also open or close an operand (`|G|`, `∣G∣`, `∥x∥`) or stand for one (`x ≠ ⊥`). */
+const OPERANDS: ReadonlySet<string> = new Set('|\u2223\u2225\u22A5');
 
 /**
- * Relations no composition reveals: `≪ ≫ ∝ ⊥`, which TeX negates and Unicode has
- * no negated character for, and `⫝`, whose `⫝̸` never recomposes.
+ * Relations no composition reveals: `≪ ≫ ∝ ⊥ | ⪯ ⪰ ⊏ ⊐ ⩽ ⩾ ⟂ ⫫`, which TeX negates
+ * and Unicode has no negated character for, and `⫝`, whose `⫝̸` never recomposes.
  */
-const UNCOMPOSED_RELATIONS: ReadonlySet<string> = new Set('\u226A\u226B\u221D\u22A5\u2ADD');
+const UNCOMPOSED_RELATIONS: ReadonlySet<string> = new Set(
+  '\u226A\u226B\u221D\u22A5|\u2AAF\u2AB0\u228F\u2290\u2A7D\u2A7E\u27C2\u2AEB\u2ADD',
+);
 
 /** Whether `key` is a relation a slash negates (`=` → `≠`, `∈` → `∉`), not a letter or sign it only crosses. */
 function isNegatable(key: string): boolean {
@@ -47,17 +49,26 @@ function isNegatable(key: string): boolean {
 /**
  * Whether the slash that ends just before `next` negates the character after it
  * rather than `base`, the one it follows. TeX overlays the slash ahead of the
- * relation, so PDF text reads `NP\u0338 = coNP`. A bar after a relation opens an
- * operand (`p ∤ ∣G∣`), so there the slash stays on the relation. A `<` that opens
- * an HTML tag is no relation.
+ * relation, so PDF text reads `NP\u0338 = coNP`. A slash on a relation stays there
+ * (`T ⊬ ∃x`), except on one that can end an operand (`|x|\u0338 = 0`) or one a slash
+ * already negates, and even those leave alone what opens the right operand
+ * (`p ∤ |G|`). A `|` right against a slashed character closes an operand
+ * (`⟨k|p\u0338|q]`): TeX puts a space between the slash of `\not|` and the bar. A `<`
+ * that opens an HTML tag is no relation.
  */
 function negatesNext(text: string, next: number, base: string): boolean {
+  const negated = base.endsWith(NEGATION);
+  const onRelation = isNegatable(negated ? base.slice(0, -1) : base);
+  if (onRelation && !negated && !OPERANDS.has(base)) return false;
+
   let at = next;
   while (at < text.length && /\s/.test(text[at] as string)) at++;
-  const relation = text[at];
+  // `P\u0338 ⋣ ⊑ Q` stacks two slashes: the first is ⋣'s, which hands its own on to ⊑.
+  const relation = text[at]?.normalize('NFD')[0];
   if (relation === undefined || !isNegatable(relation)) return false;
-  if (relation === '<' && /[a-z/!]/i.test(text[at + 1] ?? '')) return false;
-  return !(BARS.has(relation) && isNegatable(base));
+  if (text[at] === '<' && /[a-z/!]/i.test(text[at + 1] ?? '')) return false;
+  if (relation === '|' && at === next && base !== '') return false;
+  return !(onRelation && (OPERANDS.has(relation) || relation === '\u2203'));
 }
 
 /**
@@ -86,7 +97,7 @@ function caseKey(point: string): string {
  *   follows. `/` directly before `∈` is the same slash (TeX's `\notin`). A token
  *   negated from ahead starts at its slash.
  * - On anything else U+0338 folds like the other marks. It is a Feynman slash there,
- *   and PDF text sets the one of `\not{p}` on the word or sign before the `p`.
+ *   and PDF text sets the one of `\not{p}` on the word, sign, or `|` before the `p`.
  */
 function scanFolded(
   text: string,
@@ -114,7 +125,8 @@ function scanFolded(
   const negate = (at: number, next: number): void => {
     const base = hasPending && pendingKey !== ' ' ? pendingKey : '';
     if (negatesNext(text, next, base)) slashStart = at;
-    else if (!base.endsWith(NEGATION) && isNegatable(base)) pendingKey += NEGATION;
+    // One after a `|` is the letter's in `|\not p|`, which PDF text writes `|\u0338 p|`.
+    else if (base !== '|' && !base.endsWith(NEGATION) && isNegatable(base)) pendingKey += NEGATION;
   };
 
   for (let i = from; i < text.length; ) {
