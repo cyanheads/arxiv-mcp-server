@@ -309,6 +309,52 @@ describe('ArxivService.search — error paths', () => {
     }, 30_000);
   });
 
+  // HTTP 200 and an XML content type, and nothing in it to read as a feed.
+  describe('an answer with no readable feed (#171)', () => {
+    const UNREADABLE: [shape: string, body: string][] = [
+      ['a comment left open', '<feed><!-- </feed>'],
+      ['a CDATA section left open', '<feed><entry><title><![CDATA[Attention</feed>'],
+      ['a cut inside the XML declaration', '<?xml version="1.0" enc'],
+      ['a cut after the XML declaration', '<?xml version="1.0" encoding="UTF-8"?>'],
+      ['a cut inside the opening tag', '<?xml version="1.0" encoding="UTF-8"?>\n<fee'],
+      ['another document', '<html><body>Service temporarily unavailable</body></html>'],
+      ['an empty feed element', '<feed></feed>'],
+    ];
+
+    it.each(UNREADABLE)(
+      'is retried when it is %s',
+      async (_shape, body) => {
+        mockFetch
+          .mockResolvedValueOnce(atomResponse(body))
+          .mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+
+        const { papers } = await getArxivService().search('all:test', {}, createMockContext());
+        expect(papers).toHaveLength(1);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      },
+      30_000,
+    );
+
+    it.each(UNREADABLE)(
+      'fails an ID lookup as unavailable, in the server’s own words, when every attempt is %s',
+      async (_shape, body) => {
+        mockFetch.mockImplementation(async () => atomResponse(body));
+
+        const failure = await failureOf(
+          getArxivService().getPapers(['2401.12345'], createMockContext()),
+        );
+        expect(failure).toBeInstanceOf(McpError);
+        expect(failure).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.stringContaining('arXiv API answered with no readable Atom feed'),
+        });
+        expect(JSON.stringify(failure)).not.toMatch(/is not closed|Pi Tag|temporarily unavailable/);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      },
+      30_000,
+    );
+  });
+
   it('classifies a non-XML 5xx error page by its status, not its content-type (#30)', async () => {
     // A proxy's HTML 502 used to land in the content-type branch and surface as
     // a non-retryable serialization error. Status classification runs first now.

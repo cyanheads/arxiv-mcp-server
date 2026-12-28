@@ -142,7 +142,7 @@ const OutputSchema = partialResultSchema({
     .array(PublishedVersionSchema)
     .optional()
     .describe(
-      "Journal or conference version of each distinct paper looked up, from OpenAlex (openalex.org), in request order. Set only with include_published_version. no_published_version means OpenAlex knows of none, not that the paper is unpublished. arXiv's own doi and journal_ref stay in papers, and can name a different version. A paper arXiv does not have gets no entry, nor does one in not_found that OpenAlex has no record of. Absent when OpenAlex could not answer (see published_versions_failed) or no paper has an entry.",
+      "Journal or conference version of each distinct paper looked up, from OpenAlex (openalex.org), in request order. Set only with include_published_version. no_published_version means OpenAlex knows of none, not that the paper is unpublished. arXiv's own doi and journal_ref stay in papers, and can name a different version. A paper arXiv does not have gets no entry. A paper in not_found gets one when OpenAlex has a record of it, or when arXiv is known to have it: its reason is version_not_served or version_not_in_mirror, or version_history lists its versions. Absent when OpenAlex could not answer (see published_versions_failed) or no paper has an entry.",
     ),
   published_versions_failed: z
     .object({
@@ -236,7 +236,7 @@ export const arxivGetMetadata = tool('arxiv_get_metadata', {
       when: 'arXiv has throttled requests (HTTP 429 or "Rate exceeded." body).',
       retryable: true,
       recovery:
-        'Wait error.data.cooldownAppliedMs milliseconds before retrying, and lower concurrent arXiv calls.',
+        'Wait error.data.retryAfter seconds before retrying, and lower concurrent arXiv calls.',
       thrownBy: 'service',
     },
     {

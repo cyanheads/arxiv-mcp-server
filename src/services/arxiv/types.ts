@@ -187,9 +187,27 @@ const CitedByCountSchema = z
   .describe(
     "How many works cite this paper, on arXiv or not, by OpenAlex's count. Absent when OpenAlex gives none.",
   );
+const PulledSchema = z
+  .literal(true)
+  .optional()
+  .describe(
+    "Present and true when OpenAlex marks the work as pulled: withdrawn, retracted, or removed by its authors, its host, or its publisher. The mark is OpenAlex's, and the arXiv paper can still stand. Absence does not establish that it was not pulled.",
+  );
+const RetractedSchema = z
+  .literal(true)
+  .optional()
+  .describe(
+    'Present and true when OpenAlex marks the work as retracted. A retracted paper replaced by a corrected one is not marked pulled. Absence does not establish that it was not retracted.',
+  );
 
 /** A paper found through OpenAlex, its metadata arXiv's. See issue #163. */
 export const FoundPaperSchema = PaperMetadataSchema.extend({
+  openalex_title: z
+    .string()
+    .optional()
+    .describe(
+      "Title of the OpenAlex record this row came from, present when it differs from arXiv's in more than case, punctuation, accents, or HTML tags. The paper may only have been retitled or have a formula written another way, or OpenAlex may have put its ID on another work, and then what OpenAlex says of it (its place in this list, its citations) is about that work.",
+    ),
   shared_with: SharedWithSchema,
 }).describe('A matching paper with its arXiv metadata.');
 
@@ -205,7 +223,9 @@ export const FoundPaperMissSchema = z
     detail: z
       .string()
       .optional()
-      .describe('What went wrong, and whether the same call can serve the paper later.'),
+      .describe(
+        'What went wrong, any wait arXiv asked for, and which tool can look the paper up later.',
+      ),
     shared_with: SharedWithSchema,
   })
   .describe('A paper OpenAlex found whose arXiv metadata could not be returned.');
@@ -213,14 +233,18 @@ export const FoundPaperMissSchema = z
 /** {@link FoundPaperSchema} for a citation list, which OpenAlex counts citations for. See issue #164. */
 export const CitationSchema = FoundPaperSchema.extend({
   cited_by_count: CitedByCountSchema,
+  pulled: PulledSchema,
+  retracted: RetractedSchema,
 }).describe('A citing or cited paper with its arXiv metadata.');
 
 /** {@link FoundPaperMissSchema} for a citation list. */
 export const CitationMissSchema = FoundPaperMissSchema.extend({
   cited_by_count: CitedByCountSchema,
+  pulled: PulledSchema,
+  retracted: RetractedSchema,
 }).describe('A citing or cited paper whose arXiv metadata could not be returned.');
 
-/** A row of either list: only a request that asks OpenAlex for citation counts gets them. */
+/** A row of either list: only a request that asks OpenAlex for citation counts and marks gets them. */
 export type FoundPaper = z.infer<typeof CitationSchema>;
 
 /** A `not_found` entry of either list. */
@@ -548,9 +572,20 @@ export function formatPaper(p: PaperMetadata): string {
 /** What OpenAlex adds to a paper it found, one statement each. */
 function foundPaperNotes({
   cited_by_count,
+  openalex_title,
+  pulled,
+  retracted,
   shared_with,
-}: Pick<FoundPaper, 'cited_by_count' | 'shared_with'>): string[] {
+}: Pick<
+  FoundPaper,
+  'cited_by_count' | 'openalex_title' | 'pulled' | 'retracted' | 'shared_with'
+>): string[] {
   const notes: string[] = [];
+  if (openalex_title) {
+    notes.push(`Title in OpenAlex: ${markdown().inlineCode(openalex_title).build()}`);
+  }
+  if (pulled) notes.push('Pulled, according to OpenAlex (withdrawn, retracted, or removed)');
+  if (retracted) notes.push('Retracted, according to OpenAlex');
   if (cited_by_count !== undefined) notes.push(`Cited by (OpenAlex): ${cited_by_count}`);
   if (shared_with) {
     const ids = shared_with.map((id) => `arXiv:${escapeMarkdownInline(id)}`).join(', ');

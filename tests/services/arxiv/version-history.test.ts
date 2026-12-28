@@ -42,6 +42,8 @@ const DEFAULT_CONFIG = {
   mirrorFallbackLive: true,
   mirrorRecentDaysLive: 0,
   mirrorOaiBaseUrl: 'https://oaipmh.arxiv.org/oai',
+  apiAuthorization: undefined,
+  mirrorOaiAuthorization: undefined,
   acceptDoiAndAr5ivIds: true,
   clampLimits: true,
 };
@@ -475,6 +477,28 @@ describe('a GetRecord request and its record', () => {
 // ---------------------------------------------------------------------------
 
 describe('arxiv_get_metadata include_versions', () => {
+  it('sends each host the authorization its own base URL carried, and none without one', async () => {
+    serveArxiv();
+    const authorizations = async () => {
+      mockFetch.mockClear();
+      await lookUp({ paper_ids: ['2401.00001'], include_versions: true });
+      return mockFetch.mock.calls.map(([url, init]) => [
+        new URL(url).hostname,
+        new Headers(init?.headers).get('authorization'),
+      ]);
+    };
+    expect(await authorizations()).toEqual([
+      ['export.arxiv.org', null],
+      ['oaipmh.arxiv.org', null],
+    ]);
+    config.apiAuthorization = 'Basic YXBpOnA=';
+    config.mirrorOaiAuthorization = 'Basic b2FpOnA=';
+    expect(await authorizations()).toEqual([
+      ['export.arxiv.org', 'Basic YXBpOnA='],
+      ['oaipmh.arxiv.org', 'Basic b2FpOnA='],
+    ]);
+  });
+
   it('returns the dated versions of hep-th/9711200 with one GetRecord request, on both surfaces', async () => {
     serveArxiv();
     const { output, text } = await lookUp({

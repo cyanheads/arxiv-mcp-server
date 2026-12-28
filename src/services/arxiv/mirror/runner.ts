@@ -165,6 +165,7 @@ async function harvest(
   const existing = store.readHarvestState();
 
   const harvestOptions: HarvesterOptions = {
+    authorization: config.mirrorOaiAuthorization,
     baseUrl: config.mirrorOaiBaseUrl,
     requestDelayMs: config.mirrorOaiRequestDelayMs,
     requestTimeoutMs: config.apiTimeoutMs,

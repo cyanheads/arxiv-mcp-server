@@ -412,6 +412,13 @@ interface RawAtomEntry {
   updated?: string;
 }
 
+/** The OpenSearch totals are text, or an object holding it when they carry attributes (#154). */
+interface RawAtomFeed {
+  entry?: RawAtomEntry[];
+  'opensearch:startIndex'?: unknown;
+  'opensearch:totalResults'?: unknown;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -600,14 +607,17 @@ function isLiveOutage(err: unknown): err is McpError {
 }
 
 /**
- * Explain an ID whose live lookup failed: name the failure, say a later call may
- * serve it, and name the version the mirror holds when it holds the paper at
- * another one. `rows` is absent when no mirror was read. See issue #67.
+ * Explain an ID whose live lookup failed: name the failure, say what may serve it
+ * later, and name the version the mirror holds when it holds the paper at another
+ * one. `rows` is absent when no mirror was read. For a paper another source
+ * found, the call to repeat is `arxiv_get_metadata`: its own would search again.
+ * The failure names any wait, so this adds none. See issues #67, #172.
  */
 function describeLiveLookupFailure(
   id: string,
   rows: readonly PaperRow[] | undefined,
   err: McpError,
+  isFoundPaper: boolean,
 ): PaperLookupMiss {
   const stored =
     parseVersion(id) === undefined ? undefined : rows?.find((row) => row.id === stripVersion(id));
@@ -619,7 +629,9 @@ function describeLiveLookupFailure(
       rows
         ? `The local mirror cannot serve this ID, and the live arXiv lookup for it failed: ${failure}.`
         : `The arXiv lookup for this ID failed: ${failure}.`,
-      'The same call made again may serve it.',
+      isFoundPaper
+        ? 'arxiv_get_metadata can look it up again.'
+        : 'The same call made again may serve it.',
       stored &&
         `The mirror holds version ${stored.version}: request '${stored.id}v${stored.version}' to read that one now.`,
     ]
@@ -1302,7 +1314,7 @@ export class ArxivService {
    * {@link getPapers} for papers another source found (#163, #164). Neither an
    * arXiv outage nor a lookup it rejects costs the caller a hit: every ID left
    * unanswered, all of them included, is in `not_found` as `live_lookup_failed`.
-   * A cancelled call fails, and so does an answer that cannot be parsed.
+   * A cancelled call still fails.
    */
   async getFoundPapers(
     ids: string[],
@@ -1439,7 +1451,7 @@ export class ArxivService {
           liveFailure: err,
           result: {
             papers: [],
-            not_found: wanted.map((id) => describeLiveLookupFailure(id, rows, err)),
+            not_found: wanted.map((id) => describeLiveLookupFailure(id, rows, err, keepsEveryId)),
           },
         };
       }
@@ -1978,6 +1990,8 @@ export class ArxivService {
     const { accept, label } = service;
     return this.enqueueApiCall(callSignal(ctx, deadline), async () => {
       const config = getServerConfig();
+      const authorization =
+        service === ARXIV_OAI ? config.mirrorOaiAuthorization : config.apiAuthorization;
       const site = { label, timeoutMs: config.apiTimeoutMs, data: { url } };
 
       let response: Response;
@@ -1985,7 +1999,7 @@ export class ArxivService {
       try {
         response = await fetch(url, {
           signal: requestSignal(ctx, config.apiTimeoutMs, deadline),
-          headers: { 'user-agent': USER_AGENT, accept },
+          headers: { 'user-agent': USER_AGENT, accept, ...(authorization && { authorization }) },
         });
         // The request's timeout covers the body, which can stall after the headers.
         text = await response.text();
@@ -2070,34 +2084,32 @@ export class ArxivService {
 
   /**
    * The `rate_limited` error for a response in which arXiv throttles this
-   * server, once its cooldown is recorded for every queued call. The framework
-   * reads `Retry-After`, delta-seconds or an HTTP-date, into whole seconds;
-   * `retryAfter` is left off when arXiv sent none, or a value that is neither.
+   * server, once its cooldown is recorded for every queued call. It names one
+   * wait, as `retryAfter` in whole seconds: the longer of that cooldown, which
+   * holds the caller's next request anyway, and arXiv's own `Retry-After`, which
+   * can pass the cooldown's cap. The framework reads that header, delta-seconds
+   * or an HTTP-date; any other value counts as none. See issues #161, #169.
    */
   private async throttled(response: Response, data: Record<string, unknown>): Promise<McpError> {
     const { data: read } = await httpErrorFromResponse(response, { captureBody: false });
-    const retryAfter = typeof read?.retryAfter === 'number' ? read.retryAfter : undefined;
-    const cooldownAppliedMs = this.recordRateLimit((retryAfter ?? 0) * 1000);
-    return rateLimited(
-      `arXiv rate limit exceeded — server applied ${cooldownAppliedMs}ms cooldown; consider reducing concurrency before next call`,
-      {
-        ...data,
-        status: response.status,
-        ...(retryAfter !== undefined && { retryAfter }),
-        cooldownAppliedMs,
-        consecutiveRateLimits: this.consecutiveRateLimits,
-        reason: 'rate_limited',
-        retryable: true,
-      },
-    );
+    const asked = typeof read?.retryAfter === 'number' ? read.retryAfter : 0;
+    const retryAfter = Math.max(asked, this.recordRateLimit(asked * 1000) / 1000);
+    return rateLimited(`arXiv rate limit exceeded. Wait ${retryAfter} s before the next call.`, {
+      ...data,
+      status: response.status,
+      retryAfter,
+      consecutiveRateLimits: this.consecutiveRateLimits,
+      reason: 'rate_limited',
+      retryable: true,
+    });
   }
 
   /**
    * Record a rate-limit event and compute the cooldown to apply. Grows the
    * cooldown geometrically with `consecutiveRateLimits` (5s, 10s, 20s, 30s
    * capped) so a persistently-throttled session backs off increasingly. When
-   * arXiv sent a `Retry-After` header, the larger of (adaptive, header) wins
-   * so we never wait less than upstream asked for, up to the cap.
+   * arXiv sent a `Retry-After` header, the larger of (adaptive, header) wins,
+   * up to the cap, which keeps one long wait from holding every queued call.
    */
   private recordRateLimit(retryAfterMs: number): number {
     this.consecutiveRateLimits += 1;
@@ -2406,9 +2418,10 @@ export class ArxivService {
    * The papers and totals of an Atom response.
    *
    * @throws `ServiceUnavailable`, which `withRetry` replays, for a response cut
-   *   short: the parser closes what is left open, so a page would read as holding
-   *   fewer papers and an ID lookup as missing some. `parseOaiRoot` checks the
-   *   OAI-PMH responses the same way.
+   *   short, since the parser closes what is left open: a page would read as
+   *   holding fewer papers and an ID lookup as missing some. `parseOaiRoot` checks
+   *   the OAI-PMH responses the same way. Also for one with no readable feed,
+   *   whether the parser rejects it or finds no `<feed>` in it (#171).
    */
   private parseAtomFeed(xml: string): {
     totalResults: number;
@@ -2418,13 +2431,18 @@ export class ArxivService {
     if (xml.includes('<feed') && !xml.trimEnd().endsWith('</feed>')) {
       throw serviceUnavailable('arXiv API response was cut short');
     }
-    const parsed = this.parser.parse(xml);
-    const feed = parsed.feed;
-    if (!feed) throw serializationError('Invalid arXiv API response: missing feed element');
+    const unreadable = 'arXiv API answered with no readable Atom feed';
+    let feed: RawAtomFeed | '' | undefined;
+    try {
+      ({ feed } = this.parser.parse(xml));
+    } catch (err) {
+      throw serviceUnavailable(unreadable, undefined, { cause: err });
+    }
+    if (!feed) throw serviceUnavailable(unreadable);
 
     const totalResults = Number(unwrapXmlText(feed['opensearch:totalResults']) ?? 0);
     const startIndex = Number(unwrapXmlText(feed['opensearch:startIndex']) ?? 0);
-    const entries = (feed.entry ?? []).map((entry: RawAtomEntry) => this.parseEntry(entry));
+    const entries = (feed.entry ?? []).map((entry) => this.parseEntry(entry));
 
     // arXiv intermittently returns HTTP 200 with a valid Atom feed holding no
     // <entry> elements while totalResults > startIndex (#154). Treat it as a

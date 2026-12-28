@@ -26,6 +26,8 @@ const USER_AGENT = 'arxiv-mcp-server-mirror (+https://github.com/cyanheads/arxiv
 
 /** Configuration for the harvester. */
 export interface HarvesterOptions {
+  /** `Authorization` header for the endpoint, when its base URL carried a user name or password. */
+  authorization?: string | undefined;
   /** OAI base URL — defaults to `https://oaipmh.arxiv.org/oai`. */
   baseUrl: string;
   /** Minimum delay between OAI requests (ms). */
@@ -89,7 +91,7 @@ export function fetchListRecordsPage(
   const url = buildOaiUrl(options.baseUrl, params);
   return withRetry(
     async () => {
-      const xml = await fetchOai(url, options.requestTimeoutMs, ctx.signal);
+      const xml = await fetchOai(url, options, ctx.signal);
       return parseListRecords(xml);
     },
     { operation: 'arxivMirrorListRecords', signal: ctx.signal, ...PAGE_RETRY },
@@ -218,14 +220,22 @@ function buildOaiUrl(
   return `${baseUrl}?${sp.toString()}`;
 }
 
-async function fetchOai(url: string, timeoutMs: number, signal: AbortSignal): Promise<string> {
+async function fetchOai(
+  url: string,
+  { authorization, requestTimeoutMs: timeoutMs }: HarvesterOptions,
+  signal: AbortSignal,
+): Promise<string> {
   const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   let response: Response;
   try {
     response = await fetch(url, {
       signal: combined,
       redirect: 'follow',
-      headers: { 'user-agent': USER_AGENT, accept: 'application/xml, text/xml' },
+      headers: {
+        'user-agent': USER_AGENT,
+        accept: 'application/xml, text/xml',
+        ...(authorization && { authorization }),
+      },
     });
   } catch (err) {
     throw transportError(err, url, timeoutMs, signal);

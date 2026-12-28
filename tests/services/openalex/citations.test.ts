@@ -110,7 +110,12 @@ describe('findCitationRecord', () => {
       await find('2401.00001', [
         openAlexWork('2401.00001', { cited_by_count: 7, referenced_works_count: 0 }),
       ]),
-    ).toEqual({ workIds: 'W240100001', counts: { cited_by: 7, references: 0 }, leftOut: [] });
+    ).toEqual({
+      workIds: 'W240100001',
+      counts: { cited_by: 7, references: 0 },
+      leftOut: [],
+      title: 'OpenAlex title of 2401.00001',
+    });
     expect(sent()).toEqual(['arxiv:2401.00001']);
   });
 
@@ -119,7 +124,17 @@ describe('findCitationRecord', () => {
       workIds: 'W2953037471|W2900092951',
       counts: {},
       leftOut: [],
+      title: 'Non-Altering Time Scales for Aggregation of Dynamic Networks into Series of Graphs',
     });
+  });
+
+  it('gives a record’s title on one line, and none for a record without one', async () => {
+    const titled = await find('2401.00001', [
+      openAlexWork('2401.00001', { title: ' Two\n lines ' }),
+    ]);
+    expect(titled?.title).toBe('Two lines');
+    const untitled = await find('2401.00001', [openAlexWork('2401.00001', { title: null })]);
+    expect(untitled).not.toHaveProperty('title');
   });
 
   it('names the record it leaves out for its title', async () => {
@@ -176,6 +191,16 @@ describe('fetchCitations', () => {
     expect(sent()).toEqual([filter]);
     expect(new URL(mockFetch.mock.calls[0]?.[0] ?? '').searchParams.get('sort')).toBe(
       'cited_by_count:desc',
+    );
+  });
+
+  // OpenAlex leaves pulled works out of a list, and out of its count, unless asked for them.
+  it('asks for pulled works in the list and in its count, and for both marks (#167)', async () => {
+    await fetchThem('cited_by', 'W1|W2', {});
+    const requests = mockFetch.mock.calls.map(([request]) => new URL(request).searchParams);
+    expect(requests.map((query) => query.get('include_pulled'))).toEqual(['true', 'true']);
+    expect(requests[0]?.get('select')?.split(',')).toEqual(
+      expect.arrayContaining(['is_pulled', 'is_retracted']),
     );
   });
 

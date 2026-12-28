@@ -61,6 +61,8 @@ const WorkSchema = z.object({
   cited_by_count: field(z.int()),
   id: field(z.string()),
   ids: field(z.object({ arxiv: field(z.string()) })),
+  /** Withdrawn, retracted, or removed by its authors, its host, or its publisher; arXiv can still serve it. */
+  is_pulled: field(z.boolean()),
   is_retracted: field(z.boolean()),
   locations: field(z.array(LocationSchema.catch({}))),
   primary_location: field(LocationSchema),
@@ -86,6 +88,8 @@ export type WorksPage = z.infer<typeof WorksPageSchema>;
 /** The `/works` parameters a request sets; `corpus=all` is added to every one. */
 export interface WorksRequest {
   filter: string;
+  /** Keep pulled works in a list and in its count, which leave them out by default; a lookup by ID never does. */
+  include_pulled?: true;
   page?: number;
   per_page?: number;
   'search.exact'?: string;
@@ -172,6 +176,18 @@ export function oneLine(text: string | null | undefined): string | undefined {
   return text?.replace(/\s+/g, ' ').trim() || undefined;
 }
 
+/**
+ * A title as two records of one paper share it: letters and digits alone, with
+ * case, punctuation, accents, and markup off.
+ */
+export function foldTitle(title: string | null | undefined): string {
+  return (title ?? '')
+    .replace(/<\/?[a-z][^<>]*>/gi, '')
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
 /** The arXiv paper a DOI or URL links to, without a version, or `undefined` when it links to none. */
 export function linkedPaperId(link: string | null | undefined): string | undefined {
   const id = link ? normalizePaperId(link) : undefined;
@@ -205,7 +221,8 @@ async function requestWorks(
   ctx: Context,
   deadline: CallDeadline,
 ): Promise<WorksPage | FailedAttempt> {
-  const { apiTimeoutMs, openalexApiKey } = getServerConfig();
+  const { apiTimeoutMs, openalexApiKey, openalexAuthorization } = getServerConfig();
+  const authorization = openalexApiKey ? `Bearer ${openalexApiKey}` : openalexAuthorization;
   let response: Response;
   let body: string;
   try {
@@ -214,7 +231,7 @@ async function requestWorks(
       headers: {
         'user-agent': USER_AGENT,
         accept: 'application/json',
-        ...(openalexApiKey && { authorization: `Bearer ${openalexApiKey}` }),
+        ...(authorization && { authorization }),
       },
     });
     // The request's timeout covers the body, which can stall after the headers.
@@ -286,11 +303,13 @@ interface HttpRefusal {
  * The failure an HTTP error stands for, by its status and its body's `reason`:
  * OpenAlex says the wording of its messages can change. Its message on a 401 or a
  * 429 tells whoever reads it to register an API key, so only the one about a
- * refused search is passed on.
+ * refused search is passed on. A message names the wait OpenAlex asks for wherever
+ * waiting can help, since `published_versions_failed` carries the message alone.
  */
 function refusal(answer: HttpRefusal): FailedAttempt {
   const { hasKey, isSearch, message, reason, retryAfter, status } = answer;
   const data = { status, ...(retryAfter !== undefined && { retryAfter }) };
+  const wait = retryAfter ? ` and asks for a wait of ${describeSeconds(retryAfter)}` : '';
 
   if (status === 429 && reason === 'daily_budget') {
     const resets =
@@ -306,8 +325,6 @@ function refusal(answer: HttpRefusal): FailedAttempt {
     };
   }
   if (status === 429) {
-    const wait =
-      retryAfter === undefined ? '' : ` and asks for a wait of ${describeSeconds(retryAfter)}`;
     return {
       failure: rateLimited(`OpenAlex is limiting this server's requests${wait}`, {
         ...data,
@@ -340,16 +357,22 @@ function refusal(answer: HttpRefusal): FailedAttempt {
   if (status === 504 && reason === 'query_timeout') {
     return {
       failure: unavailable(
-        `OpenAlex ran out of time on a ${isSearch ? 'query' : 'request'} too broad for it`,
+        `OpenAlex ran out of time on a ${isSearch ? 'query' : 'request'} too broad for it${wait}`,
         data,
       ),
       replay: false,
     };
   }
   return status >= 500
-    ? { failure: unavailable(`OpenAlex is not answering (HTTP ${status})`, data), replay: true }
+    ? {
+        failure: unavailable(`OpenAlex is not answering (HTTP ${status})${wait}`, data),
+        replay: true,
+      }
     : {
-        failure: unavailable(`OpenAlex refused this server's request (HTTP ${status})`, data),
+        failure: unavailable(
+          `OpenAlex refused this server's request (HTTP ${status})${wait}`,
+          data,
+        ),
         replay: false,
       };
 }

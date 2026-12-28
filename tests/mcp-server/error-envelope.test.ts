@@ -132,7 +132,7 @@ describe('domain failure envelope', () => {
     const error = errorOf(result);
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
     expect((error.data as Record<string, unknown>).reason).toBe('rate_limited');
-    expect((error.data as Record<string, unknown>).cooldownAppliedMs).toEqual(expect.any(Number));
+    expect((error.data as Record<string, unknown>).retryAfter).toBe(5);
     // The contract advertises retryable: true; a service-layer factory throw has
     // to put it on the wire itself, since only ctx.fail injects it from errors[].
     expect((error.data as Record<string, unknown>).retryable).toBe(true);
@@ -141,11 +141,11 @@ describe('domain failure envelope', () => {
     // client never sees `data`.
     const text = textOf(result);
     expect(text).toContain('Recovery:');
-    expect(text).toContain('cooldownAppliedMs');
-    expect(text).toContain('(reason rate_limited · retryable)');
+    expect(text).toContain('error.data.retryAfter');
+    expect(text).toContain('(reason rate_limited · retryable · retry after 5 s)');
   });
 
-  it('names the Retry-After of an HTTP 429 in whole seconds on both surfaces (#161)', async () => {
+  it('names one wait for an HTTP 429 with a long Retry-After on both surfaces (#161, #169)', async () => {
     mockFetch.mockResolvedValue(
       new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': '60' } }),
     );
@@ -155,9 +155,13 @@ describe('domain failure envelope', () => {
     expect(result.isError).toBe(true);
     expect(errorOf(result)).toMatchObject({
       code: JsonRpcErrorCode.RateLimited,
-      data: { reason: 'rate_limited', status: 429, retryAfter: 60, cooldownAppliedMs: 30_000 },
+      data: { reason: 'rate_limited', status: 429, retryAfter: 60 },
     });
-    expect(textOf(result)).toContain('(reason rate_limited · retryable · retry after 60 s)');
+    const text = textOf(result);
+    expect(text).toContain('arXiv rate limit exceeded. Wait 60 s before the next call.');
+    expect(text).toContain('(reason rate_limited · retryable · retry after 60 s)');
+    // The server's own cooldown stops at 30 s: no surface names it beside arXiv's wait.
+    expect(`${text}${JSON.stringify(result.structuredContent)}`).not.toMatch(/30_?000|cooldown/);
   });
 
   it('carries access_denied and its recovery, never a query-syntax hint, on both surfaces for an HTTP 403 (#124)', async () => {

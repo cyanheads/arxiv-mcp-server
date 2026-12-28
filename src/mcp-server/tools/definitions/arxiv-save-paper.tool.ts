@@ -93,7 +93,7 @@ const savePaper = tool('arxiv_save_paper', {
       when: 'arXiv has throttled requests (HTTP 429 or "Rate exceeded." body).',
       retryable: true,
       recovery:
-        'Wait error.data.cooldownAppliedMs milliseconds before retrying, and lower concurrent arXiv calls.',
+        'Wait error.data.retryAfter seconds before retrying, and lower concurrent arXiv calls.',
       thrownBy: 'service',
     },
     {

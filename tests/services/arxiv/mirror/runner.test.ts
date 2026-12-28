@@ -37,6 +37,7 @@ const config = {
   apiTimeoutMs: 15_000,
   mirrorPath: '',
   mirrorOaiBaseUrl: 'https://oai.test/oai',
+  mirrorOaiAuthorization: undefined as string | undefined,
   mirrorOaiRequestDelayMs: 0,
 };
 
@@ -219,6 +220,24 @@ describe('runHarvest', () => {
       expect(requests).toHaveLength(1);
       expect(tokenOf(requests[0])).toBeNull();
       expect(fromOf(requests[0])).toBe('2026-06-03');
+    });
+
+    it('sends the authorization the endpoint’s base URL carried, and none without one', async () => {
+      const authorizations = async () => {
+        mockFetch.mockClear();
+        serve(listRecords([record('2606.00001', '2026-06-03')]));
+        await runHarvest(makeCtx(), { mode: 'refresh' });
+        return mockFetch.mock.calls.map(([, init]) =>
+          new Headers(init?.headers).get('authorization'),
+        );
+      };
+      expect(await authorizations()).toEqual([null]);
+      config.mirrorOaiAuthorization = 'Basic b3A6c2VjcmV0';
+      try {
+        expect(await authorizations()).toEqual(['Basic b3A6c2VjcmV0']);
+      } finally {
+        config.mirrorOaiAuthorization = undefined;
+      }
     });
 
     it('resumes a refresh that stopped before draining from its saved token (#50)', async () => {

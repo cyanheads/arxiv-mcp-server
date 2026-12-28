@@ -137,6 +137,11 @@ export function disclosePage(ctx: Context, page: PageDisclosure): void {
   if (found.repeated > 0) {
     says.push(`Left out ${count(found.repeated, 'repeat')} of a paper already on this page.`);
   }
+  if (found.otherTitled > 0) {
+    says.push(
+      `Left out ${count(found.otherTitled, 'record')} that OpenAlex keeps under the ID of a paper on this page with another title: that paper retitled, or somebody else's work.`,
+    );
+  }
   if (found.self > 0) {
     says.push(
       `Left out ${count(found.self, 'other work')} that OpenAlex lists under the ID of this paper.`,
@@ -149,14 +154,15 @@ export function disclosePage(ctx: Context, page: PageDisclosure): void {
   }
   if (found.not_found.some(({ reason }) => reason === 'live_lookup_failed')) {
     says.push(
-      'For the ones marked live_lookup_failed, pass their ids to arxiv_get_metadata in a minute: this call made again would spend OpenAlex budget.',
+      'For the ones marked live_lookup_failed, pass their ids to arxiv_get_metadata in a minute, or after the wait detail names: this call made again would spend OpenAlex budget.',
     );
   }
-  if (works.length === 0 && total > 0 && start >= total) {
-    says.push(`start ${start} is past the last of ${counted}; the last is at start=${total - 1}.`);
-  } else if (works.length === 0 && total > 0 && !totalIsLowerBound) {
+  // A total that is a floor settles neither: OpenAlex may hold more papers past it (#172).
+  if (works.length === 0 && total > 0 && !totalIsLowerBound) {
     says.push(
-      `OpenAlex counts ${counted} and sent none of them for this page. The same call made again may return them.`,
+      start >= total
+        ? `start ${start} is past the last of ${counted}; the last is at start=${total - 1}.`
+        : `OpenAlex counts ${counted} and sent none of them for this page. The same call made again may return them.`,
     );
   }
   if (isTruncated) {

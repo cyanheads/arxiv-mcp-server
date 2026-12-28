@@ -26,8 +26,25 @@ const FolderPath = z
   })
   .transform((path) => (path.startsWith('~/') ? join(homedir(), path.slice(2)) : path));
 
+/**
+ * A secret sent in an HTTP header, without the whitespace or line break it was
+ * pasted with. Any other character a header value cannot hold would fail every
+ * request as a connection problem, and that failure can quote the value, so it
+ * is refused here, where the error names the variable alone. See issue #170.
+ */
+const HeaderSecret = z
+  .string()
+  .trim()
+  .regex(/^[\t\x20-\x7e\x80-\xff]+$/, {
+    message:
+      'Must hold only characters an HTTP header can carry: no line break or other control character, and none past U+00FF',
+  });
+
+/** An upstream's base URL. Any host will do, `localhost` and a container's name included. */
+const BaseUrl = z.url({ protocol: /^https?$/, message: 'Must be an http:// or https:// URL' });
+
 const ServerConfigSchema = z.object({
-  apiBaseUrl: z.string().default('https://export.arxiv.org/api'),
+  apiBaseUrl: BaseUrl.default('https://export.arxiv.org/api'),
   requestDelayMs: z.coerce.number().default(3000),
   contentTimeoutMs: TimerMs.default(30000),
   apiTimeoutMs: TimerMs.default(15000),
@@ -45,8 +62,8 @@ const ServerConfigSchema = z.object({
   // OpenAlex, behind the full-text search, the citation lists, and published
   // versions. Works without a key, on a daily budget shared by everyone on the
   // address; a free key raises it (#163).
-  openalexApiKey: z.string().optional(),
-  openalexBaseUrl: z.string().default('https://api.openalex.org'),
+  openalexApiKey: HeaderSecret.optional(),
+  openalexBaseUrl: BaseUrl.default('https://api.openalex.org'),
 
   // OAI-PMH mirror (issue #12). All optional; mirror is disabled by default.
   mirrorEnabled: z.stringbool().default(false),
@@ -54,7 +71,7 @@ const ServerConfigSchema = z.object({
   mirrorRefreshCron: z.string().optional(),
   mirrorFallbackLive: z.stringbool().default(true),
   mirrorRecentDaysLive: z.coerce.number().min(0).default(2),
-  mirrorOaiBaseUrl: z.string().default('https://oaipmh.arxiv.org/oai'),
+  mirrorOaiBaseUrl: BaseUrl.default('https://oaipmh.arxiv.org/oai'),
   mirrorOaiRequestDelayMs: z.coerce.number().min(0).default(3000),
   // Wall-clock budget for one in-process refresh subprocess (ms). The child
   // stops starting pages once a worst-case page cycle no longer fits, exits
@@ -83,13 +100,40 @@ const ServerConfigSchema = z.object({
   acceptBlankSort: z.stringbool().default(true),
 });
 
-export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+/**
+ * The server's settings. Each base URL is without the user name and password it
+ * was given, which are the `Authorization` header beside it.
+ */
+export interface ServerConfig extends z.infer<typeof ServerConfigSchema> {
+  apiAuthorization?: string | undefined;
+  mirrorOaiAuthorization?: string | undefined;
+  openalexAuthorization?: string | undefined;
+}
+
+/**
+ * Splits a base URL from its user name and password. Request URLs go into error
+ * data, which reaches the client, and into logs, and Node's `fetch` refuses one
+ * that holds them.
+ */
+function splitCredentials(baseUrl: string): { authorization?: string; url: string } {
+  const { origin, password, pathname, search, username } = new URL(baseUrl);
+  if (username === '' && password === '') return { url: baseUrl };
+  // Both are ASCII here, their other characters percent-encoded; `btoa` takes bytes.
+  const bytes = `${username}:${password}`.replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  return {
+    authorization: `Basic ${btoa(bytes)}`,
+    url: `${origin}${pathname === '/' ? '' : pathname}${search}`,
+  };
+}
 
 let _config: ServerConfig | undefined;
 
 /** Lazy-parsed server config from env vars. */
 export function getServerConfig(): ServerConfig {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
+  if (_config) return _config;
+  const parsed = parseEnvConfig(ServerConfigSchema, {
     apiBaseUrl: 'ARXIV_API_BASE_URL',
     requestDelayMs: 'ARXIV_REQUEST_DELAY_MS',
     contentTimeoutMs: 'ARXIV_CONTENT_TIMEOUT_MS',
@@ -112,6 +156,18 @@ export function getServerConfig(): ServerConfig {
     optionalQuery: 'ARXIV_OPTIONAL_QUERY',
     acceptBlankSort: 'ARXIV_ACCEPT_BLANK_SORT',
   });
+  const api = splitCredentials(parsed.apiBaseUrl);
+  const mirrorOai = splitCredentials(parsed.mirrorOaiBaseUrl);
+  const openalex = splitCredentials(parsed.openalexBaseUrl);
+  _config = {
+    ...parsed,
+    apiAuthorization: api.authorization,
+    apiBaseUrl: api.url,
+    mirrorOaiAuthorization: mirrorOai.authorization,
+    mirrorOaiBaseUrl: mirrorOai.url,
+    openalexAuthorization: openalex.authorization,
+    openalexBaseUrl: openalex.url,
+  };
   return _config;
 }
 

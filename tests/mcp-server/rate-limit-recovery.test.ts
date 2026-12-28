@@ -3,8 +3,8 @@
  * — every `error.data.<field>` a recovery string tells the caller to read must
  * be present on the error the common throttle path actually emits. arXiv
  * answers a throttle with 200 + "Rate exceeded." far more often than with a 429,
- * and that response carries no `Retry-After` header to report, so a hint naming
- * `retryAfter` points at a key that is absent exactly when it is needed.
+ * and that response carries no `Retry-After` header, so `retryAfter` is the
+ * server's own cooldown there.
  * @module mcp-server/rate-limit-recovery.test
  */
 
@@ -74,9 +74,9 @@ describe('rate_limited recovery hints (#9)', () => {
     }
   });
 
-  it('emits cooldownAppliedMs but no retryAfter when arXiv sends no header', async () => {
+  it('emits the base cooldown as retryAfter when arXiv sends no header (#169)', async () => {
     const data = await softThrottleErrorData();
-    expect(data).toHaveProperty('cooldownAppliedMs');
-    expect(data).not.toHaveProperty('retryAfter');
+    expect(data.retryAfter).toBe(5);
+    expect(data).not.toHaveProperty('cooldownAppliedMs');
   });
 });

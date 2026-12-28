@@ -410,6 +410,14 @@ describe('arxiv_get_metadata with include_published_version', () => {
     });
   });
 
+  it('advertises which misses still get an entry (#172)', () => {
+    const { description } = arxivGetMetadata.output.shape.published_versions;
+    expect(description).not.toContain('nor does one in not_found that OpenAlex has no record of');
+    for (const said of ['version_not_served', 'version_not_in_mirror', 'version_history']) {
+      expect(description).toContain(said);
+    }
+  });
+
   it('advertises that no published version does not mean unpublished', () => {
     const entry = arxivGetMetadata.output.shape.published_versions;
     expect(arxivGetMetadata.input.shape.include_published_version.description).toContain(
@@ -465,6 +473,13 @@ describe('when OpenAlex or arXiv fails', () => {
       1,
     ],
     ['an outage', () => json({}, { status: 503 }), 'openalex_unavailable', 'HTTP 503', 2],
+    [
+      'an outage OpenAlex says the end of',
+      () => json({}, { status: 503, headers: { 'retry-after': '900' } }),
+      'openalex_unavailable',
+      'HTTP 503) and asks for a wait of 15 min',
+      1,
+    ],
     ['no answer', hang, 'openalex_unavailable', 'had not answered', 1],
   ])('returns the papers as they are on %s', async (_name, openalex, reason, detail, requests) => {
     serve({ openalex });

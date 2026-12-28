@@ -333,6 +333,41 @@ describe('arxiv_search_full_text — nothing, or not everything', () => {
     expect(empty.output.notice).not.toContain('No paper matches');
   });
 
+  it('calls no start past the end of a list OpenAlex did not finish counting (#172)', async () => {
+    serve((url) => openAlexPage(url, [], { count: 10, timed_out: true }));
+    const { output, text } = await search({ query: 'healpy', start: 50 });
+    expect(output).toMatchObject({ papers: [], totalFound: 10, totalFoundIsLowerBound: true });
+    expect(output.notice).toBe(
+      'OpenAlex ran out of time on this list, so papers may be missing from this page and from the total. The same call made again may finish.',
+    );
+    expect(text).toContain(output.notice);
+  });
+
+  it('shows the title of a record that is another work, on both surfaces (#168)', async () => {
+    const title = 'Deep Learning in *Medical* Image Analysis';
+    serve((url) => openAlexPage(url, [openAlexWork('1812.11560', { title })]));
+    const { output, text } = await search({ query: 'healpy' });
+    expect(output.papers[0]).toMatchObject({
+      title: 'arXiv title of 1812.11560',
+      openalex_title: title,
+    });
+    expect(readCommonMarkText(text)).toContain(`Title in OpenAlex: ⟨code_inline:${title}⟩`);
+  });
+
+  it('asks OpenAlex for nothing about pulled papers, which its search leaves out (#167)', async () => {
+    serve(listOf(1));
+    await search({ query: 'healpy' });
+    const { searchParams } = new URL(String(mockFetch.mock.calls[0]?.[0]));
+    expect(Object.fromEntries(searchParams)).toEqual({
+      filter: 'locations.source.id:S4306400194',
+      'search.exact': 'healpy',
+      select: 'id,title,ids,locations',
+      per_page: '10',
+      page: '1',
+      corpus: 'all',
+    });
+  });
+
   it('keeps every match on both surfaces when arXiv throttles', async () => {
     const title = 'Bounds on $f_{NL}$ *and* <b>`more`</b> \\alpha';
     serve(
@@ -347,7 +382,7 @@ describe('arxiv_search_full_text — nothing, or not everything', () => {
       { id: '2401.00002', reason: 'live_lookup_failed' },
     ]);
     expect(output.notice).toBe(
-      'No metadata came back for the 2 papers on this page; not_found lists each with its title and the reason. For the ones marked live_lookup_failed, pass their ids to arxiv_get_metadata in a minute: this call made again would spend OpenAlex budget.',
+      'No metadata came back for the 2 papers on this page; not_found lists each with its title and the reason. For the ones marked live_lookup_failed, pass their ids to arxiv_get_metadata in a minute, or after the wait detail names: this call made again would spend OpenAlex budget.',
     );
     for (const preset of COMMONMARK_PRESETS) {
       const read = readCommonMarkText(text, preset);

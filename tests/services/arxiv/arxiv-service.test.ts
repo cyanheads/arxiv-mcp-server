@@ -1698,22 +1698,32 @@ describe('ArxivService.search', () => {
 
   // The clock reads 2026-10-18T00:00:00Z, so each date below is 12 seconds ahead.
   it.each([
-    ['delta-seconds', '12', 12, 12_000],
-    ['an IMF-fixdate', 'Sun, 18 Oct 2026 00:00:12 GMT', 12, 12_000],
-    ['an rfc850-date', 'Sunday, 18-Oct-26 00:00:12 GMT', 12, 12_000],
-    ['an asctime-date, which is in GMT', 'Sun Oct 18 00:00:12 2026', 12, 12_000],
-    ['a date already past', 'Sun, 18 Oct 2026 00:00:00 GMT', 0, 5_000],
-    // Neither RFC 9110 form: no wait is reported, and the 5 s base cooldown applies.
-    ['a fraction', '12.5', undefined, 5_000],
-    ['an ISO 8601 date', '2026-10-18T00:00:12Z', undefined, 5_000],
-    ['words', 'soon', undefined, 5_000],
+    ['delta-seconds', '12', 12],
+    ['an IMF-fixdate', 'Sun, 18 Oct 2026 00:00:12 GMT', 12],
+    ['an rfc850-date', 'Sunday, 18-Oct-26 00:00:12 GMT', 12],
+    ['an asctime-date, which is in GMT', 'Sun Oct 18 00:00:12 2026', 12],
+    // Past the 30 s cap on the server's own cooldown, arXiv's wait is still the one named.
+    ['more than the cooldown cap', '60', 60],
+    ['a date past the cooldown cap', 'Sun, 18 Oct 2026 01:00:00 GMT', 3600],
+    // Shorter than the 5 s base cooldown, which holds the next call that long anyway.
+    ['less than the base cooldown', '1', 5],
+    ['zero', '0', 5],
+    ['a date already past', 'Sun, 18 Oct 2026 00:00:00 GMT', 5],
+    // Neither RFC 9110 form: arXiv named no wait, so the base cooldown is the one to name.
+    ['a fraction', '12.5', 5],
+    ['an ISO 8601 date', '2026-10-18T00:00:12Z', 5],
+    ['words', 'soon', 5],
+    ['nothing', undefined, 5],
   ])(
-    'reports a 429 Retry-After given as %s in whole seconds, and cools down for it (#161)',
-    async (_label, header, retryAfter, cooldownAppliedMs) => {
+    'names one wait for a 429 whose Retry-After is %s, in whole seconds (#161, #169)',
+    async (_label, header, retryAfter) => {
       vi.useFakeTimers({ now: Date.UTC(2026, 9, 18), toFake: ['Date'] });
       try {
         mockFetch.mockResolvedValueOnce(
-          new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': header } }),
+          new Response('Rate exceeded.', {
+            status: 429,
+            ...(header !== undefined && { headers: { 'retry-after': header } }),
+          }),
         );
         const failure = await getArxivService()
           .search('all:test', {}, createMockContext())
@@ -1721,11 +1731,11 @@ describe('ArxivService.search', () => {
 
         expect(failure).toMatchObject({
           code: JsonRpcErrorCode.RateLimited,
-          data: { reason: 'rate_limited', status: 429, cooldownAppliedMs },
+          message: `arXiv rate limit exceeded. Wait ${retryAfter} s before the next call.`,
+          data: { reason: 'rate_limited', status: 429, retryAfter },
         });
         const { data } = failure as { data: Record<string, unknown> };
-        expect(data.retryAfter).toBe(retryAfter);
-        expect(Object.hasOwn(data, 'retryAfter')).toBe(retryAfter !== undefined);
+        expect(data).not.toHaveProperty('cooldownAppliedMs');
       } finally {
         vi.useRealTimers();
       }
@@ -1775,9 +1785,31 @@ describe('ArxivService.search', () => {
     }
   });
 
+  it('holds queued calls 30 seconds at most, however long a wait arXiv names (#169)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mockFetch.mockResolvedValueOnce(
+        new Response('Rate exceeded.', { status: 429, headers: { 'retry-after': '600' } }),
+      );
+      mockFetch.mockResolvedValueOnce(atomResponse(ATOM_SINGLE));
+
+      const service = getArxivService();
+      const throttled = service.search('first', {}, createMockContext());
+      const queued = service.search('second', {}, createMockContext());
+
+      await expect(throttled).rejects.toMatchObject({ data: { retryAfter: 600 } });
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect((await queued).papers).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('grows cooldown geometrically on consecutive rate-limit hits (issue #9)', async () => {
     // First hit: 5s, second: 10s, third: 20s, fourth: 30s (capped). The error
-    // data surfaces cooldownAppliedMs and consecutiveRateLimits so callers can
+    // data surfaces the wait and consecutiveRateLimits so callers can
     // self-throttle.
     const rateLimited200 = (): Response =>
       new Response('Rate exceeded.', {
@@ -1794,16 +1826,16 @@ describe('ArxivService.search', () => {
     try {
       const service = getArxivService();
       const expected = [
-        { cooldownAppliedMs: 5_000, consecutiveRateLimits: 1, advance: 5_100 },
-        { cooldownAppliedMs: 10_000, consecutiveRateLimits: 2, advance: 10_100 },
-        { cooldownAppliedMs: 20_000, consecutiveRateLimits: 3, advance: 20_100 },
-        { cooldownAppliedMs: 30_000, consecutiveRateLimits: 4, advance: 0 },
+        { retryAfter: 5, consecutiveRateLimits: 1, advance: 5_100 },
+        { retryAfter: 10, consecutiveRateLimits: 2, advance: 10_100 },
+        { retryAfter: 20, consecutiveRateLimits: 3, advance: 20_100 },
+        { retryAfter: 30, consecutiveRateLimits: 4, advance: 0 },
       ];
-      for (const { cooldownAppliedMs, consecutiveRateLimits, advance } of expected) {
+      for (const { retryAfter, consecutiveRateLimits, advance } of expected) {
         const p = service.search('t', {}, createMockContext());
         await expect(p).rejects.toMatchObject({
           code: JsonRpcErrorCode.RateLimited,
-          data: { cooldownAppliedMs, consecutiveRateLimits },
+          data: { retryAfter, consecutiveRateLimits },
         });
         if (advance > 0) await vi.advanceTimersByTimeAsync(advance);
       }
@@ -1832,13 +1864,13 @@ describe('ArxivService.search', () => {
 
       const p1 = service.search('t', {}, createMockContext());
       await expect(p1).rejects.toMatchObject({
-        data: { cooldownAppliedMs: 5_000, consecutiveRateLimits: 1 },
+        data: { retryAfter: 5, consecutiveRateLimits: 1 },
       });
       await vi.advanceTimersByTimeAsync(5_100);
 
       const p2 = service.search('t', {}, createMockContext());
       await expect(p2).rejects.toMatchObject({
-        data: { cooldownAppliedMs: 10_000, consecutiveRateLimits: 2 },
+        data: { retryAfter: 10, consecutiveRateLimits: 2 },
       });
       await vi.advanceTimersByTimeAsync(10_100);
 
@@ -1848,7 +1880,7 @@ describe('ArxivService.search', () => {
       // Next rate-limit starts fresh at the 5s base
       const p4 = service.search('t', {}, createMockContext());
       await expect(p4).rejects.toMatchObject({
-        data: { cooldownAppliedMs: 5_000, consecutiveRateLimits: 1 },
+        data: { retryAfter: 5, consecutiveRateLimits: 1 },
       });
     } finally {
       vi.useRealTimers();
@@ -1864,7 +1896,7 @@ describe('ArxivService.search', () => {
     const expectedKeys = new Set([
       'url',
       'status',
-      'cooldownAppliedMs',
+      'retryAfter',
       'consecutiveRateLimits',
       'reason',
     ]);
@@ -1900,7 +1932,7 @@ describe('ArxivService.search', () => {
         status: 429,
         headers: {
           'content-type': 'application/atom+xml; charset=UTF-8',
-          'retry-after': '4',
+          'retry-after': '8',
         },
       }),
     );
@@ -1915,10 +1947,10 @@ describe('ArxivService.search', () => {
     }
     expect(data429).not.toHaveProperty('body');
     expect(data429.status).toBe(429);
-    expect(data429.retryAfter).toBe(4);
+    expect(data429.retryAfter).toBe(8);
   });
 
-  it('rate-limit message names the applied cooldown in ms (issue #9)', async () => {
+  it('rate-limit message names the wait when arXiv sends none (issue #9)', async () => {
     mockFetch.mockResolvedValueOnce(
       new Response('Rate exceeded.', {
         status: 200,
@@ -1927,7 +1959,7 @@ describe('ArxivService.search', () => {
     );
     const service = getArxivService();
     await expect(service.search('t', {}, createMockContext())).rejects.toThrow(
-      /arXiv rate limit exceeded — server applied 5000ms cooldown/,
+      'arXiv rate limit exceeded. Wait 5 s before the next call.',
     );
   });
 
@@ -2756,7 +2788,7 @@ describe('ArxivService.savePaper', () => {
       return answers[requestedAt.length - 1] as Response;
     });
 
-    expect(await save()).toMatchObject({ data: { cooldownAppliedMs: 12_000 } });
+    expect(await save()).toMatchObject({ data: { retryAfter: 12 } });
     expect(await save()).toMatchObject({ filename: '2401.12345v1.pdf' });
 
     expect(hosts()).toEqual(['export.arxiv.org', 'arxiv.org', 'export.arxiv.org', 'arxiv.org']);
@@ -3218,7 +3250,6 @@ describe('ArxivService.readContent', () => {
       data: {
         reason: 'rate_limited',
         retryAfter: 12,
-        cooldownAppliedMs: 12_000,
         consecutiveRateLimits: 1,
         url: 'http://arxiv.org/pdf/2401.12345v1',
       },
@@ -4287,7 +4318,7 @@ describe('ArxivService.readContent', () => {
         ),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.RateLimited,
-        data: { reason: 'rate_limited', cooldownAppliedMs: 8000 },
+        data: { reason: 'rate_limited', retryAfter: 8 },
       });
       expect(requested).toEqual([
         'https://arxiv.org/html/2411.15218v2',

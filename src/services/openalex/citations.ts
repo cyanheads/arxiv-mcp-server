@@ -12,6 +12,7 @@ import {
   ARXIV_SOURCE_ID,
   arxivIdsOf,
   fetchWorks,
+  foldTitle,
   linkedPaperId,
   type OpenAlexWork,
   oneLine,
@@ -33,17 +34,13 @@ export interface CitationRecord {
   counts: Record<CitationDirection, number | null | undefined>;
   /** Titles of the records OpenAlex also gives the paper's ID, left out by {@link recordsOf}. */
   leftOut: string[];
+  /**
+   * Its title in OpenAlex. OpenAlex can hold a paper's ID on another work alone
+   * (1403.8001), and the lists are then that work's, so a caller has to see it.
+   */
+  title?: string;
   /** Its work IDs, joined as a filter takes them (`W1|W2`). */
   workIds: string;
-}
-
-/** A title as two records of one paper share it: letters and digits, accents and markup off. */
-function foldTitle(title: string | null | undefined): string {
-  return (title ?? '')
-    .replace(/<\/?[a-z][^<>]*>/gi, '')
-    .normalize('NFKD')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
 /**
@@ -109,7 +106,9 @@ export async function findCitationRecord(
   }
   // Two records of a paper share most of its references, so the sum of their counts is no count.
   const { cited_by_count, referenced_works_count } = records.length === 1 ? record.work : {};
+  const title = oneLine(record.work.title);
   return {
+    ...(title && { title }),
     workIds: records.map(({ workId }) => workId).join('|'),
     counts: { cited_by: cited_by_count, references: referenced_works_count },
     leftOut: results
@@ -126,7 +125,8 @@ export interface CitationWindow extends WorksWindow {
 
 /**
  * Read up to `count` arXiv papers in `direction` from `record`, most cited
- * first, from offset `start`.
+ * first, from offset `start`. Pulled and retracted papers are among them, as they
+ * are among the record's own counts (#167).
  *
  * @throws what `fetchWorks` throws.
  */
@@ -142,15 +142,16 @@ export async function fetchCitations(
     fetchWorksWindow(
       {
         filter: `${filter},locations.source.id:${ARXIV_SOURCE_ID}`,
+        include_pulled: true,
         sort: 'cited_by_count:desc',
-        select: 'id,title,cited_by_count,ids,locations',
+        select: 'id,title,cited_by_count,ids,is_pulled,is_retracted,locations',
       },
       stretch,
       ctx,
       deadline,
     ),
     record.counts[direction] ??
-      fetchWorks({ filter, select: 'id', per_page: 1 }, ctx, deadline).then(
+      fetchWorks({ filter, include_pulled: true, select: 'id', per_page: 1 }, ctx, deadline).then(
         ({ meta }) => meta.count,
       ),
   ]);

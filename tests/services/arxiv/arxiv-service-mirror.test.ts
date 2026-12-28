@@ -6447,6 +6447,31 @@ describe('ArxivService — mirror integration', () => {
       expect(textOf(result)).toContain('live_lookup_failed');
     }, 30_000);
 
+    it.each(['<feed><!-- </feed>', '<?xml version="1.0" encoding="UTF-8"?>'])(
+      'preserves mirror papers when the live answer for the rest is only %s (#171)',
+      async (body) => {
+        mockFetch.mockImplementation(async () => atomResponse(body));
+        initArxivService();
+
+        const result = await runToolContract(arxivGetMetadata, {
+          paper_ids: ['2401.10001', '2402.99999'],
+        });
+
+        expect(result.isError, JSON.stringify(result)).not.toBe(true);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        const output = arxivGetMetadata.output.parse(result.structuredContent);
+        expect(output.papers.map((p) => p.id)).toEqual(['2401.10001v1']);
+        expect(output.not_found).toEqual([
+          {
+            id: '2402.99999',
+            reason: 'live_lookup_failed',
+            detail: expect.stringContaining('arXiv API answered with no readable Atom feed'),
+          },
+        ]);
+      },
+      30_000,
+    );
+
     it('fails ServiceUnavailable before OAI calls when 0 mirror hits and include_versions: true', async () => {
       mockFetch.mockResolvedValueOnce(emptyPage(1, 0)).mockResolvedValueOnce(emptyPage(1, 0));
       initArxivService();

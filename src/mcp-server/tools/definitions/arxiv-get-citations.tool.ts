@@ -50,10 +50,9 @@ function emptyListNotice(
   if (total > 0 || totalIsLowerBound) return;
   if (totalWorks > 0) {
     const kind = direction === 'cited_by' ? 'citing' : 'cited';
-    // Its counts take in withdrawn and retracted works, arXiv's too, and its lists leave them out.
     return totalWorks === 1
-      ? `OpenAlex records 1 ${kind} work and lists no arXiv paper for it. It is not on arXiv, or was withdrawn or retracted, and OpenAlex lists neither.`
-      : `OpenAlex records ${totalWorks} ${kind} works and lists no arXiv paper for any of them. Each is not on arXiv, or was withdrawn or retracted, and OpenAlex lists neither.`;
+      ? `OpenAlex records 1 ${kind} work and does not list it as on arXiv.`
+      : `OpenAlex records ${totalWorks} ${kind} works and lists none of them as on arXiv.`;
   }
   return direction === 'cited_by'
     ? 'OpenAlex records no citations of this paper. It misses some, so the paper may still have been cited.'
@@ -62,7 +61,7 @@ function emptyListNotice(
 
 export const arxivGetCitations = tool('arxiv_get_citations', {
   description:
-    'List the arXiv papers that cite an arXiv paper, or that it cites, most cited first, from OpenAlex. Use it to see what built on a paper or to follow its references. Works with no arXiv version, and withdrawn or retracted ones, are counted in totalWorks and not listed. Returns the same metadata as arxiv_search_papers, plus how often each paper is cited.',
+    'List the arXiv papers that cite an arXiv paper, or that it cites, most cited first, from OpenAlex. Use it to see what built on a paper or to follow its references. Works with no arXiv version are counted in totalWorks and not listed. Returns the same metadata as arxiv_search_papers, plus how often each paper is cited and whether OpenAlex marks it as pulled (withdrawn, retracted, or removed) or retracted.',
   annotations: { readOnlyHint: true },
 
   errors: [
@@ -162,12 +161,19 @@ export const arxivGetCitations = tool('arxiv_get_citations', {
       .describe(
         'Every citing or cited work OpenAlex records, on arXiv or not, so usually more than totalFound.',
       ),
+    openalexTitle: z
+      .string()
+      .optional()
+      .describe(
+        "Title of the OpenAlex record this list is about. Compare it with the paper's: OpenAlex can hold an arXiv ID on another work, and the list is then that work's. A retitled paper can differ too. Absent when OpenAlex has no title for it.",
+      ),
     ...pageEnrichment,
   },
 
   enrichmentTrailer: {
     totalFound: { label: 'Total Found' },
     totalWorks: { label: 'Total Works' },
+    openalexTitle: { label: 'OpenAlex Record' },
     ...pageEnrichmentTrailer,
   },
 
@@ -213,7 +219,11 @@ export const arxivGetCitations = tool('arxiv_get_citations', {
       papers: found.papers.length,
     });
 
-    ctx.enrich({ totalFound: window.total, totalWorks: window.totalWorks });
+    ctx.enrich({
+      totalFound: window.total,
+      totalWorks: window.totalWorks,
+      openalexTitle: record.title,
+    });
     const emptyNotice = emptyListNotice(direction, window);
     disclosePage(ctx, {
       window,

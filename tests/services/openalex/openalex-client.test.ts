@@ -31,6 +31,7 @@ beforeEach(() => {
   Object.assign(config, {
     apiTimeoutMs: 15_000,
     openalexApiKey: undefined,
+    openalexAuthorization: undefined,
     openalexBaseUrl: 'https://api.openalex.org',
   });
   mockFetch.mockReset();
@@ -144,6 +145,19 @@ describe('the request', () => {
     expect(mockFetch.mock.calls[0]?.[0]).toBe(
       'https://api.openalex.org/works?filter=locations.source.id%3AS4306400194&search.exact=a%EF%BF%BDb&select=id%2Ctitle&per_page=25&corpus=all',
     );
+  });
+
+  it('sends the authorization its base URL carried, which a key replaces', async () => {
+    mockFetch.mockImplementation(async () => json(PAGE));
+    const sent = async () => {
+      await fetchWorks(SEARCH, createMockContext(), openDeadline());
+      return new Headers(mockFetch.mock.calls.at(-1)?.[1]?.headers).get('authorization');
+    };
+    expect(await sent()).toBeNull();
+    config.openalexAuthorization = 'Basic b3A6c2VjcmV0';
+    expect(await sent()).toBe('Basic b3A6c2VjcmV0');
+    config.openalexApiKey = 'k-123456';
+    expect(await sent()).toBe('Bearer k-123456');
   });
 
   it('sends a key as a bearer header and nowhere else', async () => {
@@ -351,6 +365,38 @@ describe('failures', () => {
     expect(down.data).toEqual({ reason: 'openalex_unavailable', status: 503 });
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
+
+  it.each<[name: string, status: number, body: object, message: string]>([
+    ['an outage', 503, {}, 'OpenAlex is not answering (HTTP 503)'],
+    ['a server error', 500, {}, 'OpenAlex is not answering (HTTP 500)'],
+    [
+      'a query too broad',
+      504,
+      { reason: 'query_timeout' },
+      'OpenAlex ran out of time on a query too broad for it',
+    ],
+    ['a refusal', 403, {}, "OpenAlex refused this server's request (HTTP 403)"],
+    ['a rate limit', 429, {}, "OpenAlex is limiting this server's requests"],
+  ])(
+    'says how long OpenAlex asks to wait after %s (#172)',
+    async (_name, status, body, message) => {
+      const answered = (header?: string) => {
+        mockFetch.mockImplementation(async () =>
+          json(body, { status, ...(header && { headers: { 'retry-after': header } }) }),
+        );
+        return failureOf(SEARCH);
+      };
+      const waiting = await answered('900');
+      expect(waiting.message).toBe(`${message} and asks for a wait of 15 min`);
+      expect(waiting.data?.retryAfter).toBe(900);
+      // None named, or one already over: nothing to say.
+      for (const header of [undefined, '0']) {
+        const { message: said } = await answered(header);
+        expect(said).toContain(message);
+        expect(said).not.toContain('wait');
+      }
+    },
+  );
 
   it('ends as cancelled when the caller leaves while a failed answer is read', async () => {
     const caller = new AbortController();

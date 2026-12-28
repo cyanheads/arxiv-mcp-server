@@ -135,6 +135,113 @@ describe('lookUpFoundPapers — which papers', () => {
     expect(value.repeated).toBe(1);
   });
 
+  it('takes everything it says of a paper from one of its two records', async () => {
+    const { value } = await lookUp([
+      work('2401.00001', { title: null }),
+      work('2401.00001', { title: 'Another work', cited_by_count: 3, is_pulled: true }),
+    ]);
+    expect(value).toMatchObject({ otherTitled: 1, repeated: 0 });
+    for (const key of ['cited_by_count', 'openalex_title', 'pulled']) {
+      expect(value.papers[0]).not.toHaveProperty(key);
+    }
+  });
+
+  // OpenAlex holds 1812.11560 on the proceedings it appeared in, cited 252 times, and on its own
+  // record, cited once, and gives both the same ten references: a list of one of those holds both.
+  const PROCEEDINGS = work('1812.11560', {
+    title: 'Deep Learning in Medical Image Analysis: 4th International Workshop, Proceedings',
+    cited_by_count: 252,
+    is_retracted: true,
+    locations: [
+      { doi: 'https://doi.org/10.1007/978-3-030-00889-5' },
+      {
+        landing_page_url: 'http://arxiv.org/abs/1812.11560',
+        source: { id: 'https://openalex.org/S4306400194' },
+      },
+      {
+        landing_page_url: 'http://arxiv.org/abs/1812.99999',
+        source: { id: 'https://openalex.org/S4306400194' },
+      },
+    ],
+  });
+
+  it('takes a paper from its own record, in that one’s place, not from another work under its ID', async () => {
+    const own = work('1812.11560', { title: 'arXiv title of 1812.11560', cited_by_count: 1 });
+    for (const absent of [[], ['1812.11560']]) {
+      mockFetch.mockImplementation(async (request) => arxivIdList(new URL(request), absent));
+      const { value } = await lookUp([PROCEEDINGS, work('2401.00002', { cited_by_count: 9 }), own]);
+      const rows = [...value.papers, ...value.not_found];
+      expect(rows.map(({ id, cited_by_count }) => [id.replace('v2', ''), cited_by_count])).toEqual([
+        ['2401.00002', 9],
+        ['1812.11560', 1],
+      ]);
+      for (const key of ['openalex_title', 'retracted', 'shared_with']) {
+        expect(rows[1]).not.toHaveProperty(key);
+      }
+      expect(value).toMatchObject({ otherTitled: 1, repeated: 0 });
+    }
+  });
+
+  it('takes a paper from the first of two records with its title, whichever holds the arXiv DOI', async () => {
+    const published = { doi: 'https://doi.org/10.1016/j.comnet.2018.11.006' };
+    const { value } = await lookUp([
+      work('1805.06188', { cited_by_count: 18, title: 'Time scales', locations: [published] }),
+      work('1805.06188', { cited_by_count: 1, title: 'Time Scales.' }),
+    ]);
+    expect(value.papers).toMatchObject([{ id: '1805.06188v2', cited_by_count: 18 }]);
+    expect(value).toMatchObject({ otherTitled: 0, repeated: 1 });
+  });
+
+  it.each<[what: string, title: string | null, shown: string | undefined]>([
+    [
+      'another title',
+      'Deep Learning\n in Medical <i>Images</i>',
+      'Deep Learning in Medical <i>Images</i>',
+    ],
+    [
+      'case, punctuation, accents, and markup',
+      '<b>ARXIV</b> t\u00eftle: of 2401-00001!',
+      undefined,
+    ],
+    ['no title', null, undefined],
+    ['a blank title', '  ', undefined],
+  ])(
+    'names the title of the record a row came from past %s (#168)',
+    async (_what, title, shown) => {
+      const { value } = await lookUp([work('2401.00001', { title })]);
+      expect(value.papers[0]?.title).toBe('arXiv title of 2401.00001');
+      expect(value.papers[0]?.openalex_title).toBe(shown);
+      expect(Object.hasOwn(value.papers[0] ?? {}, 'openalex_title')).toBe(shown !== undefined);
+    },
+  );
+
+  it('marks a paper OpenAlex calls pulled or retracted, found or missed, and no other (#167)', async () => {
+    mockFetch.mockImplementation(async (request) =>
+      arxivIdList(new URL(request), ['2401.00004', '2401.00005']),
+    );
+    const { value } = await lookUp([
+      work('2401.00001', { is_pulled: true, is_retracted: false }),
+      work('2401.00002', { is_pulled: false, is_retracted: true }),
+      work('2401.00003', { is_pulled: false, is_retracted: null }),
+      work('2401.00004', { is_pulled: true, is_retracted: true }),
+      work('2401.00005'),
+    ]);
+    const marks = [...value.papers, ...value.not_found].map(({ id, pulled, retracted }) => [
+      id,
+      ...(pulled ? ['pulled'] : []),
+      ...(retracted ? ['retracted'] : []),
+    ]);
+    expect(marks).toEqual([
+      ['2401.00001v2', 'pulled'],
+      ['2401.00002v2', 'retracted'],
+      ['2401.00003v2'],
+      ['2401.00004', 'pulled', 'retracted'],
+      ['2401.00005'],
+    ]);
+    expect(value.papers[2]).not.toHaveProperty('pulled');
+    expect(value.not_found[1]).not.toHaveProperty('retracted');
+  });
+
   it('counts a work with no readable arXiv ID and asks arXiv only for the rest', async () => {
     const { value } = await lookUp([{}, work('2401.00001'), { title: 'No ID', ids: null }]);
     expect(value.unidentified).toBe(2);
@@ -145,6 +252,7 @@ describe('lookUpFoundPapers — which papers', () => {
     expect((await lookUp([])).value).toEqual({
       papers: [],
       not_found: [],
+      otherTitled: 0,
       repeated: 0,
       self: 0,
       unidentified: 0,
@@ -199,6 +307,13 @@ const OUTAGES: [name: string, answer: (init?: RequestInit) => Promise<Response>,
       async () => new Response('<html></html>', { headers: { 'content-type': 'text/html' } }),
       'arXiv API returned unexpected content-type: text/html',
     ],
+    ...['<feed><!-- </feed>', '<?xml version="1.0" enc', '<?xml version="1.0"?>'].map(
+      (body): [string, () => Promise<Response>, string] => [
+        `an answer that is only ${body}`,
+        async () => new Response(body, { headers: { 'content-type': 'application/atom+xml' } }),
+        'arXiv API answered with no readable Atom feed',
+      ],
+    ),
     ['HTTP 400', async () => http(400), 'arXiv API returned HTTP 400'],
     ['HTTP 404', async () => http(404), 'arXiv API returned HTTP 404'],
   ];
@@ -229,7 +344,9 @@ describe('lookUpFoundPapers — arXiv fails', () => {
         })),
       );
       for (const miss of value.not_found) {
-        expect(miss.detail).toContain('same call made again may serve it');
+        // The list's own call would ask OpenAlex again, so the lookup alone is what to repeat (#172).
+        expect(miss.detail).toContain('arxiv_get_metadata can look it up again.');
+        expect(miss.detail).not.toContain('same call');
         expect(miss.detail?.includes('local mirror')).toBe(held !== undefined);
       }
       expect(elapsedMs).toBeLessThan(20_000);
@@ -246,7 +363,7 @@ describe('lookUpFoundPapers — arXiv fails', () => {
       HITS.map((id) => [id, 'live_lookup_failed']),
     );
     expect(value.not_found[0]?.detail).toBe(
-      'The arXiv lookup for this ID failed: Test call timed out after 50000ms; its arXiv API lookup had not finished. The same call made again may serve it.',
+      'The arXiv lookup for this ID failed: Test call timed out after 50000ms; its arXiv API lookup had not finished. arxiv_get_metadata can look it up again.',
     );
     expect(elapsedMs).toBeLessThan(55_000);
     await Promise.all(others);

@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -76,7 +77,15 @@ afterEach(() => {
 interface Output {
   not_found?: Record<string, unknown>[];
   notice?: string;
-  papers: { cited_by_count?: number; id: string; shared_with?: string[] }[];
+  openalexTitle?: string;
+  papers: {
+    cited_by_count?: number;
+    id: string;
+    openalex_title?: string;
+    pulled?: true;
+    retracted?: true;
+    shared_with?: string[];
+  }[];
   totalFound: number;
   totalWorks: number;
 }
@@ -226,6 +235,22 @@ describe('arxiv_get_citations — a list', () => {
     expect(text).toContain(output.notice);
   });
 
+  it('says it left out another work under a listed paper’s ID, not a repeat of the paper', async () => {
+    serve(
+      paperWith({ cited_by_count: 2 }, [
+        openAlexWork('1812.11560', { cited_by_count: 252, title: 'Proceedings', locations: [] }),
+        openAlexWork('1812.11560', { cited_by_count: 1, title: 'arXiv title of 1812.11560' }),
+      ]),
+    );
+    const { output, text } = await list({ paper_id: '2401.00001' });
+    expect(output.papers).toMatchObject([{ id: '1812.11560v2', cited_by_count: 1 }]);
+    expect(output.papers[0]).not.toHaveProperty('openalex_title');
+    expect(output.notice).toBe(
+      "Left out 1 record that OpenAlex keeps under the ID of a paper on this page with another title: that paper retitled, or somebody else's work.",
+    );
+    expect(text).toContain(output.notice);
+  });
+
   it('keeps every listed paper, its citation count included, when arXiv fails', async () => {
     serve(
       paperWith({ cited_by_count: 2 }, [
@@ -249,6 +274,81 @@ describe('arxiv_get_citations — a list', () => {
       '- arXiv:2301.00001 (live_lookup_failed): `OpenAlex title of 2301.00001` | Cited by (OpenAlex): 12 | ',
     );
     expect(text).toContain('- arXiv:2301.00002 (live_lookup_failed): Cited by (OpenAlex): 3 | ');
+  });
+
+  it('lists the pulled paper citing 2404.04665, and says what OpenAlex marks it as (#167)', async () => {
+    serve({
+      'arxiv:2404.04665': [openAlexWork('2404.04665', { cited_by_count: 1 })],
+      [`cites:W240404665${ON_ARXIV}`]: [
+        openAlexWork('2602.18047', { cited_by_count: 0, is_pulled: true, is_retracted: false }),
+      ],
+    });
+    const { output, text } = await list({ paper_id: '2404.04665' });
+    expect(output).toMatchObject({ totalFound: 1, totalWorks: 1 });
+    expect(output.papers).toMatchObject([{ id: '2602.18047v2', pulled: true }]);
+    expect(output.papers[0]).not.toHaveProperty('retracted');
+    expect(output).not.toHaveProperty('notice');
+    expect(text).toContain('Pulled, according to OpenAlex (withdrawn, retracted, or removed)');
+    expect(text).not.toContain('Retracted, according to OpenAlex');
+  });
+
+  it('marks a retracted paper with no arXiv metadata, and nothing on an ordinary one (#167)', async () => {
+    serve(
+      paperWith({ cited_by_count: 2 }, [
+        openAlexWork('2301.00001', { is_pulled: true, is_retracted: true }),
+        openAlexWork('2301.00002', { is_pulled: false, is_retracted: false }),
+      ]),
+      (url) => arxivIdList(url, ['2301.00001']),
+    );
+    const { output, text } = await list({ paper_id: '2401.00001' });
+    expect(output.not_found).toMatchObject([
+      { id: '2301.00001', reason: 'not_in_arxiv', pulled: true, retracted: true },
+    ]);
+    expect(output.papers[0]).toMatchObject({ id: '2301.00002v2' });
+    for (const key of ['pulled', 'retracted']) expect(output.papers[0]).not.toHaveProperty(key);
+    expect(readCommonMarkText(text)).toContain(
+      '| Pulled, according to OpenAlex (withdrawn, retracted, or removed) | Retracted, according to OpenAlex',
+    );
+    expect(text.match(/according to OpenAlex/g)).toHaveLength(2);
+  });
+
+  it('says in no text that arXiv withdrew what OpenAlex calls pulled (#167)', () => {
+    const { description, enrichment, output } = arxivGetCitations;
+    const advertised = JSON.stringify([
+      description,
+      z.toJSONSchema(output),
+      z.toJSONSchema(z.object(enrichment)),
+    ]);
+    expect(advertised).toContain('pulled');
+    expect(advertised).not.toMatch(/arXiv (withdrew|retracted|removed)|withdrawn (by|from) arXiv/i);
+  });
+
+  it('names the record its list is about, which for 1403.8001 is another paper (#168)', async () => {
+    const title =
+      'Volume dependence of excitonic *fine* structure splitting in geometrically similar quantum dots';
+    serve({
+      'arxiv:1403.8001': [openAlexWork('1403.8001', { cited_by_count: 1, title })],
+      [`cites:W14038001${ON_ARXIV}`]: [
+        openAlexWork('1812.11560', { cited_by_count: 251, title: 'Deep Learning in Medicine' }),
+        openAlexWork('2301.00001', { title: 'arXiv title of 2301.00001' }),
+      ],
+    });
+    const { output, text } = await list({ paper_id: '1403.8001' });
+    expect(output.openalexTitle).toBe(title);
+    expect(output.papers).toMatchObject([
+      {
+        id: '1812.11560v2',
+        title: 'arXiv title of 1812.11560',
+        openalex_title: 'Deep Learning in Medicine',
+        cited_by_count: 251,
+      },
+      { id: '2301.00001v2' },
+    ]);
+    expect(output.papers[1]).not.toHaveProperty('openalex_title');
+    const read = readCommonMarkText(text);
+    expect(read).toContain(`⟨strong⟩OpenAlex Record:⟨/strong⟩ ⟨code_inline:${title}⟩`);
+    expect(read).toContain('Title in OpenAlex: ⟨code_inline:Deep Learning in Medicine⟩');
+    expect(read.match(/Title in OpenAlex/g)).toHaveLength(1);
   });
 
   it('serves a max_results over 100 at 100 and counts the call', async () => {
@@ -286,13 +386,13 @@ describe('arxiv_get_citations — an empty list', () => {
       'citing works that are not on arXiv',
       { direction: 'cited_by' },
       { cited_by_count: 1 },
-      'OpenAlex records 1 citing work and lists no arXiv paper for it. It is not on arXiv, or was withdrawn or retracted, and OpenAlex lists neither.',
+      'OpenAlex records 1 citing work and does not list it as on arXiv.',
     ],
     [
       'references that are not on arXiv',
       { direction: 'references' },
       { referenced_works_count: 31 },
-      'OpenAlex records 31 cited works and lists no arXiv paper for any of them. Each is not on arXiv, or was withdrawn or retracted, and OpenAlex lists neither.',
+      'OpenAlex records 31 cited works and lists none of them as on arXiv.',
     ],
   ] as const)('says so of %s', async (_name, input, counts, notice) => {
     serve(paperWith(counts));
