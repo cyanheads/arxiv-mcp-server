@@ -1,7 +1,7 @@
 # Developer Protocol
 
 **Server:** arxiv-mcp-server — arXiv academic paper search, metadata retrieval, and full-text reading for LLM agents.
-**Version:** 1.10.0
+**Version:** 1.10.1
 **Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0

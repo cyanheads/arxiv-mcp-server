@@ -1,6 +1,6 @@
 {
   "name": "arxiv-mcp-server",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "Search arXiv and its full text, fetch paper metadata, trace citations, and read or save papers via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
