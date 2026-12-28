@@ -348,7 +348,10 @@ describe('ArxivService.search — error paths', () => {
           code: JsonRpcErrorCode.ServiceUnavailable,
           message: expect.stringContaining('arXiv API answered with no readable Atom feed'),
         });
-        expect(JSON.stringify(failure)).not.toMatch(/is not closed|Pi Tag|temporarily unavailable/);
+        const { data, message } = failure as McpError;
+        expect(`${message} ${JSON.stringify(data)}`).not.toMatch(
+          /is not closed|Pi Tag|temporarily unavailable/,
+        );
         expect(mockFetch).toHaveBeenCalledTimes(2);
       },
       30_000,
