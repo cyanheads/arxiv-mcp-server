@@ -49,17 +49,19 @@ function isNegatable(key: string): boolean {
 /**
  * Whether the slash that ends just before `next` negates the character after it
  * rather than `base`, the one it follows. TeX overlays the slash ahead of the
- * relation, so PDF text reads `NP\u0338 = coNP`. A slash on a relation stays there
- * (`T ⊬ ∃x`), except on one that can end an operand (`|x|\u0338 = 0`) or one a slash
- * already negates, and even those leave alone what opens the right operand
- * (`p ∤ |G|`). A `|` right against a slashed character closes an operand
+ * relation, so PDF text reads `NP\u0338 = coNP`, and `< u, v >\u0338= 0` where a relation
+ * ends the operand. A slash inside its relation's character stays there
+ * (`T ⊬ ∼φ`), except on one that can end an operand (`∥x∦ = 0`) or one a slash
+ * already negates. No slash leaves a relation for what opens the right operand
+ * (`p ∤ |G|`, `T ⊬ ∃x`). A `|` right against a slashed character closes an operand
  * (`⟨k|p\u0338|q]`): TeX puts a space between the slash of `\not|` and the bar. A `<`
  * that opens an HTML tag is no relation.
  */
 function negatesNext(text: string, next: number, base: string): boolean {
   const negated = base.endsWith(NEGATION);
   const onRelation = isNegatable(negated ? base.slice(0, -1) : base);
-  if (onRelation && !negated && !OPERANDS.has(base)) return false;
+  const isInside = !negated && text[next - 1] !== NEGATION;
+  if (onRelation && isInside && !OPERANDS.has(base)) return false;
 
   let at = next;
   while (at < text.length && /\s/.test(text[at] as string)) at++;

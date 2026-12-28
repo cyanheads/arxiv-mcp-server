@@ -397,6 +397,26 @@ describe('findPassages', () => {
       expect(findPassages(body, term, 0).total_matches).toBe(count);
     });
 
+    // A bracket or an index can be a relation too, and the slash pdfTeX sets after it is the next
+    // relation's: `$<u,v>\neq 0$`, `$r_<\neq r_>$`, `$S_{\geq}\neq\emptyset$`, `$x^{\sim}\neq y$`.
+    it.each<[body: string, term: string, count: number]>([
+      ['suppose < u, v >\u0338= 0 holds', 'v >\u2260 0', 1],
+      ['suppose < u, v >\u0338= 0 holds', '= 0', 0],
+      ['suppose < u, v >\u0338\u2208 S holds', '\u2209 S', 1],
+      ['suppose \u226a f, g \u226b\u0338= 0 holds', '\u2260 0', 1],
+      ['the case r<\u0338 = r> holds', 'r< \u2260 r>', 1],
+      ['the case S\u2265\u0338 = \u2205 holds', 'S\u2265 \u2260 \u2205', 1],
+      ['the case S\u2265\u0338 = \u2205 holds', '= \u2205', 0],
+      ['the case x\u223c\u0338 = y holds', 'x\u223c \u2260 y', 1],
+      ['<em>NP</em>\u0338 = coNP', '\u2260 coNP', 1],
+      // A slash inside its character is that one's, whatever relation follows.
+      ['T \u22ac \u223c\u03c6', 'T \u22ac \u223c\u03c6', 1],
+      ['T \u22ac \u223c\u03c6', 'T \u22a2', 0],
+      ['0 \u2260 < x, y >', '0 \u2260', 1],
+    ])('moves a slash set after a relation to the next one in %j for %j', (body, term, count) => {
+      expect(findPassages(body, term, 0).total_matches).toBe(count);
+    });
+
     // PDF text of arXiv 2612.18887v1 sets ⊭ as a slash, a bar, and `=`.
     it.each<[body: string, term: string, count: number]>([
       ['iff [M\u0338 |= \u03c6', 'M |= \u03c6', 0],
@@ -425,7 +445,6 @@ describe('findPassages', () => {
       ['\u27e8k|\u0338p|q]', '\u27e8k|p\u0338|q]', 1],
       ['|p\u0338| < m', '|p| <', 1],
       ['p |\u0338 n', 'p | n', 1],
-      ['|x|\u0338 = 0', '|x| = 0', 0],
     ])('folds the slash of a letter between bars in %j for %j', (body, term, count) => {
       expect(findPassages(body, term, 0).total_matches).toBe(count);
     });
