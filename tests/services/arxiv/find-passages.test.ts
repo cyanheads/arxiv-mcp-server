@@ -409,10 +409,18 @@ describe('findPassages', () => {
       ['the case S\u2265\u0338 = \u2205 holds', '= \u2205', 0],
       ['the case x\u223c\u0338 = y holds', 'x\u223c \u2260 y', 1],
       ['<em>NP</em>\u0338 = coNP', '\u2260 coNP', 1],
-      // A slash inside its character is that one's, whatever relation follows.
+      // So it is when the term has the pair composed, as text copied from a match can.
+      ['suppose < u, v >\u0338= 0 holds', 'v \u226f= 0', 1],
+      ['the case r<\u0338 = r> holds', 'r\u226e = r>', 1],
+      ['the case S\u2265\u0338 = \u2205 holds', 'S\u2271 = \u2205', 1],
+      ['the case x\u223c\u0338 = y holds', 'x\u2241 = y', 1],
+      // `\u223c` and `<` can open an operand, and then the slash stays, unless a bracket just closed one.
       ['T \u22ac \u223c\u03c6', 'T \u22ac \u223c\u03c6', 1],
       ['T \u22ac \u223c\u03c6', 'T \u22a2', 0],
+      ['T \u22a2\u0338 \u223c\u03c6', 'T \u22ac \u223c\u03c6', 1],
       ['0 \u2260 < x, y >', '0 \u2260', 1],
+      ['|x|\u0338 < 1', '|x| < 1', 0],
+      ['< u, v >\u0338 \u223c w', '\u223c w', 0],
     ])('moves a slash set after a relation to the next one in %j for %j', (body, term, count) => {
       expect(findPassages(body, term, 0).total_matches).toBe(count);
     });

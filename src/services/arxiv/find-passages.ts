@@ -28,8 +28,14 @@ function isCombiningDiacritic(cp: number): boolean {
 /** U+0338, the combining slash that negates a relation: `≠` is `=` and this mark. */
 const NEGATION = '\u0338';
 
-/** Relations that also open or close an operand (`|G|`, `∣G∣`, `∥x∥`) or stand for one (`x ≠ ⊥`). */
-const OPERANDS: ReadonlySet<string> = new Set('|\u2223\u2225\u22A5');
+/** Relations that also end an operand: bars (`|G|`, `∥x∥`), closing brackets (`< u, v >`), `⊥`. */
+const OPERAND_ENDS: ReadonlySet<string> = new Set('|\u2223\u2225\u22A5>\u226B\u227B');
+
+/** Relations that also begin one: bars, `⊥`, and `∃`. */
+const OPERAND_STARTS: ReadonlySet<string> = new Set('|\u2223\u2225\u22A5\u2203');
+
+/** Relations that begin one only where none has just ended: `∼φ` and `< u, v >`. */
+const OPERAND_PREFIXES: ReadonlySet<string> = new Set('\u223C<');
 
 /**
  * Relations no composition reveals: `≪ ≫ ∝ ⊥ | ⪯ ⪰ ⊏ ⊐ ⩽ ⩾ ⟂ ⫫`, which TeX negates
@@ -49,20 +55,15 @@ function isNegatable(key: string): boolean {
 /**
  * Whether the slash that ends just before `next` negates the character after it
  * rather than `base`, the one it follows. TeX overlays the slash ahead of the
- * relation, so PDF text reads `NP\u0338 = coNP`, and `< u, v >\u0338= 0` where a relation
- * ends the operand. A slash inside its relation's character stays there
- * (`T ⊬ ∼φ`), except on one that can end an operand (`∥x∦ = 0`) or one a slash
- * already negates. No slash leaves a relation for what opens the right operand
- * (`p ∤ |G|`, `T ⊬ ∃x`). A `|` right against a slashed character closes an operand
- * (`⟨k|p\u0338|q]`): TeX puts a space between the slash of `\not|` and the bar. A `<`
- * that opens an HTML tag is no relation.
+ * relation, so PDF text reads `NP\u0338 = coNP`, and `< u, v >\u0338= 0` or `r<\u0338 = r>` where
+ * a bracket or an index is a relation itself. A slash stays on a relation when what
+ * follows begins its right operand (`x ≠ ⊥`, `T ⊬ ∼φ`) or has a slash of its own.
+ * Whether Unicode composes the pair (`≯`) makes no difference: a term can have it
+ * composed where the text does not. A `|` right against a slashed character closes
+ * an operand (`⟨k|p\u0338|q]`): TeX puts a space between the slash of `\not|` and the
+ * bar. A `<` that opens an HTML tag is no relation.
  */
 function negatesNext(text: string, next: number, base: string): boolean {
-  const negated = base.endsWith(NEGATION);
-  const onRelation = isNegatable(negated ? base.slice(0, -1) : base);
-  const isInside = !negated && text[next - 1] !== NEGATION;
-  if (onRelation && isInside && !OPERANDS.has(base)) return false;
-
   let at = next;
   while (at < text.length && /\s/.test(text[at] as string)) at++;
   // `P\u0338 ⋣ ⊑ Q` stacks two slashes: the first is ⋣'s, which hands its own on to ⊑.
@@ -70,7 +71,12 @@ function negatesNext(text: string, next: number, base: string): boolean {
   if (relation === undefined || !isNegatable(relation)) return false;
   if (text[at] === '<' && /[a-z/!]/i.test(text[at + 1] ?? '')) return false;
   if (relation === '|' && at === next && base !== '') return false;
-  return !(onRelation && (OPERANDS.has(relation) || relation === '\u2203'));
+
+  const negated = base.endsWith(NEGATION);
+  if (!isNegatable(negated ? base.slice(0, -1) : base)) return true;
+  if (OPERAND_STARTS.has(relation)) return false;
+  if (negated) return true;
+  return text[at] === relation && (OPERAND_ENDS.has(base) || !OPERAND_PREFIXES.has(relation));
 }
 
 /**
