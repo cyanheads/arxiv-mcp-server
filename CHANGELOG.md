@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [1.10.1](changelog/1.10.x/1.10.1.md) — 2026-12-28 · 🛡️ Security
 
-Citation lists include pulled papers, marked; a row says when OpenAlex titles its record differently; a throttled arXiv call names one wait; find keeps more negations; and credentials in a base URL stay out of errors and logs.
+Citation lists now include withdrawn, retracted, and removed papers, each with the mark OpenAlex gives it.
 
 ## [1.10.0](changelog/1.10.x/1.10.0.md) — 2026-12-27
 
